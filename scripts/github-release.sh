@@ -96,9 +96,6 @@ EOF
     printf '\n' >>"$notes"
     cat "$WAR_RELEASE_NOTES" >>"$notes"
   fi
-  if [[ ${WAR_PENDING_NOTARY-} == 1 ]]; then
-    printf '\nApple notarization is pending. macOS may block first launch on another Mac despite the Developer ID signature.\n' >>"$notes"
-  fi
   if [[ -z $id ]]; then
     gh release create "$tag" --repo "$repo" --draft --target "$head" --title "War Room $tag" --notes-file "$notes"
   else

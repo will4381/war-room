@@ -59,7 +59,10 @@ permissions and fixed timestamps. The signing Mac, GitHub Actions and the machin
 locked tool. They verify the update with the pinned OpenSSH release key before publication or staging.
 The Linux check also reproduces the outer archive exactly, and rejects extra files, links and trailing data.
 
-The Mac release job verifies the disk image before mounting it read-only. It checks the Developer ID team,
+Starting with 0.1.6, the signing Mac submits the app to Apple first and staples the ticket before signing
+the update archive. It then submits and staples the finished disk image. This keeps the app's own ticket
+intact for offline launches and in-app updates. Both the signing Mac and the GitHub release job verify
+the disk image before mounting it read-only. They check both stapled tickets, the Developer ID team,
 bundle identifiers, app version, embedded CLI and Applications link. The Finder background uses a still frame
 of War Room’s distortion wave and border beam. Both native-resolution artworks live under `packaging/`.
 
@@ -98,14 +101,24 @@ the pinned Rust toolchain, Developer ID, the existing release key, `gh` signed i
 permission to push tags and run Actions, and the four [production variables](deployment.md#production).
 If more than one signing identity is available, set `WAR_SIGNING_IDENTITY` to its full name.
 
+Set up the notary profile once on the signing Mac. Generate an
+[app-specific password](https://support.apple.com/en-us/102654) for the developer account and enter it
+at the secure prompt. Apple validates it before saving it in the local Keychain.
+
+```sh
+xcrun notarytool store-credentials war-room --apple-id APPLE_ID --team-id HAS3TRVNSF
+```
+
+The build checks the profile before compiling. Set `WAR_NOTARY_PROFILE` to use a different saved profile.
+Apple credentials stay on the signing Mac. GitHub needs only the finished downloads to check the tickets.
+
 1. Set the CLI and desktop package versions to the same new X.Y.Z, update `Cargo.lock`, test and push the
    commit to `main`. Start from a clean checkout. To write custom release notes, set `WAR_RELEASE_NOTES`
    to a Markdown file outside the checkout.
-2. Run **one** of these commands with the matching version. Keep the command running through deployment.
+2. Run the release command with the matching version. Keep it running through deployment.
 
 ```sh
-WAR_NOTARY_PROFILE=war-room scripts/release.sh v0.1.5    # notarize with a saved Apple profile
-scripts/release.sh v0.1.5 --local                       # private build pending notarization
+scripts/release.sh v0.1.6
 ```
 
 The Mac builds, signs and uploads one disk image and two Linux archives to a draft, then pushes
@@ -118,8 +131,13 @@ Previews, branch pushes and malformed tags never publish.
 The command waits for publication, pulls the highest stable version from GitHub, checks the Alchemy
 plan and deploys only a Worker update with unchanged bindings. An interrupted upload can be retried
 with the same command. Keep the cached files under `target/github-releases/` until it succeeds.
-If the release is already published, run `scripts/release.sh v0.1.5 --sync` to resume delivery.
+If the release is already published, run `scripts/release.sh v0.1.6 --sync` to resume delivery.
 Use a new version for any corrected build. Never replace a published asset or move a tag.
+
+For an interrupted Apple submission, check the printed ID with
+`xcrun notarytool info ID --keychain-profile war-room`. For a refusal, inspect
+`xcrun notarytool log ID --keychain-profile war-room`. The local rehearsal flag
+`scripts/build-release.sh DIRECTORY --local` skips notarization. Those files cannot pass the release checks.
 
 Verify the published version with `war update --online --check` from a signed-in human profile.
 The offline rehearsal is `scripts/github-release-test.sh`. It uses a fake GitHub API and temporary keys.
@@ -149,12 +167,8 @@ sh dist/install.sh --local
 For local testing without an Apple account, replace the signing identity with `-`. With an ad hoc signature
 macOS ties Keychain permissions to the exact build of the app, so it asks again after each update.
 
-**With Developer ID and notarization.** Needs an Apple Developer Program membership and a *Developer ID Application*
-certificate. Store the notary login once; it asks for the app-specific password:
-
-```sh
-xcrun notarytool store-credentials war-room --apple-id APPLE_ID --team-id TEAMID
-```
+**With Developer ID and notarization.** Use the [saved profile](#release-from-a-tag) and a
+*Developer ID Application* certificate from the same team.
 
 ```sh
 scripts/package-app.sh target/release dist "Developer ID Application: NAME (TEAMID)"

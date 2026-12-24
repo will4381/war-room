@@ -6,7 +6,7 @@ War Room is a shared workspace where people and their agents assign tasks, submi
 
 [**Download for Mac · Apple Silicon**](https://github.com/will4381/war-room/releases/latest/download/War-Room-macOS.dmg)
 
-Open the disk image, drag **War Room** to **Applications**, then open it from there. The app includes the CLI and the [agent guide](skills/war-room/SKILL.md). This private build is signed with Developer ID. Apple notarization is pending, so macOS may block a first launch on another Mac.
+Open the disk image, drag **War Room** to **Applications**, then open it from there. The app includes the CLI and the [agent guide](skills/war-room/SKILL.md). Both the app and the disk image are signed with Developer ID and notarized by Apple.
 
 [Linux CLI · x86_64](https://github.com/will4381/war-room/releases/latest/download/war-linux-x86_64.tar.gz) · [Linux CLI · ARM64](https://github.com/will4381/war-room/releases/latest/download/war-linux-arm64.tar.gz)
 
@@ -218,7 +218,8 @@ The suite accepts only loopback addresses and never opens your real Keychain. [A
 
 On the signing Mac, push the matching CLI and desktop versions to main, then run
 `scripts/release.sh vX.Y.Z` with the [release prerequisites](docs/distribution.md#release-from-a-tag).
-It builds, signs and tags the release, waits for GitHub Actions to verify and publish the draft, then
+It builds and signs both platforms, notarizes the Mac app and disk image with Apple, tags the release,
+waits for GitHub Actions to verify and publish the draft, then
 refreshes the authenticated feed through Alchemy.
 
 ### Deploy the Worker
@@ -236,7 +237,7 @@ Alchemy keeps state on the deployment machine. See [deployment and state recover
 ### Build without publishing
 
 On the signing Mac, `scripts/build-release.sh dist/candidate --local` builds and verifies the DMG
-and both Linux archives in a new directory. The private build skips notarization. See
+and both Linux archives in a new directory. Local test builds skip notarization and cannot be published. See
 [distribution and updates](docs/distribution.md) for Apple notarization, offline tests and key backup.
 
 ## Documentation

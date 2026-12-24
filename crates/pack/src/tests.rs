@@ -16,8 +16,11 @@ fn mounted_app_recreates_the_same_signed_bytes() {
     let disk = scratch.path().join("disk");
     let binary = "War Room.app/Contents/MacOS/war";
     let info = "War Room.app/Contents/Info.plist";
+    let ticket = "War Room.app/Contents/CodeResources";
     put(&build, binary, b"executable", 0o755);
     put(&build, info, b"manifest", 0o644);
+    put(&build, ticket, b"stapled ticket", 0o644);
+    put(&disk, ticket, b"stapled ticket", 0o444);
     put(&disk, info, b"manifest", 0o444);
     put(&disk, binary, b"executable", 0o555);
     put(&disk, ".DS_Store", b"finder", 0o444);
@@ -33,6 +36,7 @@ fn mounted_app_recreates_the_same_signed_bytes() {
     let mut archive = Archive::new(GzDecoder::new(&bytes[..]));
     let expanded = scratch.path().join("unzipped");
     archive.unpack(&expanded).unwrap();
+    assert_eq!(fs::read(expanded.join(ticket)).unwrap(), b"stapled ticket");
     assert_eq!(
         fs::read_to_string(expanded.join("release.json")).unwrap(),
         "{\"version\":\"1.2.3\",\"target\":\"macos-aarch64\"}\n"

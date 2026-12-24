@@ -7,13 +7,18 @@ cd "$root"
 die() { echo "build-release: $*" >&2; exit 1; }
 [[ $# == 1 || ( $# == 2 && $2 == --local ) ]] || die "usage: $0 NEW_DIRECTORY [--local]"
 [[ $(uname -sm) == 'Darwin arm64' ]] || die "use the Apple Silicon signing Mac"
-[[ ${2-} == --local || -n ${WAR_NOTARY_PROFILE-} ]] || die "set WAR_NOTARY_PROFILE or specify --local for a private build pending notarization"
+export WAR_NOTARY_PROFILE=${WAR_NOTARY_PROFILE:-war-room}
 [[ ! -e $1 ]] || die "$1 already exists"
 git diff --quiet HEAD -- || die "commit your changes before building a release"
 commit=$(git rev-parse HEAD)
 identity=${WAR_SIGNING_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"' '$2 ~ /^Developer ID Application: / {print $2}')}
 [[ -n $identity && $identity != *$'\n'* && $identity != - ]] || die "set WAR_SIGNING_IDENTITY to one Developer ID Application identity"
 scripts/sign-keychain.sh public | grep -Fxf - packaging/allowed_signers >/dev/null || die "unrecognized release key"
+if [[ ${2-} != --local ]]; then
+  # Check the Keychain profile before spending time on either platform build.
+  xcrun notarytool history --keychain-profile "$WAR_NOTARY_PROFILE" --output-format json >/dev/null ||
+    die "check the Apple notary profile '$WAR_NOTARY_PROFILE' on this Mac (docs/distribution.md)"
+fi
 
 mkdir -p target "$1"
 out=$(cd "$1" && pwd)
@@ -58,6 +63,6 @@ scripts/package.sh "$out/War Room.app" "$work/mac-check"
 [[ $(git rev-parse HEAD) == "$commit" ]] || die "HEAD changed during the build"
 git diff --quiet HEAD -- || die "source changed during the build"
 scripts/downloads.sh build "$version" "$out" "$work/linux" "$identity" "${@:2}"
-scripts/downloads.sh unpack "$version" "$out" "$work/check"
+scripts/downloads.sh unpack "$version" "$out" "$work/check" "${@:2}"
 scripts/stage-releases.sh --verify "$work/check/"*.warroom
 echo "Verified downloads for $commit in $out"

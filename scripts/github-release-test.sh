@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 cd "$work"
 mkdir -p scripts packaging bin assets crates/cli crates/desktop
-cp "$repo/scripts/"{github-release,stage-releases}.sh scripts/
+cp "$repo/scripts/"{github-release,stage-releases,downloads,release}.sh scripts/
 export PATH="$work/bin:$PATH" FIXTURE="$work"
 unset GH_TOKEN GITHUB_TOKEN
 ssh-keygen -q -t ed25519 -N '' -f key
@@ -49,11 +49,38 @@ run publish v1.10.0-rc.1
 run publish v1.10.0
 grep -q -- '--draft' calls
 run ready v1.10.0
+# A local rehearsal must never turn into a published Mac download. Stub
+# the native tools to exercise both rejection paths, even on Linux.
+if scripts/release.sh v1.10.0 --local >log 2>&1; then exit 1; fi
+grep -q 'require Apple notarization' log
+for tool in cargo codesign hdiutil xcrun; do
+  cat >"bin/$tool" <<'NATIVE'
+#!/bin/bash
+set -eu
+case "${0##*/}:$*" in
+  cargo:build*|codesign:--verify*|hdiutil:detach*) ;;
+  hdiutil:attach*)
+    while [[ $1 != -mountpoint ]]; do shift; done
+    mount=$2
+    ln -s /Applications "$mount/Applications"
+    touch "$mount/.release.sig"
+    ;;
+  xcrun:stapler\ validate\ -q\ *.dmg) [[ $MISSING == app ]] ;;
+  xcrun:stapler\ validate\ -q\ *.app) exit 1 ;;
+  *) echo "unexpected native call: $*" >&2; exit 1 ;;
+esac
+NATIVE
+  chmod +x "bin/$tool"
+done
+MISSING=dmg refuses 'disk image needs a valid stapled Apple ticket' prepare v1.10.0 assets
+MISSING=app refuses 'app needs a valid stapled Apple ticket' prepare v1.10.0 assets
+[[ $(wc -l <calls) == 1 && ! -e published ]]
+rm bin/{cargo,codesign,hdiutil,xcrun}
 # Stub only native unpacking. The release signatures, manifests and feed are real.
 cat >scripts/downloads.sh <<'UNPACK'
 #!/bin/bash
 set -euo pipefail
-[[ $1 == unpack && $2 == 1.10.0 ]]
+[[ $# == 4 && $1 == unpack && $2 == 1.10.0 ]]
 mkdir "$4"
 while read -r target name; do
   out=$4/war-room-$2-$target.warroom

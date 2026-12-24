@@ -7,7 +7,8 @@ die() { echo "downloads: $*" >&2; exit 1; }
 case "${1-}:$#" in
   build:5|unpack:4) ;;
   build:6) [[ $6 == --local ]] || die "expected --local" ;;
-  *) die "usage: $0 build VERSION DIR LINUX_DIR IDENTITY [--local] | unpack VERSION DIR NEW_DIR" ;;
+  unpack:5) [[ $5 == --local ]] || die "expected --local" ;;
+  *) die "usage: $0 build VERSION DIR LINUX_DIR IDENTITY [--local] | unpack VERSION DIR NEW_DIR [--local]" ;;
 esac
 version=$2
 [[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || die "expected X.Y.Z"
@@ -72,16 +73,19 @@ if [[ $1 == build ]]; then
     dmgbuild -s "$work/layout.json" "War Room" "$dmg"
   codesign --sign "$identity" --timestamp --identifier "$identifier.disk" "$dmg"
   if [[ ${6-} != --local ]]; then
-    xcrun notarytool submit "$dmg" --keychain-profile "$WAR_NOTARY_PROFILE" --wait
-    xcrun stapler staple "$dmg"
-    xcrun stapler validate "$dmg"
-    spctl --assess --type open --context context:primary-signature "$dmg"
+    "$root/scripts/notarize.sh" "$dmg" "${WAR_NOTARY_PROFILE:-war-room}"
   fi
   check_code "$dmg" "$identifier.disk"
 else
   mkdir "$4"
   prefix=$4/war-room-$version
   check_code "$dmg" "$identifier.disk"
+  # Check the actual downloads on the signing Mac, in Actions and before staging.
+  # Only a local build rehearsal can opt out. A disk ticket alone is insufficient
+  # because the updater extracts the app and distributes it without the disk.
+  if [[ ${5-} != --local ]]; then
+    xcrun stapler validate -q "$dmg" || die "the disk image needs a valid stapled Apple ticket"
+  fi
   mkdir "$work/mount"
   hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$work/mount" "$dmg"
   mounted=true
@@ -90,6 +94,9 @@ else
   [[ -f $work/mount/.release.sig && ! -L $work/mount/.release.sig ]] || die "missing update signature"
   check_code "$app" "$identifier"
   check_code "$app/Contents/MacOS/war" "$identifier.cli"
+  if [[ ${5-} != --local ]]; then
+    xcrun stapler validate -q "$app" || die "the app needs a valid stapled Apple ticket"
+  fi
   [[ $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist") == "$version" ]] || die "wrong app version"
   "$pack" bundle "$version" macos-aarch64 "$work/mount" "$prefix-macos-aarch64.warroom"
   cp "$work/mount/.release.sig" "$prefix-macos-aarch64.warroom.sig"

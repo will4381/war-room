@@ -2,14 +2,13 @@
 # One command from the signing Mac. GitHub gets the signed files, never the signing or Cloudflare credentials.
 set -euo pipefail
 die() { echo "release: $*" >&2; exit 1; }
-[[ $# == 1 || $# == 2 ]] || die "usage: $0 vX.Y.Z [--local|--sync]"
+[[ $# == 1 || $# == 2 ]] || die "usage: $0 vX.Y.Z [--sync]"
 tag=$1
 [[ $tag =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || die "expected vX.Y.Z"
 case ${2-} in
-  '') kind=notarized ;;
-  --local) kind=private; export WAR_PENDING_NOTARY=1 ;;
-  --sync) kind=sync ;;
-  *) die "expected --local or --sync" ;;
+  ''|--sync) ;;
+  --local) die "published Mac releases require Apple notarization. For local testing use scripts/build-release.sh DIRECTORY --local" ;;
+  *) die "expected --sync" ;;
 esac
 for name in WAR_EXPECTED_ACCOUNT_ID CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN WAR_WORKSPACE_CREATORS; do
   [[ -n ${!name:-} ]] || die "set $name for Alchemy as described in docs/deployment.md"
@@ -35,14 +34,14 @@ check_source() {
   [[ $(gh api "repos/$repo/commits/main" --jq .sha) == "$commit" ]] || die "push this commit to main first"
 }
 check_source
-if [[ $kind != sync ]]; then
+if [[ ${2-} != --sync ]]; then
   scripts/github-release.sh ready "$tag"
-  out="target/github-releases/$tag-$kind-$commit"
+  out="target/github-releases/$tag-notarized-$commit"
   if [[ ! -f $out/.signed ]]; then
     mkdir -p target/github-releases
     temp=$(mktemp -d target/github-releases/build.XXXXXXXX)
     trap 'rm -rf "${temp:?}"' EXIT
-    scripts/build-release.sh "$temp/out" "${@:2}"
+    scripts/build-release.sh "$temp/out"
     touch "$temp/out/.signed"
     mv "$temp/out" "$out"
   fi
