@@ -166,7 +166,7 @@ mod presence_tests {
         app::Root,
         demo::Server,
         session::Entry,
-        settings::{Page, Settings},
+        settings::{Section, Settings},
     };
 
     struct Lab {
@@ -331,7 +331,7 @@ mod presence_tests {
         let (settings, page) = cx.add_window_view(|window, cx| Settings::new(session, window, cx));
         page.simulate_accessibility_activation();
         assert!(says(page, "Will, online"));
-        settings.update(page, |settings, cx| settings.turn_to(Page::Members, cx));
+        settings.update(page, |settings, cx| settings.turn_to(Section::Members, cx));
         for words in ["You, online", "Alex, away", "scout, active"] {
             assert!(says(page, words), "{words}");
         }

@@ -6276,15 +6276,18 @@ dependencies = [
 
 [[package]]
 name = "war-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
+ "futures-util",
  "keyring-core",
  "rpassword",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "war-client",
  "war-core",
  "war-identity",
@@ -6296,11 +6299,13 @@ dependencies = [
 name = "war-client"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "futures-util",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
@@ -6323,7 +6328,7 @@ dependencies = [
 
 [[package]]
 name = "war-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "accesskit",
  "futures-channel",

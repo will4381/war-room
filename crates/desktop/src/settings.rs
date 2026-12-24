@@ -1,8 +1,8 @@
-//! Settings: who you are, who else is here, the workspace, and this app. One flat sheet of lines per page.
+//! One scrolling Settings page. Palette shortcuts jump directly to a section.
 
 use gpui::{
     ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Pixels,
-    SharedString, Stateful, Task, Window, div, prelude::*, px,
+    ScrollAnchor, ScrollHandle, SharedString, Stateful, Task, Window, div, prelude::*, px,
 };
 use war_client::{Endpoint, new_id};
 use war_core::{
@@ -15,36 +15,37 @@ use war_identity::{
 use war_ui::{
     Button, Icon, Type, checkbox, color, field, icon,
     orb::{Orb, OrbSize, orb},
-    separator, tab,
+    text_tab,
 };
 
 use crate::{
     input::{Input, InputEvent},
-    look::{GLYPH, QUIET_INSET, TAB_INSET, column, nav, one_line},
+    layout_probe::LayoutProbe,
+    look::{GLYPH, column, one_line},
     portraits::{Face, MEDIUM, SMALL},
     session::{Notice, Session, sentence},
-    time,
+    time, updates,
 };
 
 const INVITATION_DAYS: i64 = 7;
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Page {
+pub enum Section {
     Account,
+    Preferences,
+    Workspace,
     Members,
     Keys,
-    Workspace,
-    App,
 }
 
-impl Page {
+impl Section {
     pub const ALL: [(Self, &str); 5] = [
         (Self::Account, "Account"),
+        (Self::Preferences, "Preferences"),
+        (Self::Workspace, "Workspace"),
         (Self::Members, "Members"),
         (Self::Keys, "Agents and devices"),
-        (Self::Workspace, "Workspace"),
-        (Self::App, "Preferences"),
     ];
 }
 
@@ -64,15 +65,16 @@ struct Form {
     fields: Vec<(&'static str, Entity<Input>)>,
     /// The invited person becomes an admin.
     admin: bool,
+    edited: Option<std::sync::Arc<()>>,
     error: Option<SharedString>,
     sending: Option<Task<()>>,
 }
 
 pub struct Settings {
     session: Entity<Session>,
-    page: Page,
-    /// In the order of [`Page::ALL`].
-    tabs: [FocusHandle; Page::ALL.len()],
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    form_anchor: ScrollAnchor,
     form: Option<Form>,
     /// The button that waits for a second click.
     asked: Option<SharedString>,
@@ -84,30 +86,38 @@ impl Settings {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_in(&session, window, |_, _, _, cx| cx.notify())
             .detach();
-        // Later, because the room takes the focus back while it opens the settings, and a form can want it.
-        cx.defer_in(window, |this, window, cx| {
-            if this.form.is_none() {
-                window.focus(&this.tabs[this.page as usize], cx);
-            }
-        });
+        let scroll = ScrollHandle::new();
+        let form_anchor = ScrollAnchor::for_handle(scroll.clone());
         Self {
             session,
-            page: Page::Account,
-            tabs: Page::ALL.map(|_| cx.focus_handle().tab_stop(true)),
+            focus: cx.focus_handle(),
+            scroll,
+            form_anchor,
             form: None,
             asked: None,
             invitation: None,
         }
     }
 
-    pub fn turn_to(&mut self, page: Page, cx: &mut Context<Self>) {
-        (self.page, self.form, self.asked) = (page, None, None);
+    pub fn turn_to(&mut self, section: Section, cx: &mut Context<Self>) {
+        // The title is child zero. Opening another section preserves an unfinished form.
+        self.asked = None;
+        self.scroll.scroll_to_top_of_item(1 + section as usize);
+        cx.notify();
+    }
+
+    fn scroll_by(&self, distance: Pixels, cx: &mut Context<Self>) {
+        let offset = self.scroll.offset().y + distance;
+        self.scroll.set_offset(gpui::point(
+            px(0.),
+            offset.clamp(-self.scroll.max_offset().y, px(0.)),
+        ));
         cx.notify();
     }
 
     /// Opens the form that invites somebody. For everyone but an admin, the page says who can.
     pub fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.turn_to(Page::Members, cx);
+        self.turn_to(Section::Members, cx);
         let session = self.session.read(cx);
         if session
             .state()
@@ -120,7 +130,7 @@ impl Settings {
     }
 
     pub fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.turn_to(Page::Keys, cx);
+        self.turn_to(Section::Keys, cx);
         self.open(Kind::Agent, window, cx);
     }
 
@@ -174,10 +184,12 @@ impl Settings {
             kind,
             fields,
             admin: false,
+            edited: None,
             error: None,
             sending: None,
         });
         cx.notify();
+        self.form_anchor.scroll_to(window, cx);
     }
 
     fn on_input(
@@ -189,7 +201,11 @@ impl Settings {
     ) {
         let Some(form) = &mut self.form else { return };
         match event {
-            InputEvent::Changed => form.error = None,
+            InputEvent::Changed => {
+                form.edited
+                    .get_or_insert_with(|| self.session.read(cx).protect_form());
+                form.error = None;
+            }
             InputEvent::Submit => {
                 let next = form
                     .fields
@@ -202,7 +218,10 @@ impl Settings {
                     None => self.send(cx),
                 }
             }
-            InputEvent::Escape => self.form = None,
+            InputEvent::Escape => {
+                self.form = None;
+                window.focus(&self.focus, cx);
+            }
         }
         cx.notify();
     }
@@ -428,7 +447,7 @@ impl Settings {
         } else {
             button.quiet()
         };
-        button.on_click(cx.listener(move |this, _, _, cx| {
+        button.text().on_click(cx.listener(move |this, _, _, cx| {
             if asked {
                 this.asked = None;
                 this.session.update(cx, |session, cx| run(session, cx));
@@ -467,6 +486,7 @@ impl Settings {
     ) -> Button {
         Button::new(id, label)
             .quiet()
+            .text()
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 this.session.update(cx, |session, cx| {
@@ -478,6 +498,7 @@ impl Settings {
     fn open_button(&self, kind: Kind, label: &'static str, cx: &Context<Self>) -> Button {
         Button::new(("open", kind as usize), label)
             .quiet()
+            .text()
             .on_click(cx.listener(move |this, _, window, cx| this.open(kind, window, cx)))
     }
 
@@ -486,9 +507,8 @@ impl Settings {
         &self,
         kind: Kind,
         explanation: &'static str,
-        window: &Window,
         cx: &Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<Stateful<Div>> {
         let form = self.form.as_ref().filter(|form| form.kind == kind)?;
         let label = match kind {
             Kind::Name | Kind::WorkspaceName => "Save",
@@ -503,10 +523,12 @@ impl Settings {
                 .flex_col()
                 .gap(px(4.))
                 .child(div().type_label().text_color(color::MUTED).child(*label))
-                .child(field(input.focus_handle(cx).is_focused(window)).child(input.clone()))
+                .child(field().child(input.clone()))
         });
         Some(
             div()
+                .id("settings-form")
+                .anchor_scroll(Some(self.form_anchor.clone()))
                 .pl(px(LABEL))
                 .pt(px(4.))
                 .pb(px(16.))
@@ -539,21 +561,20 @@ impl Settings {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(6.))
                         .child(
                             Button::new("send", label)
-                                .primary()
+                                .text()
                                 .disabled(sending)
                                 .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                         )
-                        .child(
-                            Button::new("cancel", "Cancel")
-                                .quiet()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.form = None;
-                                    cx.notify();
-                                })),
-                        )
+                        .child(Button::new("cancel", "Cancel").quiet().text().on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.form = None;
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }),
+                        ))
                         .when(sending, |el| {
                             el.child(orb("saving", Orb::Working, OrbSize::Inline))
                         }),
@@ -561,9 +582,9 @@ impl Settings {
         )
     }
 
-    // ------------------------------------------------------------ pages
+    // ------------------------------------------------------------ sections
 
-    fn account(&self, state: &State, window: &Window, cx: &Context<Self>) -> Div {
+    fn account(&self, state: &State, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let me = session.me();
         let name = state
@@ -575,16 +596,11 @@ impl Settings {
         div()
             .child(
                 line("Name")
-                    .child(Face::actor(me).profile(session, &name, MEDIUM).mr(px(8.)))
+                    .child(Face::actor(me).profile(session, &name, MEDIUM).mr(px(4.)))
                     .child(value(name))
                     .child(self.open_button(Kind::Name, "Rename", cx)),
             )
-            .children(self.form(
-                Kind::Name,
-                "Everyone in this workspace sees it.",
-                window,
-                cx,
-            ))
+            .children(self.form(Kind::Name, "Everyone in this workspace sees it.", cx))
             .child(
                 line("Identity")
                     .child(value(me.identity_id.clone()))
@@ -603,12 +619,11 @@ impl Settings {
             .children(self.form(
                 Kind::Recovery,
                 "Keep the file and the password apart. Nobody can reset the password.",
-                window,
                 cx,
             ))
     }
 
-    fn keys(&self, state: &State, window: &Window, cx: &Context<Self>) -> Div {
+    fn keys(&self, state: &State, cx: &Context<Self>) -> Div {
         let me = &self.session.read(cx).me().member_id;
         let mut keys: Vec<_> = state
             .identities
@@ -629,11 +644,9 @@ impl Settings {
             .children(self.form(
                 Kind::Agent,
                 "It can create, do and review tasks for you, but not manage people.",
-                window,
                 cx,
             ))
             .children(agents.into_iter().map(|key| self.key(state, key, cx)))
-            .child(divider())
             .child(
                 line("Devices")
                     .child(
@@ -645,7 +658,6 @@ impl Settings {
             .children(self.form(
                 Kind::Device,
                 "On the other device, open War Room, choose Join, and copy its identity.",
-                window,
                 cx,
             ))
             .children(devices.into_iter().map(|key| self.key(state, key, cx)))
@@ -708,7 +720,7 @@ impl Settings {
             })
     }
 
-    fn members(&self, state: &State, window: &Window, cx: &Context<Self>) -> Div {
+    fn members(&self, state: &State, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let me = &session.me().member_id;
         let mut members: Vec<_> = state
@@ -747,7 +759,6 @@ impl Settings {
             .children(self.form(
                 Kind::Invite,
                 "They find their identity under Join. An invitation works once, for seven days.",
-                window,
                 cx,
             ))
             .children(self.invitation.clone().map(|code| {
@@ -760,7 +771,6 @@ impl Settings {
                     .into_iter()
                     .map(|invite| self.invite_row(state, invite, cx)),
             )
-            .child(divider())
             .children(
                 members
                     .into_iter()
@@ -811,6 +821,7 @@ impl Settings {
                 el.child(
                     Button::new(SharedString::from(format!("role-{}", member.id)), change)
                         .quiet()
+                        .text()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let command = set_role.clone();
                             this.session.update(cx, |session, cx| {
@@ -867,7 +878,7 @@ impl Settings {
             })
     }
 
-    fn workspace(&self, state: &State, window: &Window, cx: &Context<Self>) -> Div {
+    fn workspace(&self, state: &State, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let Some(workspace) = &state.workspace else {
             return div();
@@ -910,6 +921,7 @@ impl Settings {
                     el.child(
                         Button::new(SharedString::from(format!("open-{}", profile.id)), "Open")
                             .quiet()
+                            .text()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.session
                                     .update(cx, |session, cx| session.open(open.clone(), cx));
@@ -932,7 +944,7 @@ impl Settings {
                         el.child(self.open_button(Kind::WorkspaceName, "Rename", cx))
                     }),
             )
-            .children(self.form(Kind::WorkspaceName, "It changes for everyone.", window, cx))
+            .children(self.form(Kind::WorkspaceName, "It changes for everyone.", cx))
             .child(
                 line("ID")
                     .child(value(workspace.id.clone()))
@@ -950,7 +962,6 @@ impl Settings {
                 };
                 why.into()
             }))))
-            .child(divider())
             .child(
                 line("On this Mac")
                     .child(
@@ -960,6 +971,7 @@ impl Settings {
                     .child(
                         Button::new("onboard", "Create or join")
                             .quiet()
+                            .text()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.session.update(cx, |session, cx| session.onboard(cx));
                             })),
@@ -972,7 +984,7 @@ impl Settings {
         let session = self.session.read(cx);
         let reduced = session.reduced_motion();
         let motion = |label: &'static str, choice: Option<bool>| {
-            tab(label, label, reduced == choice)
+            text_tab(label, label, reduced == choice)
                 .role(gpui::Role::RadioButton)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.session
@@ -982,7 +994,7 @@ impl Settings {
         div()
             .child(
                 line("Motion")
-                    .child(motion("Same as macOS", None).ml(TAB_INSET))
+                    .child(motion("Same as macOS", None))
                     .child(motion("Reduced", Some(true)))
                     .child(motion("Full", Some(false))),
             )
@@ -1001,7 +1013,11 @@ impl Settings {
                     })),
                 ),
             )
-            .child(line("Version").child(value(env!("CARGO_PKG_VERSION"))))
+            .child(
+                line("Version")
+                    .child(value(env!("CARGO_PKG_VERSION")).flex_none())
+                    .children(updates::controls(cx)),
+            )
     }
 }
 
@@ -1016,26 +1032,24 @@ const LABEL: f32 = 160.;
 /// Puts the square of a checkbox in line with the text around it.
 const CHECKBOX_INSET: Pixels = px(-5.);
 
-/// Between groups of settings. Within a group, space is enough.
-fn divider() -> Div {
-    separator().my(px(12.))
-}
-
-/// One setting: its name, then its value and what can be done with it.
-fn line(label: impl IntoElement) -> Div {
+/// Use the same hairline between settings and the entries below them.
+fn setting_row() -> Div {
     div()
         .flex()
         .items_center()
-        .min_h(px(40.))
-        .mr(QUIET_INSET)
-        .gap(px(2.))
-        .child(
-            div()
-                .w(px(LABEL - 2.))
-                .flex_none()
-                .text_color(color::MUTED)
-                .child(label),
-        )
+        .gap(px(6.))
+        .border_t_1()
+        .border_color(color::FRAME)
+}
+/// One setting: its name, then its value and what can be done with it.
+fn line(label: impl IntoElement) -> Div {
+    setting_row().min_h(px(44.)).child(
+        div()
+            .w(px(LABEL - 6.))
+            .flex_none()
+            .text_color(color::MUTED)
+            .child(label),
+    )
 }
 
 fn value(text: impl Into<SharedString>) -> Stateful<Div> {
@@ -1045,59 +1059,73 @@ fn value(text: impl Into<SharedString>) -> Stateful<Div> {
 
 /// One of several things below a setting: a device, an invitation, a workspace.
 fn entry() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .min_h(px(32.))
-        .pl(px(LABEL))
-        .mr(QUIET_INSET)
-        .gap(px(8.))
+    setting_row().min_h(px(38.)).pl(px(LABEL))
+}
+
+impl Focusable for Settings {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl Render for Settings {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::keys::{Down, End, Home, PageDown, PageUp, Up};
         let state = self.session.read(cx).state();
-        let tabs = Page::ALL.map(|(page, label)| {
-            nav(label, label, self.page == page)
-                .track_focus(&self.tabs[page as usize])
-                .on_click(cx.listener(move |this, _, _, cx| this.turn_to(page, cx)))
+        let sections = Section::ALL.map(|(section, title)| {
+            let rows = match section {
+                Section::Account => self.account(&state, cx),
+                Section::Members => self.members(&state, cx),
+                Section::Keys => self.keys(&state, cx),
+                Section::Workspace => self.workspace(&state, cx),
+                Section::Preferences => self.app(cx),
+            };
+            column(px(40.))
+                .id(("section", section as usize))
+                .pt(px(28.))
+                .child(
+                    div()
+                        .layout_probe(title)
+                        .id("heading")
+                        .role(gpui::Role::Heading)
+                        .aria_label(title)
+                        .type_title()
+                        .mb(px(10.))
+                        .child(title),
+                )
+                .child(rows)
         });
-        let page = match self.page {
-            Page::Account => self.account(&state, window, cx),
-            Page::Members => self.members(&state, window, cx),
-            Page::Keys => self.keys(&state, window, cx),
-            Page::Workspace => self.workspace(&state, window, cx),
-            Page::App => self.app(cx),
-        };
         div()
-            .id(("page", self.page as usize))
+            .id("settings")
+            .track_focus(&self.focus)
             .size_full()
             .overflow_y_scroll()
-            .child(
-                column(px(40.))
-                    .pt(px(32.))
-                    .pb(px(64.))
-                    .child(
-                        div()
-                            .id("title")
-                            .role(gpui::Role::Heading)
-                            .aria_label("Settings")
-                            .type_display()
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .id("pages")
-                            .role(gpui::Role::TabList)
-                            .flex()
-                            .mt(px(12.))
-                            .mb(px(12.))
-                            .ml(px(-12.))
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(tabs),
-                    )
-                    .child(page),
+            .track_scroll(&self.scroll)
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.scroll_by(px(44.), cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.scroll_by(px(-44.), cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                this.scroll_by(this.scroll.bounds().size.height * 0.9, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                this.scroll_by(this.scroll.bounds().size.height * -0.9, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &Home, _, cx| this.scroll_by(this.scroll.max_offset().y, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &End, _, cx| this.scroll_by(-this.scroll.max_offset().y, cx)),
+            )
+            .child(
+                column(px(40.)).pt(px(26.)).child(
+                    div()
+                        .id("title")
+                        .role(gpui::Role::Heading)
+                        .aria_label("Settings")
+                        .type_display()
+                        .child("Settings"),
+                ),
+            )
+            .children(sections)
+            .child(div().h(px(64.)))
     }
 }

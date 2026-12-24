@@ -25,6 +25,7 @@ use crate::{
     onboarding::Onboarding,
     room::{BAR, Room, dispatch},
     session::{Phase, Session, SessionEvent},
+    updates,
 };
 
 const SIZE: (f32, f32) = (1180., 760.);
@@ -53,6 +54,9 @@ impl Root {
             let active = window.is_window_active();
             this.session
                 .update(cx, |session, cx| session.set_window_active(active, cx));
+            if active {
+                updates::came_back(cx);
+            }
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -240,7 +244,10 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &Reconnect, _, cx| {
                 this.session.update(cx, |session, cx| session.retry(cx));
             }))
-            .child(screen)
+            .flex()
+            .flex_col()
+            .child(div().w_full().flex_1().min_h_0().child(screen))
+            .children(updates::bar(cx))
     }
 }
 

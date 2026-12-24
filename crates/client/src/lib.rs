@@ -4,6 +4,7 @@
 mod client;
 mod config;
 mod error;
+pub mod release;
 mod session;
 #[cfg(test)]
 mod tests;

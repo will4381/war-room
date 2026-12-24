@@ -279,11 +279,275 @@ impl Desk {
     }
 }
 
+/// A new assignment, without a history that would scroll behind the writing area.
+fn assignment(size: (f32, f32), brief: &str) -> Desk {
+    let mut desk = Desk::open(Scene::Empty, size);
+    desk.act(|session, cx| {
+        session.act(
+            Command::CreateTask {
+                title: "First light".into(),
+                body: brief.into(),
+                project_id: None,
+                priority: Priority::Urgent,
+                assignee: Some(session.me().as_target()),
+            },
+            None,
+            cx,
+        );
+    });
+    desk.keys("3");
+    desk
+}
+
+#[test]
+fn only_the_current_view_is_filled_but_document_actions_stay_visible() {
+    use gpui::MouseButton::Left;
+
+    let mut desk = Desk::open(Scene::Inbox, SIZES[0]);
+    let views = desk.bounds("views");
+    let image = desk.picture();
+    let scale = image.width() as f32 / SIZES[0].0;
+    // Avoid the labels, the focus rings and the rounded corners.
+    let shade = |img: &RgbaImage, x: Pixels, y: Pixels| {
+        let to_pixel = |p| (f32::from(p) * scale) as u32;
+        img.get_pixel(to_pixel(x), to_pixel(y))[0]
+    };
+    let y = views.center().y;
+    let background = shade(&image, px(8.), y);
+    let inbox = views.left() + px(5.);
+    let activity = views.right() - px(5.);
+    assert!(shade(&image, inbox, y) > background);
+    assert_eq!(shade(&image, activity, y), background);
+    let workspace = desk.bounds("workspace");
+    assert_eq!(
+        shade(&image, workspace.left() + px(4.), workspace.center().y),
+        background
+    );
+    assert!(!desk.has("Button", "Settings"));
+    for id in ["detail-copy", "detail-more"] {
+        let button = desk.bounds(id);
+        let at = button.center();
+        let fill = |img: &RgbaImage| shade(img, button.left() + px(4.), at.y);
+        let keys = Modifiers::none();
+        assert!(fill(&image) > background, "{id} at rest");
+        desk.hands.simulate_mouse_move(at, None, keys);
+        let hover = fill(&desk.picture());
+        assert!(hover > fill(&image), "{id} hover");
+        desk.hands.simulate_mouse_down(at, Left, keys);
+        let pressed = fill(&desk.picture());
+        assert!(pressed > background && pressed < hover, "{id} pressed");
+        desk.hands.simulate_mouse_move(views.center(), Left, keys);
+        desk.hands.simulate_mouse_up(views.center(), Left, keys);
+    }
+    desk.keys("4");
+    let image = desk.picture();
+    assert_eq!(shade(&image, inbox, y), background);
+    assert!(shade(&image, activity, y) > background);
+}
+
+#[test]
+fn documents_only_show_read_copy_and_more_with_claims_in_the_menu() {
+    for (width, height) in SIZES {
+        let mut desk = assignment((width, height), "A short test of the viewfinder.");
+        let copy = desk.bounds("detail-copy");
+        let more = desk.bounds("detail-more");
+        for selector in ["detail-actions", "reply-field", "composer-field"] {
+            assert!(layout_probe::bounds(&mut desk.hands, selector).is_none());
+        }
+        assert_eq!(copy.right() + px(6.), more.left());
+        assert_eq!(copy.center().y, more.center().y);
+        assert!(more.right() <= px(width) && more.bottom() < px(height));
+        let buttons = desk.labels("Button");
+        assert_eq!(
+            buttons
+                .iter()
+                .filter(|b| b.starts_with("Task details and actions"))
+                .count(),
+            1
+        );
+        for label in ["Read", "Copy"] {
+            assert!(buttons.iter().any(|b| b == label), "{label} at {width}");
+        }
+        for label in ["Comment", "Ask", "Answer", "Claim", "Submit work"] {
+            assert!(!desk.has("Button", label));
+        }
+        assert_eq!(desk.labels("TextInput"), ["Filter tasks"]);
+        assert!(desk.labels("MultilineTextInput").is_empty());
+        desk.keep(&format!("actions-{width}"));
+
+        desk.hands.simulate_click(copy.center(), Modifiers::none());
+        assert!(desk.clipboard().contains("A short test of the viewfinder."));
+        desk.hands.simulate_click(more.center(), Modifiers::none());
+        assert!(desk.says("Status"));
+        let menu = desk.bounds("document-menu");
+        assert!((menu.right() - more.right()).abs() <= px(1.));
+        assert!(menu.top() > more.bottom() && menu.top() - more.bottom() <= px(12.));
+        desk.keys("x c 3 n");
+        assert!(desk.has("Dialog", "Task details"));
+        assert!(desk.chosen("ListItem").iter().any(|s| s == "Claim"));
+        assert!(!desk.rows().contains(&"All task actions".to_owned()));
+        desk.keys("escape");
+        assert!(!desk.says("Status"));
+        desk.press("Read");
+        let more = desk.bounds("detail-more");
+        assert_eq!(more.left(), desk.bounds("detail-copy").right() + px(6.));
+        assert!(desk.has("Button", "Back"));
+        assert_eq!(
+            desk.bounds("detail-back").left(),
+            desk.bounds("views").left()
+        );
+        assert!(desk.labels("TextInput").is_empty(), "reader at {width}");
+        desk.keep(&format!("reading-actions-{width}"));
+        desk.press("Back");
+        desk.keys("c");
+        assert!(!desk.has("Button", "Release claim"));
+        let more = desk.bounds("detail-more");
+        assert!(!desk.says("Status"));
+        assert!(!desk.says("Assignee"));
+        desk.hands.simulate_click(more.center(), Modifiers::none());
+        assert!(desk.says("Urgent"));
+        assert!(desk.says("Status"));
+        assert!(desk.says("Assignee"));
+        let items = desk.rows();
+        assert!(items.iter().any(|s| s == "Release claim"), "{items:?}");
+        assert!(items.iter().any(|s| s == "Renew claim"));
+        assert!(!items.iter().any(|s| s == "Claim"));
+        desk.keep(&format!("details-{width}"));
+        desk.keys("down enter");
+        assert!(desk.has("Status", "Released."));
+        desk.keep(&format!("claimed-{width}"));
+    }
+
+    let mut empty = assignment(SIZES[2], "");
+    assert!(!empty.has("Button", "Copy"));
+    let more = empty.bounds("detail-more");
+    empty.hands.simulate_click(more.center(), Modifiers::none());
+    assert!(empty.says("Status"));
+}
+
+#[test]
+fn a_blocking_question_keeps_its_outline_until_someone_answers() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[0]);
+    const BLOCKER: &str = "Blocking question: work waits for the answer";
+    assert!(desk.has("Group", BLOCKER));
+    assert!(!desk.says("blocks the work"));
+    let outline = desk.bounds("blocking-question");
+    assert!(outline.bottom() <= px(SIZES[0].1));
+    // Count visible runs on the straight part of the outline. The default
+    // 2-on, 1-off border would put over 200 short marks across this row.
+    let picture = desk.picture();
+    let scale = picture.width() as f32 / SIZES[0].0;
+    let pixel = |p: Pixels| (f32::from(p) * scale).round() as u32;
+    let width = outline.size.width - px(32.);
+    let mut runs = 0;
+    let mut was_orange = false;
+    for x in pixel(outline.left() + px(16.))..pixel(outline.right() - px(16.)) {
+        let orange = (pixel(outline.top())..pixel(outline.top() + px(2.))).any(|y| {
+            let [r, g, b, _] = picture.get_pixel(x, y).0;
+            r > 120 && r > g && g > b
+        });
+        runs += usize::from(orange && !was_orange);
+        was_orange = orange;
+    }
+    assert!(
+        (15.0..=19.0).contains(&(f32::from(width) / runs as f32)),
+        "{runs} dashes"
+    );
+    desk.keep("blocking-question");
+    // Simulate the answer arriving from the CLI. There is no inline composer.
+    let question_id = desk.act(|session, _| {
+        session
+            .state()
+            .questions
+            .values()
+            .find(|q| {
+                q.blocking && q.answer.is_none() && q.status == war_core::QuestionStatus::Open
+            })
+            .unwrap()
+            .id
+            .clone()
+    });
+    desk.act(|session, cx| {
+        session.act(
+            Command::AnswerQuestion {
+                question_id,
+                body: "Check the documents first.".into(),
+            },
+            None,
+            cx,
+        )
+    });
+    assert!(!desk.has("Group", BLOCKER));
+    assert!(desk.act(|s, _| s.state().questions.values().any(|q| {
+        q.blocking
+            && q.answer
+                .as_ref()
+                .is_some_and(|a| a.body == "Check the documents first.")
+    })));
+    desk.keep("answered-question");
+}
+
+#[test]
+fn old_writing_shortcuts_cannot_open_an_editor_or_change_the_task() {
+    let mut desk = assignment((1512., 948.), "An exposure bracket.");
+    let before = desk.act(|session, _| session.state().activity.len());
+    for key in [
+        "w", "q", "m", "r", "shift-r", "s", "a", "d", "shift-d", "p", "shift-p", "e", "o",
+    ] {
+        desk.keys(key);
+        assert_eq!(desk.labels("TextInput"), ["Filter tasks"], "{key}");
+        assert!(desk.labels("MultilineTextInput").is_empty());
+        assert!(desk.labels("Dialog").is_empty());
+    }
+    assert_eq!(
+        desk.act(|session, _| session.state().activity.len()),
+        before
+    );
+    desk.keep("wide-viewer");
+}
+
+#[test]
+fn the_inset_rule_can_still_be_dragged_at_its_ends() {
+    use gpui::{MouseButton::Left, point};
+
+    let mut desk = assignment(SIZES[0], "One exposure.");
+    let handle = desk.bounds("splitter");
+    assert!(crate::layout_probe::bounds(&mut desk.hands, "detail-actions").is_none());
+    let picture = desk.picture();
+    let scale = picture.width() as f32 / SIZES[0].0;
+    let pixel = |at: Pixels| (f32::from(at) * scale) as u32;
+    let edge = pixel(handle.center().x);
+    let top = pixel(handle.top() + px(2.));
+    let bottom = pixel(handle.bottom() - px(2.));
+    let background = picture.get_pixel(edge, bottom);
+    assert_eq!(picture.get_pixel(edge, top), background);
+    assert_ne!(
+        picture.get_pixel(edge, pixel(handle.center().y)),
+        background
+    );
+    // The old footer separator would cross this clear gutter.
+    let gutter = pixel(handle.right() + px(3.));
+    for y in pixel(handle.bottom() - px(64.))..bottom {
+        assert_eq!(picture.get_pixel(gutter, y), background);
+    }
+    let start = point(handle.center().x, handle.top() + px(2.));
+    let end = start + point(px(40.), px(0.));
+    let keys = Modifiers::none();
+    desk.hands.simulate_mouse_down(start, Left, keys);
+    desk.hands
+        .simulate_mouse_move(start + point(px(8.), px(0.)), Left, keys);
+    desk.hands.simulate_mouse_move(end, Left, keys);
+    desk.hands.simulate_mouse_up(end, Left, keys);
+    assert!(desk.bounds("splitter").left() > handle.left() + px(30.));
+}
+
 /// The scenes of the demo, and what is one step further: where it opens, and what somebody does there.
 fn screens() -> Vec<(&'static str, Scene, Deed)> {
     let further: [(_, _, Deed); 13] = [
         ("activity-solo", Scene::Empty, |desk| desk.keys("4")),
-        ("answer", Scene::Inbox, |desk| desk.keys("w")),
+        ("details", Scene::Inbox, |desk| {
+            desk.press("Task details and actions")
+        }),
         ("new-project", Scene::Projects, |desk| desk.keys("shift-n")),
         ("filtered", Scene::Tasks, |desk| desk.choose("f", "Blocked")),
         ("nothing-found", Scene::Tasks, |desk| {
@@ -294,7 +558,9 @@ fn screens() -> Vec<(&'static str, Scene, Deed)> {
             desk.keys("cmd-k");
             desk.write("sparse");
         }),
-        ("assignee", Scene::Tasks, |desk| desk.keys("a")),
+        ("add-agent", Scene::Tasks, |desk| {
+            desk.choose("cmd-k", "Add an agent")
+        }),
         ("members", Scene::Inbox, |desk| {
             desk.choose("cmd-k", "Members")
         }),
@@ -430,7 +696,11 @@ fn the_top_line_fits_every_window() {
             for width in [1180., 1100., 1099., 960., 880., 879., 820., 819., 760.] {
                 desk.resize((width, 480.));
                 let [views, tools, last] =
-                    ["views", "tools", "settings"].map(|part| desk.bounds(part));
+                    ["views", "tools", "workspace"].map(|part| desk.bounds(part));
+                // Release probes measure inside the tab's 1 pt focus ring.
+                // Search has no such border. Compare their outer edges in both builds.
+                #[cfg(not(debug_assertions))]
+                let last = last.dilate(px(1.));
                 let place =
                     format!("{name}, online: {online}, {width}: {views:?} {tools:?} {last:?}");
                 assert_eq!(views.left(), px(100.), "{place}");
@@ -441,12 +711,16 @@ fn the_top_line_fits_every_window() {
                     assert!(desk.has("Tab", tab), "{tab}, {place}");
                 }
                 let switch = format!("Switch workspace: {name}");
-                for button in [&switch, "Search and commands", "Settings"] {
+                let search = desk.bounds("global-search");
+                assert_eq!(search.right() + px(6.), last.left(), "{place}");
+                assert!(search.size.width >= px(68.), "{place} {search:?}");
+                assert!(!desk.has("Button", "Settings"));
+                for button in [&switch, "Search and commands"] {
                     assert!(desk.has("Button", button), "{button}, {place}");
                 }
                 // No letter is missing, neither of a name like this one nor of the word for it.
                 if name.len() < 20 || width < 820. {
-                    let shown = desk.bounds("workspace").size.width;
+                    let shown = last.size.width;
                     let whole = if width < 820. { &mut word } else { &mut whole };
                     assert_eq!(shown, *whole.get_or_insert(shown), "{place}");
                 }
@@ -506,8 +780,10 @@ fn another_workspace_is_two_steps_away() {
         desk.keys("cmd-a");
         desk.write(text);
     }
+    assert!(desk.act(|session, _| session.has_unsent()));
     desk.press("Create workspace");
     assert!(desk.has("Button", "Switch workspace: Second"));
+    assert!(!desk.act(|session, _| session.has_unsent()));
 
     desk.act(|session, _| ["Alpha", "Beta"].map(|name| session.add_profile(name)));
     desk.choose("cmd-shift-o", "Beta");
@@ -621,19 +897,31 @@ fn every_place_has_a_word_and_a_key() {
     ];
     for page in pages {
         desk.choose("cmd-k", page);
-        assert_eq!(desk.chosen("Tab"), [page]);
+        assert!(desk.has("Heading", page));
+        let heading = desk.bounds(page);
+        assert!(
+            heading.top() >= crate::room::BAR && heading.bottom() <= px(SIZES[2].1),
+            "{page} is outside the viewport at {heading:?}"
+        );
+        assert!(desk.chosen("Tab").is_empty());
         desk.keys("escape");
         assert_eq!(desk.chosen("Tab"), ["Activity"], "Escape leads back");
     }
     // The way out with the pointer is any view.
     for (open, back) in [
-        ((|desk| desk.press("Settings")) as Deed, "Activity"),
+        (
+            (|desk| desk.choose("cmd-shift-o", "Settings")) as Deed,
+            "Activity",
+        ),
         (|desk| desk.keys("cmd-,"), "Projects"),
     ] {
         open(&mut desk);
         for page in pages {
-            desk.press(page);
-            assert_eq!(desk.chosen("Tab"), [page]);
+            assert!(
+                desk.has("Heading", page),
+                "one scrolling page includes {page}"
+            );
+            assert!(!desk.has("Tab", page));
         }
         desk.press(back);
         assert_eq!(desk.chosen("Tab"), [back]);
@@ -720,23 +1008,8 @@ fn activity_is_searched_from_the_top_line() {
 
 /// A question, a review and a claim, and what the app says about each.
 #[test]
-fn the_keyboard_is_enough_to_work() {
+fn the_keyboard_can_claim_renew_and_release() {
     let mut desk = Desk::open(Scene::Inbox, SIZES[0]);
-    // The first thing in the inbox is a question.
-    desk.keys("w");
-    desk.write("Check the documents first.");
-    desk.send();
-    assert!(desk.has("Status", "Answer sent."));
-
-    desk.choose("cmd-k", "Compare sparse attention variants at 1M tokens");
-    desk.keys("r");
-    desk.write("Both seeds agree.");
-    desk.send();
-    assert!(desk.has("Alert", "Approve, request changes, or only comment?"));
-    desk.keys("cmd-shift-a");
-    desk.send();
-    assert!(desk.has("Status", "Review sent."));
-
     desk.choose("cmd-k", "Write the abstract");
     desk.keys("c");
     assert!(
@@ -744,6 +1017,194 @@ fn the_keyboard_is_enough_to_work() {
             .iter()
             .any(|text| text.starts_with("Yours until "))
     );
+    desk.choose("cmd-k", "Renew claim");
+    desk.keys("shift-c");
+    assert!(desk.has("Status", "Released."));
+}
+
+#[test]
+fn project_actions_browse_the_work_without_editing_it() {
+    let mut desk = Desk::open(Scene::Projects, SIZES[2]);
+    let search = desk.bounds("list-search");
+    let plus = desk.bounds("new-project");
+    assert_eq!(search.top(), plus.top());
+    assert_eq!(search.size.height, plus.size.height);
+    for button in ["Edit", "Archive", "Add task"] {
+        assert!(!desk.has("Button", button));
+    }
+    assert!(crate::layout_probe::bounds(&mut desk.hands, "detail-actions").is_none());
+    desk.keep("project-quiet");
+    desk.press("Project actions");
+    let items = desk.rows();
+    assert!(
+        items.ends_with(&["View tasks", "Add task"].map(String::from)),
+        "{items:?}"
+    );
+    desk.keep("project-options");
+    desk.keys("enter");
+    assert_eq!(desk.chosen("Tab"), ["Tasks"]);
+    assert!(desk.has("Button", "Clear filters"));
+}
+
+#[test]
+fn the_command_palette_does_not_offer_writing_or_management() {
+    let mut desk = assignment(SIZES[2], "Which lens?");
+    for command in [
+        "Comment",
+        "Ask",
+        "Answer",
+        "Submit work",
+        "Edit",
+        "Complete",
+        "Request review",
+        "Withdraw question",
+        "Set priority",
+        "Assign",
+        "Cancel task",
+    ] {
+        desk.keys("cmd-k");
+        desk.write(command);
+        let hits = desk.rows();
+        assert!(!hits.iter().any(|v| v == command), "{command}: {hits:?}");
+        desk.keys("escape");
+    }
+}
+
+#[test]
+fn review_details_are_read_only_and_can_be_claimed() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    desk.choose("cmd-k", "Compare sparse attention variants at 1M tokens");
+    desk.press("Task details and actions");
+    assert!(desk.says("Priority"));
+    assert!(desk.rows().iter().any(|s| s == "Claim review"));
+    assert!(!desk.rows().iter().any(|s| s == "Review"));
+    desk.keep("review-options");
+    desk.keys("enter");
+    assert!(
+        desk.labels("Status")
+            .iter()
+            .any(|s| s.starts_with("You review it."))
+    );
+    desk.press("Task details and actions");
+    assert!(desk.rows().iter().any(|s| s == "Release review"));
+    assert!(desk.rows().iter().any(|s| s == "Renew review claim"));
+    desk.keys("escape shift-c");
+    assert!(desk.has("Status", "Released."));
+}
+
+#[test]
+fn a_withdrawn_review_cannot_turn_into_a_task_claim() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    let title = "Compare sparse attention variants at 1M tokens";
+    desk.choose("cmd-k", title);
+    desk.press("Task details and actions");
+    assert!(
+        desk.chosen("ListItem")
+            .iter()
+            .any(|item| item == "Claim review")
+    );
+    let task_id = desk.act(|session, cx| {
+        let state = session.state();
+        let task = state
+            .tasks
+            .values()
+            .find(|task| task.title == title)
+            .unwrap();
+        let review = state
+            .reviews
+            .values()
+            .find(|r| r.task_id == task.id && r.status == war_core::ReviewStatus::Pending)
+            .unwrap();
+        session.act(
+            Command::WithdrawReview {
+                review_id: review.id.clone(),
+            },
+            None,
+            cx,
+        );
+        task.id.clone()
+    });
+    let before = desk.act(|session, _| session.state().seq);
+    desk.keys("enter");
+    assert!(desk.has(
+        "Status",
+        "This work changed. Check the available claims again."
+    ));
+    desk.act(|session, _| {
+        let state = session.state();
+        assert_eq!(state.seq, before);
+        assert!(state.tasks[&task_id].claim.is_none());
+    });
+}
+
+#[test]
+fn settings_scroll_and_shortcuts_leave_hidden_work_alone() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    let before = desk.act(|session, _| session.state().seq);
+    desk.press("Task details and actions");
+    assert!(!desk.rows().iter().any(|row| row == "Release claim"));
+    desk.keys("escape shift-c");
+    desk.keys("cmd-,");
+    let account = desk.bounds("Account");
+    desk.keys("cmd-down");
+    assert!(desk.bounds("Agents and devices").bottom() < px(SIZES[2].1));
+    desk.keys("cmd-up");
+    assert_eq!(desk.bounds("Account"), account);
+    desk.keys("x c shift-c cmd-k");
+    for label in [
+        "Mark as read",
+        "Read",
+        "Copy as Markdown",
+        "Claim",
+        "Release claim",
+    ] {
+        assert!(!desk.rows().iter().any(|row| row == label));
+    }
+    desk.keys("escape escape");
+    assert_eq!(desk.act(|session, _| session.state().seq), before);
+}
+
+#[test]
+fn the_task_list_starts_with_just_search_and_add() {
+    for (width, height) in SIZES {
+        let mut desk = Desk::open(Scene::Tasks, (width, height));
+        let search = desk.bounds("list-search");
+        let plus = desk.bounds("new-task");
+        assert_eq!(search.top(), plus.top());
+        assert_eq!(search.size.height, px(28.));
+        assert_eq!(search.size.height, plus.size.height);
+        assert_eq!(search.right() + px(6.), plus.left());
+        for name in ["My tasks", "Show finished", "Add filter"] {
+            assert!(!desk.nodes().iter().any(|node| node.label == name));
+        }
+        assert!(desk.has("Button", "New task"));
+        // The field keeps its surface up to the edge, even when it has focus.
+        let check_fills = |desk: &mut Desk, names: &[&'static str]| {
+            let image = desk.picture();
+            let scale = image.width() as f32 / width;
+            let pixel = |p: Pixels| (f32::from(p) * scale).round() as u32;
+            for name in names {
+                let bounds = desk.bounds(name);
+                let at = pixel(bounds.center().y);
+                for x in pixel(bounds.left())..pixel(bounds.left() + px(5.)) {
+                    let [red, green, blue, _] = image.get_pixel(x, at).0;
+                    assert_eq!([red, green, blue], [27; 3], "{name} at {x}, {at}");
+                }
+            }
+        };
+        check_fills(&mut desk, &["list-search", "global-search", "new-task"]);
+        desk.keys("cmd-f");
+        assert_eq!(desk.focused(), "Filter tasks");
+        check_fills(&mut desk, &["list-search"]);
+        desk.hands.simulate_click(plus.center(), Modifiers::none());
+        assert_eq!(desk.focused(), "Task title");
+        check_fills(
+            &mut desk,
+            &["compose-title", "compose-body", "compose-buttons"],
+        );
+        desk.keys("escape n");
+        assert_eq!(desk.focused(), "Task title");
+    }
 }
 
 /// Whatever makes a list shorter shows that it does, and one press takes it away.
@@ -763,8 +1224,14 @@ fn a_filter_is_easy_to_see_and_to_clear() {
             "Remove the filter In review",
         ),
         (|desk| desk.choose("f", "High priority"), "Clear filters"),
-        (|desk| desk.press("My tasks"), "My tasks"),
-        (|desk| desk.press("Show finished"), "Show finished"),
+        (
+            |desk| desk.choose("f", "My tasks"),
+            "Remove the filter My tasks",
+        ),
+        (
+            |desk| desk.choose("cmd-k", "Show finished"),
+            "Remove the filter Show finished",
+        ),
         (|desk| (desk.keys("cmd-f"), desk.write("paper")).1, "Clear"),
         (
             |desk| (desk.keys("/"), desk.write("nothing like it")).1,
@@ -788,7 +1255,8 @@ fn clearing_a_search_keeps_the_selected_task_in_view() {
     let mut desk = Desk::open(Scene::ManyTasks, (760., 480.));
     for clear in ["escape", "Clear", "Clear filters"] {
         if clear == "Clear filters" {
-            desk.press("Show finished");
+            // Clearing the previous search leaves the cursor in a text field.
+            desk.choose("cmd-k", "Show finished");
         }
         desk.keys("cmd-f");
         desk.write("run 5554");
@@ -809,7 +1277,9 @@ fn an_admin_invites_and_a_member_learns_who_can() {
     let mut desk = Desk::open(Scene::Inbox, SIZES[0]);
     let guest = PrivateIdentity::ephemeral(ActorKind::Human).unwrap();
     desk.choose("cmd-k", "Invite someone");
+    assert!(!desk.act(|session, _| session.has_unsent()));
     desk.write("Alex");
+    assert!(desk.act(|session, _| session.has_unsent()));
     desk.keys("enter");
     assert_eq!(desk.labels("Alert").len(), 1);
     assert_ne!(
@@ -821,6 +1291,7 @@ fn an_admin_invites_and_a_member_learns_who_can() {
     desk.paste(encode_identity(guest.public()));
     desk.keys("enter");
     assert!(desk.has("Status", "Invitation created. Copy it, and send it."));
+    assert!(!desk.act(|session, _| session.has_unsent()));
     desk.press("Copy invitation");
     let invitation = decode_invitation(&desk.clipboard()).unwrap().invitation;
     assert_eq!(
@@ -833,7 +1304,7 @@ fn an_admin_invites_and_a_member_learns_who_can() {
     assert!(!desk.has("Button", "Invite someone"));
     desk.keys("escape");
     desk.choose("cmd-k", "Invite someone");
-    assert_eq!(desk.chosen("Tab"), ["Members"]);
+    assert!(desk.has("Heading", "Members"));
     assert!(desk.says("Only an admin can invite people"));
     assert!(!desk.has("Button", "Create invitation"));
 }

@@ -4,13 +4,19 @@ use gpui::Rgba;
 
 pub const BG: Rgba = hex(0x080808, 1.);
 pub const PANEL: Rgba = hex(0x0b0b0b, 1.);
-/// Separators, selected rows, default buttons.
+/// Separators, selected rows.
 pub const FRAME: Rgba = hex(0x161616, 1.);
 pub const TEXT: Rgba = hex(0xdcdcdc, 1.);
 pub const MUTED: Rgba = hex(0xdcdcdc, 0.68);
 /// The quietest tone that still reads at 4.5:1 on `BG`.
 pub const FAINT: Rgba = hex(0xdcdcdc, 0.53);
+/// A hovered row or top-level navigation item.
 pub const HOVER: Rgba = hex(0xdcdcdc, 0.04);
+/// One opaque fill for fields and secondary controls, even on floating panels.
+pub const CONTROL: Rgba = hex(0x1b1b1b, 1.);
+pub const CONTROL_HOVER: Rgba = hex(0xffffff, 0.11);
+/// A selected page tab or toggled icon button.
+pub const CONTROL_SELECTED: Rgba = hex(0xffffff, 0.17);
 pub const SUCCESS: Rgba = hex(0x22f566, 1.);
 /// Needs a person: blocked, failed, destructive. Also the focus ring.
 pub const ACTION: Rgba = hex(0xf0682a, 1.);
@@ -66,6 +72,17 @@ mod tests {
         }
         for color in [TEXT, MUTED, SUCCESS, ACTION, WORKING, REVIEW] {
             assert!(contrast(color, FRAME) >= 4.5, "{color:?} on a selected row");
+        }
+        for surface in [BG, PANEL, FRAME] {
+            for (color, fill) in [
+                (MUTED, CONTROL),
+                (ACTION, CONTROL),
+                (TEXT, CONTROL_HOVER),
+                (TEXT, CONTROL_SELECTED),
+            ] {
+                let ratio = contrast(color, surface.blend(fill));
+                assert!(ratio >= 4.5, "{color:?} on {fill:?} is {ratio}");
+            }
         }
     }
 }

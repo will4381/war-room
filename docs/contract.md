@@ -83,6 +83,21 @@ An event carries only the records it changed. If one brings a task that the clie
 being reopened, its submissions, reviews and questions are missing too, and so are their inbox items: `query task`, follow
 `older`, and `State::put` the reply.
 
+## Private releases
+
+Only a signed-in human member can query releases. These reads do not advance the workspace sequence.
+
+| Query | Result |
+| --- | --- |
+| `release { target }` | `release` with `target`, `version`, `bytes` and the detached OpenSSH `signature`, or `null` for an absent build |
+| `release_part { target, version, index }` | `release_part` with one standard Base64 string. Index starts at zero. |
+
+Targets are `macos-aarch64`, `macos-x86_64`, `linux-aarch64` and `linux-x86_64`. Version is
+canonical decimal `X.Y.Z`. A bundle must be nonempty and at most 64 MiB.
+Each part decodes to exactly 768 KiB except the last, which holds the remainder. Access is checked
+again before delivery. The signature covers the complete bundle. The installed updater checks it against
+its own release key before unpacking and comparing the target and version in `release.json`.
+
 ## Worker integration
 
 ```rust

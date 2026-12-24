@@ -3,11 +3,11 @@
 use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    App, Context, DismissEvent, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     HighlightStyle, MouseButton, ScrollStrategy, SharedString, StyledText, Task,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
-use war_core::{ActorKind, Id, Millis, Priority, SearchKind, State, Target};
+use war_core::{ActorKind, Id, Millis, Priority, SearchKind, State, Target, TaskStatus};
 use war_motion::{AnimationExt, snap};
 use war_protocol::{Query, QueryResult};
 use war_ui::{
@@ -15,17 +15,20 @@ use war_ui::{
     beam::{TURN, beam},
     color, icon, keycap,
     orb::{Orb, OrbSize, orb},
-    row, separator,
+    row, separator, status,
 };
 
 use crate::{
     fuzzy,
     input::{Input, InputEvent},
     keys::{Down, PageDown, PageUp, Up},
-    lists::priority_word,
+    layout_probe::LayoutProbe,
+    lists::{priority_word, task_status},
     look::{GLYPH, one_line},
     portraits::{Face, SMALL},
-    session::{Session, SessionEvent},
+    room::BAR,
+    session::{Session, SessionEvent, status_word},
+    time,
 };
 
 const ROW: f32 = 36.;
@@ -44,7 +47,7 @@ const SEARCH_DELAY: Duration = Duration::from_millis(180);
 const SEARCH_MIN_CHARS: usize = 3;
 const SEARCH_LIMIT: usize = 30;
 
-pub type Run = Rc<dyn Fn(&mut Window, &mut App)>;
+type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub struct Item {
@@ -56,7 +59,7 @@ pub struct Item {
     pub checked: bool,
     /// Whose name the label is.
     pub face: Option<Face>,
-    pub run: Run,
+    pub(crate) run: Run,
 }
 
 impl Item {
@@ -98,14 +101,24 @@ struct Hit {
     ranges: Vec<Range<usize>>,
 }
 
+/// Document menus are deliberately small. Only the command palette and pickers have a search field.
+enum Mode {
+    Search {
+        input: Entity<Input>,
+        workspace: bool,
+    },
+    Document {
+        focus: FocusHandle,
+        task: Option<Id>,
+    },
+}
+
 pub struct Palette {
-    input: Entity<Input>,
+    mode: Mode,
     items: Vec<Item>,
     hits: Vec<Hit>,
     selected: usize,
     scroll: UniformListScrollHandle,
-    /// Also asks the server, which knows the text of revisions and of old comments.
-    searches: bool,
     found: Vec<Item>,
     searching: Option<Task<()>>,
     /// The question is with the server. The wait before it does not count.
@@ -116,7 +129,10 @@ impl EventEmitter<DismissEvent> for Palette {}
 
 impl Focusable for Palette {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+        match &self.mode {
+            Mode::Search { input, .. } => input.focus_handle(cx),
+            Mode::Document { focus, .. } => focus.clone(),
+        }
     }
 }
 
@@ -135,14 +151,35 @@ impl Palette {
             InputEvent::Escape => cx.emit(DismissEvent),
         })
         .detach();
+        Self::build(
+            Mode::Search {
+                input,
+                workspace: searches,
+            },
+            items,
+            cx,
+        )
+    }
+
+    pub fn document(task: Option<Id>, items: Vec<Item>, cx: &mut Context<Self>) -> Self {
+        Self::build(
+            Mode::Document {
+                focus: cx.focus_handle(),
+                task,
+            },
+            items,
+            cx,
+        )
+    }
+
+    fn build(mode: Mode, items: Vec<Item>, cx: &mut Context<Self>) -> Self {
         let selected = items.iter().position(|item| item.checked).unwrap_or(0);
         let mut this = Self {
-            input,
+            mode,
             items,
             hits: vec![],
             selected,
             scroll: UniformListScrollHandle::new(),
-            searches,
             found: vec![],
             searching: None,
             asking: false,
@@ -162,7 +199,10 @@ impl Palette {
     }
 
     fn filter(&mut self, cx: &App) {
-        let query = self.input.read(cx).text().trim();
+        let query = match &self.mode {
+            Mode::Search { input, .. } => input.read(cx).text().trim(),
+            Mode::Document { .. } => "",
+        };
         let mut hits: Vec<(i32, Hit)> = self
             .items
             .iter()
@@ -192,10 +232,17 @@ impl Palette {
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).text().trim().to_owned();
+        let Mode::Search {
+            input,
+            workspace: true,
+        } = &self.mode
+        else {
+            return;
+        };
+        let text = input.read(cx).text().trim().to_owned();
         // A task that is replaced ends without a word.
         self.asking = false;
-        self.searching = (self.searches && text.chars().count() >= SEARCH_MIN_CHARS).then(|| {
+        self.searching = (text.chars().count() >= SEARCH_MIN_CHARS).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SEARCH_DELAY).await;
                 let query = Query::Search {
@@ -230,7 +277,7 @@ impl Palette {
                             let label = if hit.snippet.is_empty() {
                                 hit.title.clone()
                             } else {
-                                hit.snippet
+                                crate::lists::excerpt(&hit.snippet, 200)
                             };
                             let show = move |_: &mut Window, cx: &mut App| {
                                 Session::global(cx).update(cx, |_, cx| {
@@ -327,46 +374,148 @@ impl Palette {
     }
 }
 
+/// Display only. Editing is an explicit choice from the task commands.
+fn task_facts(id: &Id, cx: &App) -> Option<Div> {
+    let session = Session::global(cx);
+    let session = session.read(cx);
+    let state = session.state();
+    let task = state.tasks.get(id)?;
+    let now = session.now();
+    let standing = task.status_at(now);
+    let mark = task_status(task, now);
+    let word = if mark == war_ui::Status::Blocked {
+        "Blocked"
+    } else {
+        status_word(standing)
+    };
+    let note = match (standing, task.active_claim(now)) {
+        (TaskStatus::InProgress, Some(claim)) => {
+            let who = session.who(&state, &claim.holder);
+            if task.is_blocked() {
+                format!("{word} · {who}")
+            } else {
+                format!("{word} · {who} until {}", time::short(claim.expires_at))
+            }
+        }
+        (TaskStatus::InReview, _) => format!("{word} · Revision {}", task.latest_version),
+        (TaskStatus::Done | TaskStatus::Cancelled, _) if let Some(at) = task.closed_at => {
+            format!("{word} · {}", time::short(at))
+        }
+        _ => word.to_string(),
+    };
+    let who = task
+        .assignee
+        .as_ref()
+        .map(|target| session.whom(&state, target));
+    let project = task
+        .project_id
+        .as_ref()
+        .and_then(|project| state.projects.get(project))
+        .map_or("None", |project| &project.name);
+    let row = |name: &'static str, value: SharedString, glyph: Option<gpui::AnyElement>| {
+        div()
+            .id(name)
+            .flex()
+            .items_center()
+            .h(px(28.))
+            .gap(px(7.))
+            .child(
+                one_line("property", name)
+                    .flex_none()
+                    .w(px(84.))
+                    .text_color(color::MUTED),
+            )
+            .children(glyph)
+            .child(one_line("value", value))
+    };
+    let face = who.as_ref().map(|_| {
+        Face::target(&state, task.assignee.as_ref())
+            .draw(session, SMALL)
+            .into_any_element()
+    });
+    Some(
+        div()
+            .px(px(18.))
+            .py(px(10.))
+            .child(row(
+                "Status",
+                note.into(),
+                Some(status(("status", task.number as u64), mark).into_any_element()),
+            ))
+            .child(row("Assignee", who.unwrap_or("Nobody".into()), face))
+            .child(row("Project", project.to_string().into(), None))
+            .child(row("Priority", priority_word(task.priority).into(), None)),
+    )
+}
+
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.hits.len();
         let (top, page) = layout(window.viewport_size().height.into());
+        let (input, facts) = match &self.mode {
+            Mode::Search { input, .. } => (Some(input.clone()), None),
+            Mode::Document { task, .. } => (None, task.as_ref().and_then(|id| task_facts(id, cx))),
+        };
+        let searchable = input.is_some();
         let panel = div()
             .id("palette")
             .relative()
             .occlude()
-            .w(px(620.))
+            .w(px(if searchable {
+                620.
+            } else if facts.is_some() {
+                376.
+            } else {
+                216.
+            }))
+            .when(!searchable, |el| {
+                el.layout_probe("document-menu")
+                    .role(gpui::Role::Dialog)
+                    .aria_label(if facts.is_some() {
+                        "Task details"
+                    } else {
+                        "Project actions"
+                    })
+                    .shadow_lg()
+            })
             .max_w_full()
             .rounded(RADIUS * 2.)
             .bg(color::PANEL)
             .border_1()
             .border_color(color::FRAME)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(SEARCH_HEIGHT))
-                    .px(px(18.))
-                    .gap(px(10.))
-                    .type_prose()
-                    .child(icon(Icon::Search, color::FAINT).size(GLYPH))
-                    .child(div().flex_1().min_w_0().child(self.input.clone()))
-                    .when(self.asking, |el| {
-                        el.child(orb("searching", Orb::Searching, OrbSize::Inline))
-                    })
-                    .when(!self.asking && count > page, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .type_label()
-                                .text_color(color::FAINT)
-                                .child(format!("{} of {count}", self.selected + 1)),
-                        )
-                    }),
-            )
-            .child(separator())
-            .when(count == 0, |el| {
+            .when_some(input, |el, input| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(SEARCH_HEIGHT - 16.))
+                        .m(px(8.))
+                        .bg(color::CONTROL)
+                        .rounded(RADIUS)
+                        .px(px(18.))
+                        .gap(px(10.))
+                        .type_prose()
+                        .child(icon(Icon::Search, color::FAINT).size(GLYPH))
+                        .child(div().flex_1().min_w_0().child(input))
+                        .when(self.asking, |el| {
+                            el.child(orb("searching", Orb::Searching, OrbSize::Inline))
+                        })
+                        .when(!self.asking && count > page, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .type_label()
+                                    .text_color(color::FAINT)
+                                    .child(format!("{} of {count}", self.selected + 1)),
+                            )
+                        }),
+                )
+            })
+            .when_some(facts, |el, facts| {
+                el.child(facts).when(count > 0, |el| el.child(separator()))
+            })
+            .when(searchable && count == 0, |el| {
                 el.child(
                     div()
                         .px(px(18.))
@@ -391,23 +540,50 @@ impl Render for Palette {
                 el.child(div().py(px(LIST_PADDING)).child(list))
             })
             // Over the border, and last, so that nothing covers it.
-            .child(
-                beam("palette-edge", RADIUS * 2.)
-                    .once(TURN)
-                    .strength(0.7)
-                    .outset(px(1.)),
-            );
+            .when(searchable, |el| {
+                el.child(
+                    beam("palette-edge", RADIUS * 2.)
+                        .once(TURN)
+                        .strength(0.7)
+                        .outset(px(1.)),
+                )
+            });
         div()
-            .key_context("Palette")
+            .key_context(if searchable {
+                "Palette"
+            } else {
+                "Palette Inspector"
+            })
+            .when(!searchable, |el| {
+                el.track_focus(&self.focus_handle(cx))
+                    .on_action(
+                        cx.listener(|this, _: &crate::keys::NextControl, _, cx| this.step(1, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &crate::keys::PreviousControl, _, cx| {
+                            this.step(-1, cx)
+                        }),
+                    )
+                    .on_action(cx.listener(|_, _: &crate::keys::Back, _, cx| cx.emit(DismissEvent)))
+                    .on_action(cx.listener(|this, _: &crate::keys::Open, window, cx| {
+                        this.choose(this.selected, window, cx)
+                    }))
+            })
             .absolute()
             .inset_0()
             .occlude()
             .flex()
-            .justify_center()
             .items_start()
-            .pt(px(top))
-            .px(px(24.))
-            .bg(gpui::Hsla::from(color::BG).opacity(0.6))
+            .when(searchable, |el| {
+                el.justify_center()
+                    .pt(px(top))
+                    .px(px(24.))
+                    .bg(gpui::Hsla::from(color::BG).opacity(0.6))
+            })
+            .when(!searchable, |el| {
+                // Sit against the same edge as …, just below the two header rows.
+                el.justify_end().pt(BAR * 2.).pr(px(12.))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.emit(DismissEvent)),

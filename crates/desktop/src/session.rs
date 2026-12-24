@@ -229,6 +229,8 @@ pub struct Prefs {
     /// x, y, width, height
     pub bounds: Option<[f32; 4]>,
     pub menu_bar: bool,
+    /// Somebody let War Room look for updates in Downloads, so that macOS does not ask when it looks by itself.
+    pub downloads: bool,
 }
 
 impl Default for Prefs {
@@ -237,6 +239,7 @@ impl Default for Prefs {
             list_width: 440.,
             bounds: None,
             menu_bar: true,
+            downloads: false,
         }
     }
 }
@@ -328,8 +331,10 @@ pub struct Session {
     identity: Option<Arc<PrivateIdentity>>,
     me: Actor,
 
-    /// Operations without an answer yet, with the record that each one is about.
-    sending: HashMap<Id, Id>,
+    /// Whatever is on its way holds a clone until there is an answer, also after another workspace was opened.
+    flying: Arc<()>,
+    /// Open setup and settings forms keep a token after an edit. Their values stay in the form.
+    editing: Arc<()>,
     notice: Option<Notice>,
     /// Unsent text, by where and what it was written for. Only in memory.
     drafts: HashMap<Scope, HashMap<String, String>>,
@@ -378,7 +383,8 @@ impl Session {
                 identity_id: Id::new(),
                 kind: ActorKind::Human,
             },
-            sending: HashMap::new(),
+            flying: Arc::default(),
+            editing: Arc::default(),
             notice: None,
             drafts: HashMap::new(),
             sent: HashMap::new(),
@@ -447,8 +453,32 @@ impl Session {
     pub fn notice(&self) -> Option<&Notice> {
         self.notice.as_ref()
     }
-    pub fn is_sending(&self, subject: &str) -> bool {
-        self.sending.values().any(|id| id == subject)
+    /// The open connection. Every other one has another ID, also to the same workspace.
+    pub fn connection(&self) -> Option<Id> {
+        let link = self.link.as_ref().filter(|_| self.is_online())?;
+        Some(link.welcome()?.session_id.clone())
+    }
+    /// The connection that can fetch a release. The server gives one only to people.
+    pub fn release_client(&self) -> Option<(Handle, Client)> {
+        match &self.link {
+            Some(Link::Live(client)) if self.is_online() && self.me.kind == ActorKind::Human => {
+                Some((self.runtime.clone(), client.clone()))
+            }
+            _ => None,
+        }
+    }
+    /// Something is on its way to a server, from any workspace.
+    pub fn is_busy(&self) -> bool {
+        Arc::strong_count(&self.flying) > 1 || self.sent.values().any(|s| s.answer.is_some())
+    }
+    pub fn protect_form(&self) -> Arc<()> {
+        self.editing.clone()
+    }
+    /// A relaunch would lose a draft, an edited form or a send without confirmation.
+    pub fn has_unsent(&self) -> bool {
+        Arc::strong_count(&self.editing) > 1
+            || self.sent.values().any(|s| s.unsure)
+            || self.drafts.values().any(|d| !d.is_empty())
     }
     #[cfg(feature = "demo")]
     pub fn demo(&self) -> Option<&crate::demo::Server> {
@@ -814,7 +844,9 @@ impl Session {
                 first => first,
             }
         });
+        let flying = self.flying.clone();
         cx.spawn(async move |this, cx| {
+            let _flying = flying;
             let client = match connecting.await {
                 Ok(Ok(client)) => client,
                 Ok(Err(error)) => {
@@ -952,7 +984,6 @@ impl Session {
         self.identity = None;
         self.endpoint = None;
         self.status = Status::Connecting { error: None };
-        self.sending.clear();
         self.here.clear();
         self.notice = None;
         self.announced = PresenceUpdate::default();
@@ -1100,12 +1131,12 @@ impl Session {
         let Some(link) = self.link.clone() else {
             return Task::ready(Err(Error::Closed));
         };
-        self.sending.insert(op_id.clone(), subject(&command));
+        let flying = self.flying.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = link.command(op_id.clone(), command).await;
-            this.update(cx, |this, cx| {
-                this.sending.remove(&op_id);
+            let result = link.command(op_id, command).await;
+            drop(flying);
+            this.update(cx, |_, cx| {
                 cx.notify();
             })
             .ok();
@@ -1509,42 +1540,6 @@ pub fn target_name(state: &State, target: &Target) -> SharedString {
 
 pub fn actor_name(state: &State, actor: &Actor) -> SharedString {
     target_name(state, &actor.as_target())
-}
-
-/// The record that a command is about, to show that it is on its way.
-fn subject(command: &Command) -> Id {
-    use Command as C;
-    match command {
-        C::UpdateTask { task_id, .. }
-        | C::MoveTask { task_id, .. }
-        | C::AssignTask { task_id, .. }
-        | C::ClaimTask { task_id, .. }
-        | C::RenewClaim { task_id, .. }
-        | C::ReleaseClaim { task_id }
-        | C::CompleteTask { task_id, .. }
-        | C::CancelTask { task_id, .. }
-        | C::ReopenTask { task_id }
-        | C::SubmitWork { task_id, .. }
-        | C::AskQuestion { task_id, .. }
-        | C::AddComment { task_id, .. } => task_id.clone(),
-        C::ClaimReview { review_id, .. }
-        | C::RenewReview { review_id, .. }
-        | C::ReleaseReview { review_id }
-        | C::SubmitReview { review_id, .. }
-        | C::WithdrawReview { review_id } => review_id.clone(),
-        C::AnswerQuestion { question_id, .. } | C::WithdrawQuestion { question_id } => {
-            question_id.clone()
-        }
-        C::UpdateProject { project_id, .. } => project_id.clone(),
-        C::RevokeInvite { invite_id } => invite_id.clone(),
-        C::RenameMember { member_id, .. }
-        | C::SetMemberRole { member_id, .. }
-        | C::RevokeMember { member_id } => member_id.clone(),
-        C::UpdateAgent { identity_id, .. } | C::RevokeIdentity { identity_id } => {
-            identity_id.clone()
-        }
-        _ => Id::new(),
-    }
 }
 
 /// Server messages name people by ID and times in milliseconds. People do not.

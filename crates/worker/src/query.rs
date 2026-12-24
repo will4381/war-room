@@ -226,6 +226,10 @@ impl<S: Sql> Db<S> {
                 }
                 QueryResult::Export(self.export(cursor.as_deref())?)
             }
+            // Answered by `Server::downloaded`.
+            Query::Release { .. } | Query::ReleasePart { .. } => {
+                return Err(DomainError::internal("releases are not in the database"));
+            }
         })
     }
 

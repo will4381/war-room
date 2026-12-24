@@ -4,6 +4,7 @@
 
 mod cli;
 mod harness;
+mod releases;
 
 use std::{
     env,

@@ -51,8 +51,9 @@ production() {
   done
   [[ $WAR_EXPECTED_ACCOUNT_ID == "$CLOUDFLARE_ACCOUNT_ID" ]] || die "CLOUDFLARE_ACCOUNT_ID is not WAR_EXPECTED_ACCOUNT_ID"
   unset CLOUDFLARE_API_BASE_URL CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL ALCHEMY_DIR
+  # A deploy replaces every release that the Worker serves, so an empty or damaged feed stops here.
   # npm, cargo and build scripts run third-party code: only Alchemy gets the token.
-  (unset CLOUDFLARE_API_TOKEN; build)
+  (unset CLOUDFLARE_API_TOKEN; scripts/stage-releases.sh --check; build)
   alchemy "$@" --stage prod
 }
 
@@ -72,6 +73,7 @@ case $command in
     mkdir -p "$state"
     ALCHEMY_DIR=$(cd "$state" && pwd)
     export ALCHEMY_DIR
+    mkdir -p target/worker-releases # empty, and so serves nothing, until scripts/stage-releases.sh
     alchemy dev --stage local "$@"
     ;;
   plan) production plan "$@" ;;

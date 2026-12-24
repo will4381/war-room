@@ -91,7 +91,7 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
     alex.sees(
         "the task",
         Mark::Idle,
-        Some(Verb::Claim),
+        Some("Claim"),
         &["Will assigned this to you"],
     );
     assert!(
@@ -140,10 +140,15 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
     will.sees(
         "the review request",
         Mark::Review,
-        Some(Verb::Review),
+        Some("Claim review"),
         &["Alex/scout asks you to review revision 1", submitted],
     );
-    alex.sees("that others have to review", Mark::Review, None, &[]);
+    alex.sees(
+        "that others have to review",
+        Mark::Review,
+        Some("Claim"),
+        &[],
+    );
     let research = will.reads(submission);
     assert_eq!(
         (research.0.version, &research.0.author, &*research.1),
@@ -164,7 +169,7 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
     );
     let review_claim = critic.does("claim the review", take);
     will.sees("that the critic reviews", Mark::Review, None, &[submitted]);
-    alex.sees("that the critic reviews", Mark::Review, None, &[]);
+    alex.sees("that the critic reviews", Mark::Review, Some("Claim"), &[]);
 
     let ask = Command::AskQuestion {
         task_id: task.clone(),
@@ -178,7 +183,7 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
     alex.sees(
         "the question",
         Mark::Blocked,
-        Some(Verb::Answer),
+        Some("Claim"),
         &["Will/critic asks: Which sign-in?"],
     );
 
@@ -191,7 +196,7 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
         },
     );
     will.sees("the answer", Mark::Review, None, &[answered, submitted]);
-    alex.sees("that its scout answered", Mark::Review, None, &[]);
+    alex.sees("that its scout answered", Mark::Review, Some("Claim"), &[]);
 
     let approve = Command::SubmitReview {
         review_id: review.clone(),
@@ -201,18 +206,8 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
     };
     critic.does("approve", approve);
     let approved = "Will/critic approved revision 1";
-    will.sees(
-        "the verdict",
-        Mark::Review,
-        Some(Verb::Complete),
-        &[answered, submitted],
-    );
-    alex.sees(
-        "the verdict",
-        Mark::Review,
-        Some(Verb::Complete),
-        &[approved],
-    );
+    will.sees("the verdict", Mark::Review, None, &[answered, submitted]);
+    alex.sees("the verdict", Mark::Review, Some("Claim"), &[approved]);
 
     scout.does(
         "complete the task",
@@ -603,14 +598,13 @@ impl Desktop {
         finish(&mut self.app, &what, answer).unwrap_or_else(|e| panic!("{what}: {e:?}"));
     }
 
-    /// Waits until the only task looks like this, `next` is the button that stands out for it, and the inbox on
-    /// screen has these reasons and no others.
-    fn sees(&mut self, what: &str, mark: Mark, next: Option<Verb>, inbox: &[&str]) {
+    /// Wait for the visible mark, the available claim (if any) and the exact inbox reasons.
+    fn sees(&mut self, what: &str, mark: Mark, claim: Option<&str>, inbox: &[&str]) {
         let inbox = inbox
             .iter()
             .map(|reason| format!("{TITLE}. {reason}"))
             .collect();
-        let expected = (Some((mark, next)), inbox);
+        let expected = (Some((mark, claim)), inbox);
         until(
             &mut self.app,
             &format!("{} sees {what}: {expected:#?}", self.name),
@@ -624,7 +618,11 @@ impl Desktop {
                         task,
                         about: None,
                     };
-                    Some((lists::task_status(task, session.now()), case.primary()))
+                    let claim = case
+                        .offer(Verb::Claim)
+                        .ok()
+                        .map(|command| Verb::Claim.label_for(&command));
+                    Some((lists::task_status(task, session.now()), claim))
                 });
                 let seen = (task, rows_on_screen(app, self.window));
                 if seen == expected {

@@ -50,12 +50,19 @@ Set all four variables for the one command. The script stops if any is missing.
 | `WAR_WORKSPACE_CREATORS` | `war identity` fingerprints that may create workspaces, separated by commas or spaces |
 
 ```sh
-scripts/worker.sh plan --detailed   # changes nothing
+scripts/stage-releases.sh dist/war-room-0.1.1-*.warroom
+scripts/stage-releases.sh --check
+scripts/worker.sh plan --detailed   # changes nothing on Cloudflare
 scripts/worker.sh deploy            # shows the plan and asks; add --yes without a terminal
 ```
 
-- The first plan must show exactly `1 to create` (`Worker`) and two bindings (`WORKSPACES`,
-  `WAR_WORKSPACE_CREATORS`). Do not deploy if it shows anything else.
+- Staging replaces the whole feed. Include one signed bundle and adjacent signature per supported target.
+  Both plan and deploy reassemble and verify all staged bytes. Restart local dev after changing staged assets.
+- Check that the plan touches only the War Room Worker and preserves the workspace class, creator list
+  and bindings `WORKSPACES`, `WAR_WORKSPACE_CREATORS` and `ASSETS`. Keep `runWorkerFirst: true`
+  so direct HTTP requests never expose bundles. The Rust Worker reads assets inside authenticated queries.
+- Confirm an unauthenticated request for `/releases/macos-aarch64/latest.json` returns 404 and a signed-in
+  `war update --online --check` reports the expected version. Repeat for each staged target.
 - The URL is `https://war-room.<account subdomain>.workers.dev`. Check `/health` after the deploy.
 
 ### Guards

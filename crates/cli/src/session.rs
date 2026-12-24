@@ -117,13 +117,19 @@ impl Ctx {
         Ok(Client::connect(options).await?)
     }
 
-    /// Signs in to the selected workspace and reads who is in it.
-    pub async fn session(&self) -> Result<Session> {
+    /// Signs in to the selected workspace.
+    pub async fn sign_in(&self) -> Result<(Client, Place)> {
         let place = self.place()?;
         let key = keys()?.load(&place.identity)?;
         let client = self
             .connect(&place, key, Start::Authenticate, Mode::Once)
             .await?;
+        Ok((client, place))
+    }
+
+    /// Signs in to the selected workspace and reads who is in it.
+    pub async fn session(&self) -> Result<Session> {
+        let (client, place) = self.sign_in().await?;
         Session::new(client, place).await
     }
 

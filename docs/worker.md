@@ -13,7 +13,16 @@ are in [deployment.md](deployment.md).
 | Durable Object binding | `WORKSPACES`, class `Workspace`. It must be SQLite-backed |
 | Durable Object migration | None to write. Alchemy 2 declares the class as a SQLite export, without a tag such as `v1` |
 | Variable | `WAR_WORKSPACE_CREATORS` |
+| Private release assets | `ASSETS`, with `runWorkerFirst: true` and no HTML handling |
 | Secrets, KV, D1, R2, queues, alarms | None |
+
+### Private updates
+
+A signed-in human can query `release` for the latest manifest or `release_part` for one versioned chunk.
+The public router never serves the staged files. The object checks target, version and index before the read,
+and rechecks the session and membership after it. Each read has a 10 second limit. Up to eight can be pending
+per workspace. A missing manifest means there is no build for that platform. See [deployment](deployment.md)
+for staging and [distribution](distribution.md) for client verification.
 
 ### `WAR_WORKSPACE_CREATORS`
 
@@ -58,7 +67,7 @@ None of these tells whether the workspace exists.
 | Later messages | 2 MiB | Closed with `4400` |
 | Connections of one workspace without a proven key | 64 | The oldest is closed with `4401` |
 | Connections of one key | 32 | The oldest is closed with `1013` |
-| Requests of one key | 1,000 at once, refilled by 50 per second. `inbox`, `status`, `tasks`, `search` and `resync` count as 10 | `rate_limited`, and the connection stays open |
+| Requests of one key | 1,000 at once, refilled by 50 per second. `inbox`, `status`, `tasks`, `search`, `resync`, `release` and `release_part` count as 10 | `rate_limited`, and the connection stays open |
 | ID of a new workspace | At least 16 characters, chosen at random | `invalid` |
 
 | Close code | Meaning |

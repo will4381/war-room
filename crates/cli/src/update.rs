@@ -1,11 +1,12 @@
-//! `war update`: installs a signed release bundle that is already on this machine. See `docs/distribution.md`.
+//! `war update`: installs a signed release bundle. See `docs/distribution.md`.
 //!
-//! There is no download, so no connection can be weaker than TLS 1.3 with X25519MLKEM768. Trust comes from the
-//! signature alone, so it does not matter how the bundle got here.
+//! The bundle is already on this machine, or `--online` fetches it over the verified workspace connection. Trust
+//! comes from the signature alone, so it does not matter how the bundle got here.
 //!
 //! Order: copy the bundle to a private directory, verify the signature of that copy, and only then read it.
 //! Every check finishes before the installed copy is touched, and the replacement is one atomic rename.
 
+use crate::output::{Code, Error};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
@@ -16,6 +17,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 use std::{env, process};
+use war_client::Client;
+use war_client::release::{self, parse_version as parse, target};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -44,21 +47,56 @@ const SKILL: &str = "skills/war-room/SKILL.md";
 /// Looks at `WAR_UPDATE_BUNDLE` (a bundle or a directory of bundles), else in `~/Downloads`.
 /// With `check`, verifies the newest bundle and changes nothing.
 pub fn run(check: bool) -> Result<Value> {
-    let exe = env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|e| format!("cannot locate this program: {e}"))?;
     let source = match env::var_os("WAR_UPDATE_BUNDLE").filter(|v| !v.is_empty()) {
         Some(path) => path.into(),
         None => env::home_dir()
             .ok_or("no home directory; set WAR_UPDATE_BUNDLE")?
             .join("Downloads"),
     };
-    Updater {
-        exe,
-        current: env!("CARGO_PKG_VERSION"),
-        signers: SIGNERS,
+    Updater::installed()?.run(&source, check)
+}
+
+/// The same with the release that the workspace server has. The server is not trusted: it delivers a candidate that
+/// passes every check of a local bundle, or nothing changes.
+pub async fn online(client: &Client, check: bool) -> crate::output::Result<Value> {
+    let internal = |e| Error::new(Code::Internal, e);
+    let updater = Updater::installed().map_err(internal)?;
+    let current = updater.current;
+    let Some(latest) = release::latest(client).await? else {
+        let message = format!("The server has no release for {}.", target());
+        return Ok(report(current, None, false, message));
+    };
+    let version = &latest.version;
+    if parse(version) <= parse(current) {
+        let message = format!("War Room {current} is up to date. The server has {version}.");
+        return Ok(report(current, Some(version), false, message));
     }
-    .run(&source, check)
+    // Ctrl-C has to return from here, because only that deletes the partial download.
+    let download = tokio::select! {
+        download = release::fetch(client, &latest) => download?,
+        _ = tokio::signal::ctrl_c() => {
+            return Err(Error::new(Code::Unavailable, "interrupted; nothing was changed"));
+        }
+    };
+    client.close().await;
+    let mut data = updater.run(download.path(), check).map_err(internal)?;
+    if check {
+        let version = download.version();
+        data["message"] = json!(format!(
+            "War Room {version} is available and its signature is valid. Install it with `war update --online`."
+        ));
+    }
+    Ok(data)
+}
+
+fn report(current: &str, latest: Option<&str>, updated: bool, message: String) -> Value {
+    json!({
+        "current": if updated { latest } else { Some(current) },
+        "latest": latest,
+        "update_available": !updated && latest.and_then(parse) > parse(current),
+        "updated": updated,
+        "message": message,
+    })
 }
 
 struct Updater<'a> {
@@ -69,6 +107,17 @@ struct Updater<'a> {
 }
 
 impl Updater<'_> {
+    fn installed() -> Result<Self> {
+        let exe = env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|e| format!("cannot locate this program: {e}"))?;
+        Ok(Self {
+            exe,
+            current: env!("CARGO_PKG_VERSION"),
+            signers: SIGNERS,
+        })
+    }
+
     fn run(&self, source: &Path, check: bool) -> Result<Value> {
         if self
             .signers
@@ -78,15 +127,6 @@ impl Updater<'_> {
             return Err("this build has no release key, so it cannot verify an update".into());
         }
         let current = parse(self.current).ok_or("this build has no X.Y.Z version")?;
-        let report = |latest: Option<&str>, updated: bool, message: String| {
-            json!({
-                "current": if updated { latest } else { Some(self.current) },
-                "latest": latest,
-                "update_available": !updated && latest.is_some(),
-                "updated": updated,
-                "message": message,
-            })
-        };
         let Some((bundle, version)) = newest(source)?.filter(|(_, v)| parse(v) > Some(current))
         else {
             let place = source.display();
@@ -95,11 +135,12 @@ impl Updater<'_> {
                 self.current,
                 target()
             );
-            return Ok(report(None, false, message));
+            return Ok(report(self.current, None, false, message));
         };
         if check {
             self.unpack(&bundle, &version, &Stage::new(&env::temp_dir())?)?;
             return Ok(report(
+                self.current,
                 Some(&version),
                 false,
                 format!(
@@ -129,6 +170,7 @@ impl Updater<'_> {
         }
         replace(&self.exe, &files)?;
         Ok(report(
+            self.current,
             Some(&version),
             true,
             format!(
@@ -232,19 +274,6 @@ impl Drop for Stage {
     }
 }
 
-/// Same names as in `scripts/package.sh`.
-fn target() -> String {
-    format!("{}-{}", env::consts::OS, env::consts::ARCH)
-}
-
-/// Strict `X.Y.Z`. Anything else, such as a pre-release, is never offered as an update.
-fn parse(version: &str) -> Option<[u64; 3]> {
-    let mut parts = version.split('.').map(|p| p.parse::<u64>().ok());
-    let [a, b, c] = [parts.next()??, parts.next()??, parts.next()??];
-    // Also rejects a fourth part, leading zeros and `+1`.
-    (format!("{a}.{b}.{c}") == version).then_some([a, b, c])
-}
-
 /// `war-room-0.2.0-macos-aarch64.warroom` → `0.2.0`, for this target only.
 fn version_in_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
@@ -318,20 +347,26 @@ fn install_dir(exe: &Path) -> Result<&Path> {
     app_of(exe)?.parent().ok_or_else(|| NOT_INSTALLED.into())
 }
 
+/// macOS ties Keychain access and privacy permissions to the code signing identity, so a mismatch would lock people out
+/// of their own keys. `war` has its own signature inside the app, and the seal of the app does not say whose it is.
 #[cfg(target_os = "macos")]
 fn verify_application(exe: &Path, files: &Path) -> Result<()> {
-    let (app, new) = (app_of(exe)?, files.join(APP));
-    let installed = output(tool("codesign")?.args(["-d", "-r-"]).arg(app))?;
+    verify_identity(app_of(exe)?, &files.join(APP))?;
+    verify_identity(exe, &files.join(WAR))
+}
+
+/// `new` is intact and has the code signing identity of the `installed` code.
+#[cfg(target_os = "macos")]
+fn verify_identity(installed: &Path, new: &Path) -> Result<()> {
+    let signature = output(tool("codesign")?.args(["-d", "-r-"]).arg(installed))?;
     let mut verify = tool("codesign")?;
     verify.args(["--verify", "--deep", "--strict"]);
-    if let Some(requirement) = installed
+    if let Some(requirement) = signature
         .lines()
         .find_map(|l| l.strip_prefix("designated => "))
     {
-        // The new app must have the code signing identity of the installed one. macOS ties Keychain access and
-        // privacy permissions to it, so a mismatch would also lock people out of their own keys.
         verify.arg("-R").arg(format!("={requirement}"));
-    } else if !installed
+    } else if !signature
         .lines()
         .any(|l| l.starts_with("# designated => cdhash "))
     {
@@ -340,7 +375,7 @@ fn verify_application(exe: &Path, files: &Path) -> Result<()> {
             "cannot read the code signature of the installed app; nothing was changed".into(),
         );
     }
-    output(verify.arg(&new)).map_err(|e| {
+    output(verify.arg(new)).map_err(|e| {
         format!("the new app has a different or damaged code signature; nothing was changed ({e})")
     })?;
     Ok(())

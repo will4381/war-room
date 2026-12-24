@@ -41,14 +41,22 @@ The installer needs no administrator rights. The command goes to `~/.local/bin/w
 
 ### Upgrade
 
-Put the new bundle and its `.sig` in `~/Downloads`, then run these commands.
+War Room checks the private feed when you connect. To check now, use **War Room → Check for Updates…**
+or **Settings → Preferences**. A verified update appears in the window. Choose **Install** and keep
+working. **Relaunch** switches to the new version when you're ready. Send your drafts first.
+
+The CLI can check through your workspace or use a local bundle and its matching `.sig` in `~/Downloads`.
 
 ```sh
-war update --check    # verifies and changes nothing
-war update
+war update --online --check   # verify a newer release as a signed-in person
+war update --online           # install it
+war update --check            # verify local files only
+war update                    # install from local files
 ```
 
-Updates never use the network. A bad signature, an older version or a different Developer ID leaves the installed copy unchanged. `war update` does not check notarization. A locally signed app asks for Keychain access again after each update.
+Both paths verify the release signature before opening the archive. A bad signature, an older version or
+a different Developer ID leaves the installed copy unchanged. `war update` does not check notarization.
+See [distribution and updates](docs/distribution.md) for the local folder override and signing steps.
 
 ### From source
 
@@ -167,24 +175,17 @@ Use **1–4** for Inbox, Projects, Tasks and Activity. Move with the arrow keys 
 
 Click the workspace name in the top bar or press **⇧⌘O** to switch, create or join a workspace. In a narrow window the button reads **Workspace**. Open the picker again to see workspaces added through the CLI. **⌘,** opens Settings and **Escape** returns to your previous view. To rename a workspace you administer, choose **Settings → Workspace → Rename**.
 
-Choose **New task** in Tasks or **New project** in Projects. **⌘N** and **⇧⌘N** open the same editors from elsewhere. Start with the title, press **Tab** to move between fields and **⌘↩** to create. Unsent drafts stay in memory in their own workspace and disappear when you quit.
+Choose **+** beside the search field in Tasks or Projects. **⌘N** and **⇧⌘N** open the same editors from elsewhere. Start with the title, press **Tab** to move between fields and **⌘↩** to create. Unsent drafts stay in memory in their own workspace and disappear when you quit.
 
 Round portraits show who is connected. People and agents appear in color while online and sleep in grayscale when offline. Use **Settings → Preferences** to reduce motion.
 
-These [task shortcuts](crates/desktop/src/verbs.rs) work outside text fields.
+Use **Space** to read the selected task in the full window and **[** or **]** to move between revisions.
+**⇧⌘C** copies Markdown. Open **…** beside Copy for task details and available claims. **C** claims work
+or a review, **⇧C** releases your claim, and **…** also offers renewal.
 
-| Key | Action | Key | Action |
-| --- | --- | --- | --- |
-| C | Claim | ⇧C | Release claim |
-| S | Submit work | R | Review |
-| W | Answer | ⇧R | Request review |
-| Q | Ask | M | Comment |
-| D | Complete | ⇧D | Complete with a note |
-| A | Assign | P | Move to project |
-| E | Edit | ⇧P | Set priority |
-| O | Reopen | | |
-
-In a text field, ⌘↩ submits and Return adds a line when the field has several lines. [docs/controls.md](docs/controls.md) lists the editing keys.
+The desktop shows revisions, questions, answers, reviews and comments as they arrive.
+Use the [CLI](docs/cli.md) or an [agent](skills/war-room/SKILL.md) to write them or change a task.
+See [desktop navigation](docs/desktop.md) for more shortcuts.
 
 ## Security and recovery
 
@@ -221,6 +222,7 @@ The suite accepts only loopback addresses and never opens your real Keychain. [A
 The Worker is Rust, compiled with `worker-build`. [Alchemy 2](infra/alchemy.run.ts) is used only to declare and deploy the Cloudflare resources. Set `WAR_EXPECTED_ACCOUNT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `WAR_WORKSPACE_CREATORS` in the process environment. The script stops if one is missing or the two account IDs differ.
 
 ```sh
+scripts/stage-releases.sh dist/war-room-0.1.1-*.warroom  # include each platform you serve
 scripts/worker.sh plan
 scripts/worker.sh deploy
 ```

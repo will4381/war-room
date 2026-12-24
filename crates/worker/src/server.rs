@@ -1,27 +1,29 @@
 //! Connections: the challenge, membership, commands, live updates and presence.
 //!
-//! Nothing here survives between two calls except the budgets below. What a session is comes from its
-//! socket's attachment, and what it may do comes from the database, every time. So the runtime can drop
-//! this object from memory between any two messages.
+//! Nothing here survives between two calls except the budgets and the count of downloads below. What a
+//! session is comes from its socket's attachment, and what it may do comes from the database, every time.
+//! So the runtime can drop this object from memory between any two messages.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use war_core::{
-    Actor, AuthPurpose, Challenge, Change, Command, DomainError, ErrorCode, Id, Millis, Result,
-    Store, authorize, create_workspace, decide, is_fingerprint, is_valid_id, join_workspace,
-    limits, snippet,
+    Access, Actor, AuthPurpose, Challenge, Change, Command, DomainError, ErrorCode, Id, Millis,
+    Result, Store, authorize, create_workspace, decide, is_fingerprint, is_valid_id,
+    join_workspace, limits, snippet,
 };
 use war_identity::{check_identity, new_challenge, verify_invitation, verify_proof};
 use war_protocol::{
     ClientMessage, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, PresenceEntry, PresenceUpdate, Query,
-    ServerMessage, Sync, Welcome, close, decode, encode,
+    QueryResult, ServerMessage, Sync, Welcome, close, decode, encode,
 };
 
 use crate::db::{Committed, Db};
 use crate::host::{Host, Socket, Sql};
+use crate::release::Asset;
 
 /// Sockets that have not answered their challenge. Beyond this the oldest is dropped, so that strangers
 /// cannot collect them.
@@ -31,10 +33,13 @@ pub const FIRST_MESSAGE_MAX: usize = 16 * 1024;
 /// Connections of one key. Beyond this the oldest is dropped: usually a device that vanished without
 /// saying so.
 pub const SESSIONS_PER_KEY: usize = 32;
+/// Release files being read at once, which bounds the memory they take: about 1 MiB each.
+pub const DOWNLOADS_MAX: usize = 8;
 /// Requests that one key can send at once, and how many it gets back every second.
 const BURST: f64 = 1000.0;
 const PER_SECOND: f64 = 50.0;
-/// What a request costs that may read much of the workspace.
+/// What a request costs that may read much of the workspace, or a part of a release. The largest release
+/// has 86 parts, so it fits in one burst.
 const EXPENSIVE: f64 = 10.0;
 
 /// This server's failure rather than the peer's, so clients come back.
@@ -80,6 +85,15 @@ pub struct Server<H, S> {
     founders: String,
     /// Requests left for a key, and when that was. Being forgotten only refills them.
     budgets: RefCell<BTreeMap<Id, (f64, Millis)>>,
+    /// Every [`Download`] holds a clone until it is answered or dropped.
+    downloads: Rc<()>,
+}
+
+/// A query that waits for a file. The runtime reads `asset`, then calls [`Server::downloaded`].
+pub struct Download {
+    pub asset: Asset,
+    request_id: Id,
+    _slot: Rc<()>,
 }
 
 impl<H: Host, S: Sql> Server<H, S> {
@@ -90,6 +104,7 @@ impl<H: Host, S: Sql> Server<H, S> {
             db: Db::new(sql),
             founders,
             budgets: RefCell::default(),
+            downloads: Rc::default(),
         }
     }
 
@@ -135,27 +150,26 @@ impl<H: Host, S: Sql> Server<H, S> {
     }
 
     /// `text` is `None` for a binary frame, or one above the limit.
-    pub fn received(&self, socket: &H::Socket, text: Option<String>) {
+    ///
+    /// Everything is done on return, except for a query that needs a file, which is returned.
+    pub fn received(&self, socket: &H::Socket, text: Option<String>) -> Option<Download> {
         let now = self.host.now();
         let limit = self.frame_limit(socket);
         let Some(Session { id, phase }) = self.session(socket) else {
-            return socket.close(CLOSE_INTERNAL, "session lost");
+            socket.close(CLOSE_INTERNAL, "session lost");
+            return None;
         };
         if let Phase::Closed = phase {
-            return;
+            return None;
         }
         let Some(text) = text.filter(|text| text.len() <= limit) else {
-            return self.end(
-                socket,
-                &id,
-                close::BAD_MESSAGE,
-                "expected a shorter text message",
-                now,
-            );
+            let why = "expected a shorter text message";
+            self.end(socket, &id, close::BAD_MESSAGE, why, now);
+            return None;
         };
         match phase {
             Phase::Closed => {}
-            Phase::Active(active) => self.request(socket, &id, active, &text, now),
+            Phase::Active(active) => return self.request(socket, &id, active, &text, now),
             Phase::Challenged {
                 challenge,
                 authority,
@@ -168,6 +182,31 @@ impl<H: Host, S: Sql> Server<H, S> {
                     self.refuse(socket, &id, None, error, now);
                 }
             }
+        }
+        None
+    }
+
+    /// Answers a query whose file was read in the meantime. `text` is `None` if there is no such file.
+    pub fn downloaded(&self, socket: &H::Socket, download: Download, text: Result<Option<String>>) {
+        // The session may have ended since, or its key may have lost access.
+        let Some(Session { id, phase }) = self.session(socket) else {
+            return;
+        };
+        let Phase::Active(active) = phase else {
+            return;
+        };
+        let Download {
+            asset, request_id, ..
+        } = download;
+        let (reply_to, now) = (Some(request_id.clone()), self.host.now());
+        if self.access(socket, &id, &active, &reply_to, now).is_none() {
+            return;
+        }
+        let answered = text
+            .and_then(|text| asset.answer(text))
+            .and_then(|result| self.reply(socket, request_id, result));
+        if let Err(error) = answered {
+            self.error(socket, reply_to, error);
         }
     }
 
@@ -369,14 +408,24 @@ impl<H: Host, S: Sql> Server<H, S> {
 
     // ------------------------------------------------------------ requests
 
-    fn request(&self, socket: &H::Socket, id: &Id, active: Active, text: &str, now: Millis) {
+    fn request(
+        &self,
+        socket: &H::Socket,
+        id: &Id,
+        active: Active,
+        text: &str,
+        now: Millis,
+    ) -> Option<Download> {
         let message: ClientMessage = match decode(text) {
             Ok(message) => message,
             // From a newer client, perhaps. It should at least learn which request failed.
-            Err(error) => match request_id(text) {
-                Some(request_id) => return self.error(socket, Some(request_id), error),
-                None => return self.end(socket, id, close::BAD_MESSAGE, &error.message, now),
-            },
+            Err(error) => {
+                match request_id(text) {
+                    Some(request_id) => self.error(socket, Some(request_id), error),
+                    None => self.end(socket, id, close::BAD_MESSAGE, &error.message, now),
+                }
+                return None;
+            }
         };
         let (reply_to, cost) = match &message {
             ClientMessage::Command { op_id, .. } => (Some(op_id.clone()), 1.0),
@@ -385,7 +434,9 @@ impl<H: Host, S: Sql> Server<H, S> {
                     Query::Inbox { .. }
                     | Query::Status
                     | Query::Tasks(_)
-                    | Query::Search { .. } => EXPENSIVE,
+                    | Query::Search { .. }
+                    | Query::Release { .. }
+                    | Query::ReleasePart { .. } => EXPENSIVE,
                     _ => 1.0,
                 };
                 (Some(request_id.clone()), cost)
@@ -394,46 +445,42 @@ impl<H: Host, S: Sql> Server<H, S> {
             _ => (None, 1.0),
         };
         if reply_to.as_ref().is_some_and(|id| !is_valid_id(id)) {
-            return self.end(socket, id, close::BAD_MESSAGE, "malformed request ID", now);
+            self.end(socket, id, close::BAD_MESSAGE, "malformed request ID", now);
+            return None;
         }
-        let key = &active.actor.identity_id;
-        let access = match self
-            .db
-            .open(now)
-            .and_then(|_| authorize(&self.db, key, now))
-        {
-            Ok(access) => access,
-            // The answer comes before the close, so that the sender knows it did not happen.
-            Err(error) if lost_access(&error) => {
-                return self.refuse(socket, id, reply_to, error, now);
-            }
-            Err(error) => return self.error(socket, reply_to, error),
-        };
-        if !self.spend(key, cost, now) {
+        let access = self.access(socket, id, &active, &reply_to, now)?;
+        if !self.spend(&active.actor.identity_id, cost, now) {
             let why = "too many requests; wait a moment";
-            return self.error(
+            self.error(
                 socket,
                 reply_to,
                 DomainError::new(ErrorCode::RateLimited, why),
             );
+            return None;
         }
 
         let done = match message {
             ClientMessage::Command { op_id, command } => {
                 self.command(socket, id, &active, op_id, command, now)
             }
-            ClientMessage::Query { request_id, query } => {
-                self.db.query(&access, query, now).and_then(|result| {
-                    let result = Box::new(result);
-                    self.send(socket, &ServerMessage::Reply { request_id, result })
-                })
-            }
+            ClientMessage::Query {
+                request_id,
+                query: query @ (Query::Release { .. } | Query::ReleasePart { .. }),
+            } => match self.download(&access, request_id, &query) {
+                Ok(download) => return Some(download),
+                Err(error) => Err(error),
+            },
+            ClientMessage::Query { request_id, query } => self
+                .db
+                .query(&access, query, now)
+                .and_then(|result| self.reply(socket, request_id, result)),
             ClientMessage::Resync { sync } => match self.resync(socket, id, active, sync, now) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     // Part of it may be missing, so the client has to start over.
                     self.error(socket, None, error);
-                    return self.end(socket, id, CLOSE_INTERNAL, "could not catch up", now);
+                    self.end(socket, id, CLOSE_INTERNAL, "could not catch up", now);
+                    return None;
                 }
             },
             ClientMessage::Presence(mut update) => {
@@ -443,12 +490,61 @@ impl<H: Host, S: Sql> Server<H, S> {
             ClientMessage::Authenticate { .. }
             | ClientMessage::CreateWorkspace { .. }
             | ClientMessage::JoinWorkspace { .. } => {
-                return self.end(socket, id, close::BAD_MESSAGE, "already authenticated", now);
+                self.end(socket, id, close::BAD_MESSAGE, "already authenticated", now);
+                return None;
             }
         };
         if let Err(error) = done {
             self.error(socket, reply_to, error);
         }
+        None
+    }
+
+    /// What this session may do now. If that is nothing, it has been told.
+    fn access(
+        &self,
+        socket: &H::Socket,
+        id: &Id,
+        active: &Active,
+        reply_to: &Option<Id>,
+        now: Millis,
+    ) -> Option<Access> {
+        let key = &active.actor.identity_id;
+        let access = self
+            .db
+            .open(now)
+            .and_then(|_| authorize(&self.db, key, now));
+        match access {
+            Ok(access) => return Some(access),
+            // The answer comes before the close, so that the sender knows it did not happen.
+            Err(error) if lost_access(&error) => {
+                self.refuse(socket, id, reply_to.clone(), error, now);
+            }
+            Err(error) => self.error(socket, reply_to.clone(), error),
+        }
+        None
+    }
+
+    fn download(&self, access: &Access, request_id: Id, query: &Query) -> Result<Download> {
+        if !access.actor.is_human() {
+            return Err(DomainError::forbidden("people only"));
+        }
+        let asset = Asset::of(query)?;
+        // One is the server's own.
+        if Rc::strong_count(&self.downloads) > DOWNLOADS_MAX {
+            let why = "too many downloads; wait a moment";
+            return Err(DomainError::new(ErrorCode::RateLimited, why));
+        }
+        Ok(Download {
+            asset,
+            request_id,
+            _slot: self.downloads.clone(),
+        })
+    }
+
+    fn reply(&self, socket: &H::Socket, request_id: Id, result: QueryResult) -> Result<()> {
+        let result = Box::new(result);
+        self.send(socket, &ServerMessage::Reply { request_id, result })
     }
 
     fn command(

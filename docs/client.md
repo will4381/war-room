@@ -111,6 +111,17 @@ one `Reset`. In `Watch`, a slow subscriber slows down the connection instead and
 
 A lost connection never shows a partial state: a new snapshot replaces the old state in one step.
 
+### Downloading a release
+
+`war_client::release::latest(&client)` asks for the current platform's manifest. A signed-in person
+can use `release::download(&client, current)` to fetch only a newer version. It returns `None` for
+an absent, equal or older version. `release::fetch` takes a manifest you already have. Both operations
+use the existing connection and check part lengths while writing to a private temporary directory.
+
+Treat the file as untrusted. Pass `Download::path()` as `WAR_UPDATE_BUNDLE` to the installed
+`war update --check`, then `war update` on request. Keep the `Download` alive until the process
+exits. Dropping it removes both files. On cancellation or failure, a subsequent attempt starts over.
+
 ### Errors
 
 `Error` is `Clone + PartialEq`. `error.code() -> Option<ErrorCode>` is the server's own code, always kept.

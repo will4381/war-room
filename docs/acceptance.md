@@ -16,6 +16,7 @@ scripts/test-live.sh revocation                    # only tests whose name conta
 | `WAR_TEST_ENDPOINT` | `ws://127.0.0.1:18787` | Use a literal loopback IP and port. Creation via `localhost` is denied. |
 | `WAR_TEST_P95_MS` | `1000` | Limit for the 95th percentile of propagation |
 | `WAR_TEST_BIN` | set by the script | A `war` binary built with `insecure-loopback` |
+| `WAR_TEST_BUNDLE` | unset | Path to the expected bundle for this computer. When set, the private feed test compares every byte and the signature against this copy. |
 
 The Worker must run without `WAR_WORKSPACE_CREATORS`, because every test founds a workspace with a new key.
 Plain `cargo test` never runs the suite: it needs the `insecure-loopback` feature and `--ignored`.
@@ -54,15 +55,16 @@ Files: [multiplayer.rs](../tests/multiplayer.rs), [cli.rs](../tests/cli.rs), [ha
 | `a_backup_restores_people_and_work…` | Export, restore into a new workspace, old keys still work |
 | `changes_reach_everybody_quickly` | 100 commands, 300 arrivals: prints p50, p95 and maximum |
 | `two_people_and_an_agent_finish_a_task_from_the_command_line` | The real `war`: exit codes, JSON envelope, files and pipes, retries, `watch` without a gap |
+| `a_release_is_private_and_leaves_the_workspace_unchanged` | Agent refusal, path validation, latest version, full release download and cleanup without changing workspace history |
 
 Every client also checks that its event sequence has no gap, repeat or swap, and that its derived inbox equals the server's.
 
 ## Results
 
-All 17 cases passed on December 23, 2026 against the compiled Rust Worker in local Alchemy
-on Apple silicon. For 100 commands, the median acknowledgement took 1.7 ms and the 95th
-percentile took 2.1 ms. Across 300 deliveries to the other participants, the median was
-1.8 ms and the 95th percentile was 2.3 ms. These measurements cover loopback only.
+All 18 cases passed on December 24, 2026 with the compiled Rust Worker in local Alchemy on Apple silicon
+and the signed 0.1.1 releases staged. For 100 commands, the median acknowledgement took 1.4 ms
+and the 95th percentile took 2.5 ms. Across 300 deliveries to the other participants, the median
+was 1.5 ms and the 95th percentile was 2.6 ms. These measurements cover loopback only.
 
 Run `scripts/test-live.sh idle_sockets` against a fresh development instance. During the two
 16-second idle periods, the real runtime hibernated both connections. On each wake the constructor

@@ -1,5 +1,6 @@
 // Deployment declaration only; the Worker itself is Rust (crates/worker).
 // Run it through scripts/worker.sh. See docs/deployment.md.
+import { globSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
@@ -9,6 +10,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 const { WAR_EXPECTED_ACCOUNT_ID, WAR_WORKSPACE_CREATORS, WAR_DEV_PORT } = process.env;
+
+// Signed releases, written by scripts/stage-releases.sh.
+const releases = fileURLToPath(new URL("../target/worker-releases", import.meta.url));
 
 const refuse = (message: string) => Effect.die(new Error(`Refusing to continue: ${message}`));
 
@@ -40,6 +44,9 @@ export default Alchemy.Stack(
   { providers, state: Alchemy.localState() },
   Effect.gen(function* () {
     const local = (yield* AlchemyContext).dev;
+    // A deploy replaces all assets, so an empty directory would remove every published release.
+    if (!local && globSync("releases/*/latest.json", { cwd: releases }).length === 0)
+      return yield* refuse("no release is staged; run scripts/stage-releases.sh");
     const worker = yield* Cloudflare.Worker("Worker", {
       name: "war-room",
       main: fileURLToPath(new URL("../crates/worker/build/index.js", import.meta.url)),
@@ -49,6 +56,9 @@ export default Alchemy.Stack(
       compatibility: { date: "2026-11-24", flags: [] },
       workersDev: { enabled: true, previewsEnabled: false },
       observability: { enabled: true },
+      // Private: `runWorkerFirst: true` sends every request to the Worker. Without it, Cloudflare would serve these
+      // files to anyone. Only the `ASSETS` binding, which this adds, can read them.
+      assets: { directory: releases, runWorkerFirst: true, htmlHandling: "none" },
       env: {
         WORKSPACES: Cloudflare.DurableObject("WORKSPACES", { className: "Workspace" }),
         WAR_WORKSPACE_CREATORS: WAR_WORKSPACE_CREATORS ?? (local ? "local-development" : ""),

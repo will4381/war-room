@@ -1,9 +1,8 @@
 # Distribution and updates
 
-War Room ships as signed bundles. `install.sh` installs the first one and `war update` installs later ones.
-Neither uses the network, so no connection can be weaker than TLS 1.3 with X25519MLKEM768. Trust comes only from the
-release key, so it does not matter how a bundle was copied. An online updater can be added when there is a release
-host that is proven to meet the TLS rule.
+War Room ships as signed bundles. The initial installer reads local files.
+Later builds can also come from the private feed over a signed-in workspace connection.
+The same pinned release key verifies both sources.
 
 ## What people do
 
@@ -14,13 +13,26 @@ you trust. Use the generated installer from a release. The repository template h
 sh ~/Downloads/install.sh            # first installation; no administrator rights
 war update --check                   # later: put the new bundle and its .sig in ~/Downloads
 war update
+war update --online --check          # see what the signed-in workspace offers for this platform
+war update --online                 # fetch, verify and install a newer version
 ```
+
+In the installed Mac app, choose **Check for Updates…** or open **Settings → Preferences**.
+The app checks on launch, on connection, and when you return to its window after at least a minute.
+It checks local builds first. Automatic checks of Downloads start after the first manual check.
+A person signed into the workspace can also fetch the latest build over the existing protected socket.
+The server refuses agents. No public download URL is required.
+
+The app offers **Install** only after checking the release. Installation repeats verification and leaves
+the running app open. Choose **Relaunch** when ready to use the new code. War Room waits for sends to
+finish and asks before discarding drafts or open form edits. You can continue with the current version
+until then. A CLI update also takes effect in the desktop on the next launch.
 
 - `WAR_UPDATE_BUNDLE` can name a bundle or another folder instead of `~/Downloads`.
 - `install.sh --local` accepts a locally built macOS app pending notarization. It verifies the release and code
   signatures and refuses quarantined downloads. Use a notarized release for other Macs.
 - `--skills ~/.claude/skills` links the War Room skill for agents. `--prefix` and `--apps` change the locations.
-- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`.
+- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`. The 0.1.1 Linux builds require glibc 2.39 or newer.
 - If macOS blocks `war update`, allow the terminal in System Settings > Privacy & Security > App Management.
 
 ## Files
@@ -46,7 +58,7 @@ namespace `war-room-release`) against the pinned keys before they read anything 
 - the signed version and target against the file name or the new program; an older version is refused
 - that it has only the expected paths, and only plain files and directories
 - that the new `war` starts on this computer and reports the signed version
-- macOS: the app's code signature. If the installed app has a Developer ID identity, `war update` accepts only the same one
+- macOS: the app and its embedded CLI must both match the installed Developer ID identity when one is present
 - macOS, `install.sh` without `--local`: that Gatekeeper accepts the app
 
 Any failure leaves the installed copy unchanged. `war update` replaces it with one atomic rename: the whole app on macOS, the
@@ -76,7 +88,7 @@ that. If a key was stolen, everyone must get a new `install.sh` and bundle throu
 
 ## Release
 
-Set the version in `crates/cli/Cargo.toml` and commit. The public key must be in `packaging/allowed_signers` before the
+Set identical versions in `crates/cli/Cargo.toml` and `crates/desktop/Cargo.toml`, update `Cargo.lock` and commit. The public key must be in `packaging/allowed_signers` before the
 build, because `war` contains it. Run this on a Mac:
 
 ```sh
@@ -119,8 +131,10 @@ cargo build --release --locked -p war-cli
 scripts/package.sh target/release dist
 ```
 
-Give people `dist/install.sh`, the bundles and the `.sig` files, for example as assets of a release in the private
-repository. Before that, install the result on a clean account and run `war doctor`.
+Sign each Linux bundle with `scripts/sign-keychain.sh sign dist/war-room-VERSION-linux-ARCH.warroom`.
+For a first install, provide the generated installer, bundle and signature through a trusted private channel.
+For later updates, follow the [private feed deployment steps](deployment.md#production).
+Verify the updated version and `war doctor` on each platform you distribute.
 
 The bundle identifier in `packaging/Info.plist`, `io.github.will4381.war-room`, must not change after the first release.
 
@@ -128,7 +142,11 @@ The bundle identifier in `packaging/Info.plist`, `io.github.will4381.war-room`, 
 
 ```sh
 cargo test -p war-cli update        # updater
+cargo test -p war-cli --features insecure-loopback --test online
+cargo test -p war-desktop --features demo updates::
+scripts/stage-releases-test.sh
 scripts/package-test.sh             # packaging, signing and installation; the Keychain is a mock
 ```
 
-Both use throwaway keys and programs in temporary directories.
+These tests use disposable fixtures. To check a staged bundle in the local runtime,
+set `WAR_TEST_BUNDLE` and run [the acceptance suite](acceptance.md).

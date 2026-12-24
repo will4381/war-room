@@ -3,6 +3,7 @@
 use std::{cmp::Reverse, collections::HashSet};
 
 use gpui::{Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use war_core::{
     Activity, ActivityKind, Id, InboxItem, InboxKind, Millis, Priority, Review, State, Task,
     TaskFilter, TaskStatus, Verdict, text_matches,
@@ -11,6 +12,7 @@ use war_motion::sweep;
 use war_ui::{Icon, Status, Type, color, icon, row, separator, status, tag};
 
 use crate::{
+    input::is_unsafe,
     look::GLYPH,
     portraits::{Face, MEDIUM, SMALL},
     session::{Session, status_word},
@@ -386,9 +388,7 @@ impl Scene<'_> {
                 )
             }
             InboxKind::QuestionAsked => {
-                let body = question
-                    .map(|q| war_core::snippet(&q.body, 160))
-                    .unwrap_or_default();
+                let body = question.map(|q| excerpt(&q.body, 160)).unwrap_or_default();
                 let tint = if question.is_some_and(|q| q.blocking) {
                     color::ACTION
                 } else {
@@ -398,9 +398,7 @@ impl Scene<'_> {
             }
             InboxKind::QuestionAnswered => {
                 let answer = question.and_then(|q| q.answer.as_ref());
-                let body = answer
-                    .map(|a| war_core::snippet(&a.body, 160))
-                    .unwrap_or_default();
+                let body = answer.map(|a| excerpt(&a.body, 160)).unwrap_or_default();
                 (color::TEXT, format!("{who} answered: {body}").into())
             }
         }
@@ -640,6 +638,69 @@ impl Scene<'_> {
     }
 }
 
+/// The start of a Markdown document as one line of plain text of at most `max` bytes. What the reader would draw as a
+/// style, a list or a link loses its marks, and everything else stays as written.
+pub fn excerpt(markdown: &str, max: usize) -> String {
+    /// Rows are drawn often, so the rest of a long document is not even parsed.
+    const SOURCE_MAX: usize = 2048;
+    // As in `reader::parse`, so that both agree on what is a mark.
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_GFM
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let loose = |c: char| c == '*' || c.is_whitespace();
+
+    let mut source = markdown[..markdown.floor_char_boundary(SOURCE_MAX)].to_owned();
+    let cut = source.len() < markdown.len();
+    if cut {
+        // Close a link or a bold text that goes on, or its address or its asterisks would show.
+        source.truncate(source.trim_end_matches(loose).len());
+        if source.rfind("](") > source.rfind(')') {
+            source.push(')');
+        }
+        source.push_str("**");
+    }
+    let mut line = String::with_capacity(source.len());
+    for event in Parser::new_ext(&source, options) {
+        match event {
+            Event::Html(html) | Event::InlineHtml(html)
+                if matches!(html.trim(), "<br>" | "<br/>" | "<br />") =>
+            {
+                line.push(' ')
+            }
+            // Other tags stay, since `Vec<Id>` has one too.
+            Event::Text(text) | Event::Code(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                line.push_str(&text)
+            }
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            )
+            | Event::End(
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Image,
+            )
+            | Event::FootnoteReference(_) => {}
+            // The edge of a block, or a line break.
+            _ => line.push(' '),
+        }
+    }
+    if cut {
+        line.truncate(line.trim_end_matches(loose).len());
+        line.push('…');
+    }
+    // `&#x202e;` is harmless until it is decoded.
+    war_core::snippet(&line, max).replace(is_unsafe, "")
+}
+
 /// A thin line with the name of a day in its middle.
 pub fn date_line(id: impl Into<ElementId>, at: Millis) -> Stateful<Div> {
     let day = SharedString::from(time::day(at));
@@ -723,6 +784,56 @@ fn two_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_excerpt_is_plain_text_on_one_line() {
+        let cases = [
+            (
+                "Which spring do we send to tooling?\n\n- **1.2 N** is softer\n- **1.6 N** clicks",
+                "Which spring do we send to tooling? 1.2 N is softer 1.6 N clicks",
+            ),
+            (
+                "See [the *plan*](https://example.com/a) and ![a sketch](b.png)",
+                "See the plan and a sketch",
+            ),
+            ("<https://example.com>", "https://example.com"),
+            (
+                "# Goal\nShip __it__\n\n> [!NOTE]\n> Soon",
+                "Goal Ship it Soon",
+            ),
+            (
+                "1. One\n2. Two\n   - [x] Three\n\n---\n\n| A | B |\n|---|---|\n| c | d |",
+                "One Two Three A B c d",
+            ),
+            ("```rust\nlet a = 1;\n```\nThen", "let a = 1; Then"),
+            ("~~No~~ `a * b`\\\nnext<br>line", "No a * b next line"),
+            ("a&#x202e;b", "ab"),
+            ("Not \\*bold\\*", "Not *bold*"),
+            // Not Markdown, so nothing changes.
+            (
+                "2 * 3 * 4, snake_case_name, Vec<Id> & #12",
+                "2 * 3 * 4, snake_case_name, Vec<Id> & #12",
+            ),
+            ("Theo Aster", "Theo Aster"),
+            ("", ""),
+        ];
+        for (markdown, plain) in cases {
+            assert_eq!(excerpt(markdown, 160), plain, "{markdown:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_excerpt_leaves_no_marks_open() {
+        assert_eq!(excerpt("**Pick one** of these", 12), "Pick one…");
+        assert_eq!(excerpt("Pick **one of these**", 12), "Pick one…");
+
+        let bold = excerpt(&format!("**{}end**", "word ".repeat(1000)), 160);
+        assert!(bold.starts_with("word word") && bold.ends_with('…'));
+        assert!(!bold.contains('*') && bold.len() <= 160, "{bold}");
+
+        let link = format!("[Log](https://example.com/{}) is long", "a".repeat(4000));
+        assert_eq!(excerpt(&link, 160), "Log…");
+    }
 
     #[test]
     fn each_day_of_activity_has_one_date_that_cannot_be_selected() {

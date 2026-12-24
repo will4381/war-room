@@ -24,6 +24,9 @@ pub const PAGE_BYTES: usize = 512 * 1024;
 pub const PAGE_RECORDS: usize = 500;
 /// Larger gaps are served as a snapshot.
 pub const MAX_RESYNC_EVENTS: usize = 500;
+/// Bytes in every part of a release but the last, before Base64.
+pub const RELEASE_PART_BYTES: usize = 768 * 1024;
+pub const MAX_RELEASE_BYTES: usize = 64 * 1024 * 1024;
 
 /// WebSocket close codes.
 pub mod close {
@@ -227,6 +230,27 @@ pub enum Query {
         #[serde(default)]
         cursor: Option<String>,
     },
+    /// Humans only. The latest desktop release for a target such as `macos-aarch64`.
+    Release {
+        target: String,
+    },
+    /// Humans only. Parts count from 0 and hold `RELEASE_PART_BYTES` each, but the last.
+    ReleasePart {
+        target: String,
+        version: String,
+        index: u32,
+    },
+}
+
+/// Untrusted until its signature and the size of the download are checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub target: String,
+    pub version: String,
+    /// At most `MAX_RELEASE_BYTES`.
+    pub bytes: u64,
+    /// Armored SSH signature.
+    pub signature: String,
 }
 
 // One value per reply, and `ServerMessage::Reply` boxes it.
@@ -264,6 +288,10 @@ pub enum QueryResult {
         hits: Vec<SearchHit>,
     },
     Export(ExportPage),
+    /// `None`: nothing is published for this target.
+    Release(Option<Release>),
+    /// Standard Base64 with padding.
+    ReleasePart(String),
 }
 
 /// Effective row limit for a client-supplied value.

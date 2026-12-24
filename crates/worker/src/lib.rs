@@ -2,12 +2,14 @@
 //!
 //! - [`server`]: connections, authentication and live updates.
 //! - [`db`] and [`query`]: the workspace in SQLite, and what clients ask of it.
+//! - [`release`]: which static files hold a desktop release.
 //! - [`host`]: the few things the runtime provides, so that all of the above runs in native tests.
 //! - `runtime` (wasm only): the Worker, the Durable Object and their JavaScript bindings.
 
 pub mod db;
 pub mod host;
 pub mod query;
+pub mod release;
 pub mod server;
 
 #[cfg(target_family = "wasm")]

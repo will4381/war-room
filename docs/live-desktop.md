@@ -49,7 +49,7 @@ Will founds the workspace and Alex joins through `Session::enter`, as the onboar
 After every step, both desktops must show, without asking for it:
 
 - exactly the expected inbox rows, read from the accessibility tree of the last frame of the real window
-- the status mark of the task, and the button that stands out (`Case::primary`)
+- the task status and whether the person can claim the task or its review (`Case::offer`)
 
 At the end, both activity lists tell the same story, the research is still byte for byte what was submitted, and each session
 has announced every event of the others once, in order and without a second snapshot.
@@ -66,4 +66,4 @@ has announced every event of the others once, in order and without a second snap
 - Automated comparison of individual glyphs. The test checks that the picture changes and verifies text through the
   accessibility tree. Inspect the saved pictures to judge layout.
 - Reading a key from the Keychain, and everything else in `main`: menus, menu bar item, wake from sleep.
-- Most of the detail pane, invitation and review forms, reconnection and lease expiry.
+- Most of the detail pane, invitation forms, reconnection and lease expiry.

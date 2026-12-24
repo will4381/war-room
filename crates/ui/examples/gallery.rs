@@ -133,7 +133,7 @@ impl Gallery {
                     .child(keycap("⌘K")),
             )
             .child(
-                field(true)
+                field()
                     .child(icon(Icon::Search, color::FAINT))
                     .child("war")
                     .child(keycap("esc")),

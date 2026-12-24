@@ -1,6 +1,6 @@
 [package]
 name = "war-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -26,6 +26,12 @@ war-protocol = { path = "../protocol" }
 zeroize = "1.9"
 
 keyring-core = { version = "1.1", features = ["sample"], optional = true }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tempfile = "3"
+tokio = { version = "1", features = ["net", "process"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 # For `src/update.rs`: the atomic swap of War Room.app.
 [target.'cfg(target_os = "macos")'.dependencies]

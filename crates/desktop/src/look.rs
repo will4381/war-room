@@ -1,8 +1,8 @@
 //! What the views share beyond `war-ui`: the column of a document, people, and keys that show on hover.
 
 use gpui::{
-    Div, ElementId, Empty, FontWeight, Pixels, Rgba, SharedString, Stateful, StyledText, Window,
-    div, prelude::*, px, relative,
+    Div, ElementId, Empty, FontWeight, Pixels, SharedString, Stateful, StyledText, Window, div,
+    prelude::*, px,
 };
 use war_ui::{color, tab, tooltip};
 
@@ -13,17 +13,18 @@ use crate::session::Session;
 
 /// Icons beside body text.
 pub const GLYPH: Pixels = px(16.);
-/// Puts the word of a quiet button in line with the text around it.
-pub const QUIET_INSET: Pixels = px(-11.);
-/// The same for a tab.
-pub const TAB_INSET: Pixels = px(-9.);
-/// Behind the chosen one of several words. More than any hover, so that nobody has to look for it.
-const CHOSEN: Rgba = Rgba {
-    a: 0.14,
-    ..color::TEXT
-};
 /// A comfortable line of text.
 const MEASURE: Pixels = px(680.);
+
+/// Where a line across the whole window begins: the first tab, and the way back from the reading view below it. The
+/// window's own buttons end at 76 px, with a clear space after them. In full screen there are none.
+pub fn leading(window: &Window) -> Pixels {
+    if window.is_fullscreen() {
+        px(16.)
+    } else {
+        px(100.)
+    }
+}
 
 /// The space on both sides of a document. A narrow pane has less to give.
 pub fn margin(session: &Session, window: &Window) -> Pixels {
@@ -40,46 +41,6 @@ pub fn column(margin: Pixels) -> Div {
         .px(margin)
 }
 
-/// The named facts below the title of a document. Two share a line where there is room.
-pub fn properties() -> Div {
-    div().flex().flex_wrap()
-}
-
-/// One of them. The left one of a line gets more of it.
-pub fn property(
-    glyph: impl IntoElement,
-    name: &'static str,
-    left: bool,
-    value: impl IntoElement,
-) -> Div {
-    let (share, least) = if left { (0.56, 320.) } else { (0.44, 240.) };
-    div()
-        .flex()
-        .flex_grow(1.)
-        .flex_shrink_0()
-        .flex_basis(relative(share))
-        .min_w(px(least))
-        .items_center()
-        .h(px(30.))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .w(GLYPH)
-                .mr(px(8.))
-                .child(glyph),
-        )
-        .child(
-            div()
-                .w(px(76.))
-                .flex_none()
-                .text_color(color::FAINT)
-                .child(name),
-        )
-        .child(div().flex().flex_1().min_w_0().child(value))
-}
-
 /// The value of a property, as a button that changes it. `none` is the word for no value.
 pub fn change(
     id: impl Into<ElementId>,
@@ -90,7 +51,7 @@ pub fn change(
     let tint = if value.is_some() {
         color::TEXT
     } else {
-        color::FAINT
+        color::MUTED
     };
     let value = value.unwrap_or(none.into());
     let label = format!("{name}: {value}");
@@ -102,7 +63,6 @@ pub fn change(
     button
         .flex_shrink(1.)
         .min_w_0()
-        .ml(TAB_INSET)
         .font_weight(FontWeight::NORMAL)
         .text_color(tint)
 }
@@ -138,10 +98,7 @@ pub fn nav(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    tab(id, label, selected)
-        .h(px(30.))
-        .px(px(11.))
-        .when(selected, |el| el.bg(CHOSEN))
+    tab(id, label, selected).h(px(30.)).px(px(11.))
 }
 
 /// Names a control and its key while the pointer rests on it.

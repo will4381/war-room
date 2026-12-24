@@ -3,23 +3,35 @@
 //! No handler panics on purpose or returns an error. After a panic the SDK starts over with fresh
 //! memory, but whoever waited for an answer waits for ever.
 
-use js_sys::{JsString, Reflect, Uint8Array};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::Poll;
+use std::time::Duration;
+
+use js_sys::{JsString, Promise, Reflect, Uint8Array};
 use war_core::{DomainError, ErrorCode, Millis, Result};
 use war_protocol::{PING, PONG};
 use wasm_bindgen::prelude::*;
+use worker::wasm_bindgen_futures::{JsFuture, future_to_promise};
 use worker::worker_sys::{WebSocketRequestResponsePair, web_sys};
 use worker::{
-    Context, Date, DurableObject, Env, Request, Response, SqlCursorRawIterator, SqlStorage,
-    SqlStorageValue, State, WebSocket, WebSocketPair, console_error, console_log, console_warn,
-    durable_object, event,
+    Context, Date, Delay, DurableObject, Env, Request, RequestInit, RequestRedirect, Response,
+    ResponseBody, SqlCursorRawIterator, SqlStorage, SqlStorageValue, State, WebSocket,
+    WebSocketPair, console_error, console_log, console_warn, durable_object, event,
 };
 
 use crate::host::{Host, Row, Socket, Sql, Value};
+use crate::release::Asset;
 use crate::server::{CLOSE_INTERNAL, LOCAL_DEVELOPMENT, Server};
 use crate::{Route, route};
 
 const NAMESPACE: &str = "WORKSPACES";
 const CREATORS: &str = "WAR_WORKSPACE_CREATORS";
+/// The static files of this Worker. No route serves them.
+const ASSETS: &str = "ASSETS";
+/// For reading one of them.
+const ASSET_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[wasm_bindgen]
 extern "C" {
@@ -82,7 +94,9 @@ fn refuse(status: u16, why: &str) -> worker::Result<Response> {
 /// allowed to be that long, so the WebSocket handlers are below.
 #[durable_object(fetch)]
 pub struct Workspace {
-    server: Server<Object, Storage>,
+    /// Shared with the downloads that are still being read.
+    server: Rc<Server<Object, Storage>>,
+    env: Env,
 }
 
 impl DurableObject for Workspace {
@@ -104,8 +118,10 @@ impl DurableObject for Workspace {
         }
         let storage = state.storage();
         let sql = storage.sql();
+        let server = Server::new(Object(state), Storage { storage, sql }, founders);
         Self {
-            server: Server::new(Object(state), Storage { storage, sql }, founders),
+            server: Rc::new(server),
+            env,
         }
     }
 
@@ -140,18 +156,30 @@ impl Workspace {
     }
 }
 
-/// Called by the runtime. Not async, so that nothing can be left waiting.
+/// Called by the runtime. Not async, so that every message is done before the next one. Only a query for a
+/// release file returns a promise, and holds nothing of a workspace while it waits.
 #[wasm_bindgen]
 impl Workspace {
     #[wasm_bindgen(js_name = webSocketMessage)]
-    pub fn web_socket_message(&self, socket: web_sys::WebSocket, message: JsValue) {
+    pub fn web_socket_message(
+        &self,
+        socket: web_sys::WebSocket,
+        message: JsValue,
+    ) -> Option<Promise> {
         let socket = Connection(socket.into());
         // The length is in UTF-16 units, which is never more than the bytes in UTF-8.
         let limit = self.server.frame_limit(&socket);
         let text = message
             .dyn_ref::<JsString>()
             .filter(|text| text.length() as usize <= limit);
-        self.server.received(&socket, text.map(String::from));
+        let download = self.server.received(&socket, text.map(String::from))?;
+        let (server, env) = (self.server.clone(), self.env.clone());
+        Some(future_to_promise(async move {
+            let text = read(&env, &download.asset).await;
+            let text = text.map_err(|error| failed("release", error));
+            server.downloaded(&socket, download, text);
+            Ok(JsValue::UNDEFINED)
+        }))
     }
 
     #[wasm_bindgen(js_name = webSocketClose)]
@@ -185,6 +213,51 @@ fn creators(env: &Env) -> String {
     value
         .and_then(|value| value.as_string())
         .unwrap_or_default()
+}
+
+/// The text of a static file, or `None` if there is no such file.
+async fn read(env: &Env, asset: &Asset) -> worker::Result<Option<String>> {
+    let assets = env.assets(ASSETS)?;
+    // The binding ignores the host. Redirects are not followed, so nothing else is ever asked.
+    let url = format!("https://assets.local{}", asset.path);
+    let mut init = RequestInit::new();
+    init.with_redirect(RequestRedirect::Manual);
+    let mut reading = pin!(async {
+        let response = assets.fetch(url, Some(init)).await?;
+        match (response.status_code(), response.body()) {
+            (200, ResponseBody::Stream(body)) => text(body, asset.limit).await.map(Some),
+            (404, _) => Ok(None),
+            (status, _) => Err(format!("unexpected answer {status}").into()),
+        }
+    });
+    // Otherwise a file that never arrives would keep its place among the downloads.
+    let mut late = pin!(Delay::from(ASSET_TIMEOUT));
+    poll_fn(|cx| match reading.as_mut().poll(cx) {
+        Poll::Pending => {
+            let late = late.as_mut().poll(cx);
+            late.map(|()| Err("the file took too long".into()))
+        }
+        ready => ready,
+    })
+    .await
+}
+
+/// Reads no further than `limit`. The SDK would read all of it first.
+async fn text(body: &web_sys::ReadableStream, limit: usize) -> worker::Result<String> {
+    let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    let mut bytes = Vec::with_capacity(limit);
+    loop {
+        let next = JsFuture::from(reader.read()).await?;
+        if Reflect::get(&next, &"done".into())?.is_truthy() {
+            return String::from_utf8(bytes).map_err(|_| "the file is not text".into());
+        }
+        let chunk: Uint8Array = Reflect::get(&next, &"value".into())?.dyn_into()?;
+        if chunk.length() as usize > limit - bytes.len() {
+            drop(reader.cancel());
+            return Err("the file is too long".into());
+        }
+        bytes.extend(chunk.to_vec());
+    }
 }
 
 struct Object(State);

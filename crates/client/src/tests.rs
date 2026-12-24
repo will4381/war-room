@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use rustls::{
     HandshakeKind, NamedGroup, RootCertStore, ServerConfig, SupportedProtocolVersion,
@@ -328,6 +329,10 @@ enum Fault {
     Hang,
     /// Drop the connection after the first page of a snapshot.
     CutSnapshot,
+    /// Too many people are asking for the next release.
+    BusyRelease,
+    /// A deploy takes the previous version off the server during a download.
+    ReplaceRelease,
 }
 
 enum Out {
@@ -349,6 +354,9 @@ struct World {
     connections: usize,
     /// Host and port that signatures must name.
     authority: String,
+    release: Option<Release>,
+    /// Sent as they are, by index.
+    parts: Vec<String>,
 }
 
 struct Server {
@@ -491,6 +499,18 @@ impl Server {
         options.start = founding();
         let client = Client::connect(options).await.unwrap();
         (server, key, client)
+    }
+
+    fn publish(&self, version: &str, bytes: &[u8]) {
+        let encode = |part| STANDARD.encode(part);
+        let mut world = self.world();
+        world.parts = bytes.chunks(RELEASE_PART_BYTES).map(encode).collect();
+        world.release = Some(Release {
+            target: release::target(),
+            version: version.into(),
+            bytes: bytes.len() as u64,
+            signature: "signature\n".into(),
+        });
     }
 
     /// Cuts every connection.
@@ -706,9 +726,40 @@ impl Server {
                 }
             }
             ClientMessage::Query { request_id, query } => {
+                if matches!(query, Query::Release { .. } | Query::ReleasePart { .. })
+                    && world.fault(Fault::BusyRelease)
+                {
+                    return reply(ServerMessage::Error {
+                        reply_to: Some(request_id),
+                        error: DomainError::new(ErrorCode::RateLimited, "busy"),
+                    });
+                }
                 let result = match query {
                     Query::Task { task } => {
                         QueryResult::Task(task_detail(&world.state, &task).unwrap())
+                    }
+                    Query::Release { target } => {
+                        assert_eq!(target, release::target());
+                        QueryResult::Release(world.release.clone())
+                    }
+                    Query::ReleasePart {
+                        target,
+                        version,
+                        index,
+                    } => {
+                        if index == 1 && world.fault(Fault::ReplaceRelease) {
+                            let release = world.release.as_mut().unwrap();
+                            release.version = "0.12.0".into();
+                            release.bytes = 3;
+                            world.parts = vec![STANDARD.encode(b"new")];
+                            return reply(ServerMessage::Error {
+                                reply_to: Some(request_id),
+                                error: DomainError::not_found("part"),
+                            });
+                        }
+                        let release = world.release.as_ref().unwrap();
+                        assert_eq!((&target, &version), (&release.target, &release.version));
+                        QueryResult::ReleasePart(world.parts[index as usize].clone())
                     }
                     _ => QueryResult::Status(status(&world.state, now())),
                 };
@@ -1272,4 +1323,98 @@ async fn failures_before_the_first_success() {
         Client::open(options).err().unwrap().code(),
         Some(ErrorCode::Invalid)
     );
+}
+
+// ---------------------------------------------------------------- releases
+
+#[tokio::test]
+async fn a_newer_release_is_downloaded_privately_and_deleted_on_drop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (server, _, client) = Server::founded().await;
+    assert_eq!(release::latest(&client).await, Ok(None));
+    assert!(release::download(&client, "0.1.0").await.unwrap().is_none());
+
+    let bytes: Vec<u8> = (0..RELEASE_PART_BYTES * 2 + 5)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    server.publish("0.10.0", &bytes);
+    // Moves to the background runtime of the desktop app, so the future has to be `Send`.
+    let task = client.clone();
+    let work = tokio::spawn(async move { release::download(&task, "0.9.0").await });
+    let download = soon("download", work).await.unwrap().unwrap().unwrap();
+    assert_eq!(download.version(), "0.10.0");
+    let path = download.path().to_owned();
+    let name = format!("war-room-0.10.0-{}.warroom", release::target());
+    assert_eq!(path.file_name().unwrap(), &*name);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let signature = path.with_file_name(format!("{name}.sig"));
+    assert_eq!(std::fs::read_to_string(signature).unwrap(), "signature\n");
+    let dir = path.parent().unwrap();
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    drop(download);
+    assert!(!dir.exists());
+
+    // The same or an older release is not an update, but is still reported. No part is asked for.
+    server.world().parts.clear();
+    for current in ["0.10.0", "0.11.0", "1.0.0"] {
+        let same = release::download(&client, current).await.unwrap();
+        assert!(same.is_none(), "{current}");
+    }
+    let latest = release::latest(&client).await.unwrap().unwrap();
+    assert_eq!(latest.version, "0.10.0");
+    assert!(release::download(&client, "0.9").await.is_err());
+}
+
+#[tokio::test]
+async fn a_busy_release_retries_and_a_replaced_one_starts_from_scratch() {
+    let (server, _, client) = Server::founded().await;
+    server.publish("0.11.0", &vec![1; RELEASE_PART_BYTES + 1]);
+    server
+        .world()
+        .faults
+        .extend([Fault::BusyRelease, Fault::ReplaceRelease]);
+    let bundle = release::download(&client, "0.10.0").await.unwrap().unwrap();
+    assert_eq!(bundle.version(), "0.12.0");
+    assert_eq!(std::fs::read(bundle.path()).unwrap(), b"new");
+    assert!(server.world().faults.is_empty());
+}
+
+#[tokio::test]
+async fn damaged_or_foreign_releases_are_refused() {
+    let (server, _, client) = Server::founded().await;
+    type Edit = fn(&mut World);
+    fn announced(world: &mut World) -> &mut Release {
+        world.release.as_mut().unwrap()
+    }
+    let edits: [(&str, Edit); 14] = [
+        ("another platform", |w| {
+            announced(w).target = "plan9-mips".into()
+        }),
+        ("X.Y.Z", |w| announced(w).version = "0.2.0-rc1".into()),
+        ("X.Y.Z", |w| announced(w).version = "../0.2.0".into()),
+        ("empty or too large", |w| announced(w).bytes = 0),
+        ("empty or too large", |w| {
+            announced(w).bytes = MAX_RELEASE_BYTES as u64 + 1
+        }),
+        ("signature", |w| announced(w).signature.clear()),
+        ("signature", |w| announced(w).signature = "é".into()),
+        ("signature", |w| {
+            announced(w).signature = "x".repeat((1 << 16) + 1)
+        }),
+        // One byte more or less than announced.
+        ("part 1", |w| announced(w).bytes += 1),
+        ("part 1", |w| announced(w).bytes -= 1),
+        ("part 0", |w| w.parts.swap(0, 1)),
+        // Not Base64, no padding, and nonzero bits after the last byte.
+        ("part 1", |w| w.parts[1] = "!!!!".into()),
+        ("part 1", |w| w.parts[1] = "AAA".into()),
+        ("part 1", |w| w.parts[1] = "AAB=".into()),
+    ];
+    for (reason, edit) in edits {
+        server.publish("0.2.0", &vec![0; RELEASE_PART_BYTES + 2]);
+        assert!(release::download(&client, "0.1.0").await.unwrap().is_some());
+        edit(&mut server.world());
+        let error = release::download(&client, "0.1.0").await.unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
 }

@@ -179,8 +179,10 @@ fn a_form_that_is_still_sending_leaves_other_drafts_alone(cx: &mut TestAppContex
     write_task("Of the first", cx);
 
     press(&["cmd-enter"], cx);
-    let sending = session.read_with(cx, |session, _| session.sending.len());
-    assert_eq!(sending, 1, "it is on its way, and nobody has answered");
+    session.read_with(cx, |session, _| {
+        assert!(session.is_busy(), "the create is still in flight");
+        assert_eq!(session.sent.len(), 1);
+    });
     second.open(&session, cx);
     cx.simulate_modifiers_change(Modifiers::none());
 
@@ -205,7 +207,7 @@ fn a_form_that_is_closed_while_it_is_sent_is_not_sent_twice(cx: &mut TestAppCont
     press(&["cmd-enter", "escape"], cx);
     cx.simulate_modifiers_change(Modifiers::none());
     session.read_with(cx, |session, _| {
-        assert!(session.sent.is_empty() && session.sending.is_empty())
+        assert!(session.sent.is_empty() && !session.is_busy())
     });
     write_task("", cx);
     send(cx);

@@ -26,8 +26,10 @@ Use the demo feature for isolated UI tests.
 
 ## The top line
 
-Views on the left: **Inbox** with the number of things that wait, **Projects**, **Tasks**, **Activity**. On the right:
-who is connected, the workspace, **Search** and **Settings**. The empty parts of the line move the window.
+The top bar shows **Inbox** with its count, **Projects**, **Tasks** and **Activity** on the left.
+Only the current view is highlighted. Connected people, **Search** and the workspace name
+sit on the right, in that order. Open **Settings** from the workspace menu or with ⌘,.
+Drag an empty part of the bar to move the window.
 
 | Window | What gives way |
 | --- | --- |
@@ -46,14 +48,19 @@ those that the CLI added since, and **Create or join another workspace**, **Invi
 
 ## Lists and documents
 
-The list is on the left, the document of the selected row on the right. Drag the line between them, or double-click it
-for the usual width. **Read** gives a text the whole window.
+The list sits to the left of the selected document. Drag anywhere along the split, including the gaps at
+the ends of the line. Double-click to restore the usual width.
+
+The task header groups **Read**, **Copy** and **…**. Read opens the document in the full window,
+with **Back** directly under **Inbox**. Copy puts the Markdown on your clipboard. For tasks without a
+brief or revision, only **…** appears. It shows status, assignee, project, priority and any available
+claim actions. A project's **…** opens its task list or lets you add a task to an active project.
 
 | View | Above the list |
 | --- | --- |
 | Inbox | A filter for text |
-| Projects | A filter for text, **New project**, and **Show archived** if there are any |
-| Tasks | A filter for text, **New task**, **My tasks**, **Show finished**, **Add filter** |
+| Projects | A search field, **+** to create a project, and **Show archived** when available |
+| Tasks | A search field and **+** to create a task. Use **F** or **⌘K** for filters. Only active filters occupy a row. |
 | Activity | Nothing. ⌘F and / open the search for everything |
 
 - Escape clears a search in the text field. Outside it, Escape clears the active filters.
@@ -62,8 +69,26 @@ for the usual width. **Read** gives a text the whole window.
 - Activity without any task or project is one centered column of at most 850 pt. Its rows lead nowhere, so they do not
   react to the pointer.
 - An empty view says what belongs there, and has the button that creates it.
-- New tasks and projects, and edits of them, are a full page below the top line. Its title field has the focus. Escape
-  or a click on a view closes the page and keeps the draft.
+- **+** opens a new task or project page with the title field focused. Escape or a click on a view
+  closes the page and keeps the draft in memory for that workspace.
+
+### Reading and claims
+
+The timeline shows revisions, questions, answers, reviews and comments. Dates sit between two lines.
+A dashed orange outline marks a question while it blocks the work. The document uses the entire pane
+below its header, with no editor or action bar. Use the [CLI](cli.md) or an agent to submit work,
+review a revision, send a message, edit, assign or close a task.
+
+**C** claims available work. On a task in review, an eligible review takes precedence.
+Desktop claims last eight hours. Use **…** to see which claim is available, renew your own claim
+or release it. **⇧C** also releases it. A different person's or agent's claim stays with them.
+
+## Updates
+
+Choose **Check for Updates…** in the app menu or open **Settings → Preferences**.
+When a verified build is available, choose **Install** and then **Relaunch**.
+War Room waits for pending sends and asks before discarding unsent text.
+See [distribution](distribution.md) for private and local updates.
 
 ## Where things are
 
@@ -75,7 +100,8 @@ for the usual width. **Read** gives a text the whole window.
 | Rename the workspace, see its server and connection, forget it on this Mac | Settings, **Workspace** |
 | Reduce motion, show or hide the menu bar item | Settings, **Preferences** |
 
-⌘K finds each of these by name. Escape or any view leaves the settings.
+Settings is one scrolling page. Use ⌘K to jump to a section by name. The arrow keys,
+Page Up, Page Down, Home and End scroll the page. Escape or a view tab returns to the workspace.
 
 An invitation is made for one identity and works once. If it names a server that this Mac does not normally use, nothing
 is sent there before you confirm that you trust it. A pending invitation whose signing key was replaced is marked and
@@ -103,8 +129,8 @@ cannot be copied.
 | ⌘, | Settings |
 | ⌘R | Reconnect |
 | ⌥⌘← ⌥⌘→ | Width of the list |
-| ⌘↩ | Send what you write |
-| ⇧⌘A ⇧⌘R ⇧⌘M | In a review: approve, request changes, only comment |
+| ⌘↩ in a creation form | Create the task or project |
+| C, ⇧C | Claim work or a review, release your claim |
 | Tab, ⇧Tab | Next control, previous control |
 
 The [README](../README.md#desktop-keys) lists the letters for work on a task. They come from the table in
@@ -118,7 +144,7 @@ The [README](../README.md#desktop-keys) lists the letters for work on a task. Th
 | `app.rs`, `onboarding.rs`, `mac.rs` | The window, the splash, the first run, the menu bar item |
 | `room.rs` | The open workspace: top line, list, document, and the keys between them |
 | `lists.rs`, `detail.rs`, `reader.rs` | Rows, one task or project, Markdown |
-| `verbs.rs`, `compose.rs`, `input.rs` | What can be done to a task now, and everything that is written |
+| `verbs.rs`, `compose.rs`, `input.rs` | Claim availability, creation forms and text fields |
 | `palette.rs`, `settings.rs` | Search and choices, settings |
 | `keys.rs` | Actions, their keys, and the menus |
 | `look.rs`, `portraits.rs`, `wave.rs` | What the views share, faces, the change of view |
@@ -127,7 +153,7 @@ The [README](../README.md#desktop-keys) lists the letters for work on a task. Th
   results.
 - Nothing polls. The UI wakes for an event of the server, for a claim that lapses, and for input. Times are absolute, so
   they need no redraw. Only the portraits of connected people and agents move on their own, while they are on screen.
-- A verb is offered if `war_core::decide` accepts it, which is the rule that the server applies.
+- The desktop checks claims with `war_core::decide` and restricts renewal and release to your own claims.
 - The splash is the white mark on black with a small loader. Words and buttons appear only if something is wrong.
 - Lists and long documents draw only what is on screen.
 
@@ -151,9 +177,14 @@ of every file.
 | `every_screen_is_drawn_…` | 28 screens at 1180 × 760, 960 × 640 and 760 × 480. Each one draws, and each control has a name |
 | `what_opens_right_after_a_change_of_view…` | With full motion, right after a change of view, everything ends in its place |
 | `the_top_line_fits_every_window` | Nothing overlaps or is cut, online and offline, with a long name and 109 things waiting |
+| `only_the_current_view_…` | The top line shows the selected view. Document buttons keep their surfaces at rest, on hover and while pressed. |
+| `the_task_list_starts_…` | The search field and plus button are both 28 pt tall, and mouse and keyboard can create a task. |
+| `old_writing_shortcuts_…` | Retired shortcuts leave the document unchanged and never open an editor. |
+| `documents_only_show_…` | Reader, copy, properties and available claims at three window widths |
+| `the_inset_rule_can_still_be_dragged…` | The split has clear ends and a full-height drag target, and the footer has no rule |
 | `another_workspace_is_two_steps_away` | A new workspace, and two saved ones whose server does not answer |
 | `every_place_has_a_word_and_a_key` | Tab, a key and ⌘K reach every view and page. Escape leads back |
-| `the_keyboard_is_enough_to_work` | Answer, review and claim without a mouse |
+| `the_keyboard_can_claim_…`, `review_details_are_read_only_…` | Claim, renew and release work and reviews |
 | `activity_…`, `a_filter_…`, `nothing_that_others_do_…` | The rules under "Lists and documents" |
 | `an_admin_invites_…`, `a_strange_server_needs_consent` | The rules for invitations |
 | `setup_tabs_stay_put_…` | The Create and Join tabs stay aligned, and Retry recovers after simulated Keychain failure |

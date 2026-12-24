@@ -21,10 +21,9 @@ use war_protocol::{PresenceEntry, PresenceStatus, Query, QueryResult, Welcome, q
 
 use crate::{
     app,
-    keys::{Commands, Go, NewTask, Read, ShowSettings},
+    keys::{Commands, DocumentActions, Go, NewTask, Read, ShowSettings},
     lists::View,
     session::{Session, SessionEvent},
-    verbs::{Do, Verb},
 };
 
 const MINUTE: Millis = 60_000;
@@ -157,7 +156,7 @@ pub fn stage(scene: Scene, window: &mut Window, cx: &mut App) {
         Scene::Tasks | Scene::ManyTasks => Box::new(Go(View::Tasks)),
         Scene::Activity => Box::new(Go(View::Activity)),
         Scene::Reading | Scene::LongReading => Box::new(Read),
-        Scene::Review => Box::new(Do(Verb::Review)),
+        Scene::Review => Box::new(DocumentActions),
         Scene::NewTask => Box::new(NewTask),
         Scene::Palette => Box::new(Commands),
         Scene::Settings => Box::new(ShowSettings),

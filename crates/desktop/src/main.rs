@@ -24,6 +24,7 @@ mod settings;
 #[cfg(all(test, feature = "demo"))]
 mod tests;
 mod time;
+mod updates;
 mod verbs;
 mod wave;
 
@@ -87,6 +88,7 @@ fn main() {
             return demo::start(scene, &session, cx);
         }
         session.update(cx, |session, cx| session.start(cx));
+        updates::start(&session, cx);
         app::watch_menu_bar(&session, cx);
         app::show(cx).detach();
     });

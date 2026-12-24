@@ -1,8 +1,8 @@
 use gpui::{
     AnimationExt, AnyView, App, BorderStyle, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, RenderOnce, Role, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Toggled, Window, canvas, div, outline,
-    prelude::FluentBuilder, px, transparent_black, white,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, RenderOnce, Rgba, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Toggled, Window, canvas, div,
+    outline, prelude::FluentBuilder, px, transparent_black, white,
 };
 use war_motion::snap;
 
@@ -32,6 +32,7 @@ pub struct Button {
     id: ElementId,
     label: SharedString,
     look: Look,
+    plain: bool,
     key: Option<SharedString>,
     disabled: bool,
     on_click: Option<OnClick>,
@@ -43,6 +44,7 @@ impl Button {
             id: id.into(),
             label: label.into(),
             look: Look::Default,
+            plain: false,
             key: None,
             disabled: false,
             on_click: None,
@@ -57,7 +59,7 @@ impl Button {
         }
     }
 
-    /// Text only, for secondary actions.
+    /// A softer label on the same fill, for secondary actions.
     pub fn quiet(self) -> Self {
         Self {
             look: Look::Quiet,
@@ -69,6 +71,14 @@ impl Button {
     pub fn danger(self) -> Self {
         Self {
             look: Look::Danger,
+            ..self
+        }
+    }
+
+    /// An inline text action on a settings row. Preserve the hit target and keyboard ring.
+    pub fn text(self) -> Self {
+        Self {
+            plain: true,
             ..self
         }
     }
@@ -95,15 +105,13 @@ impl Button {
 
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let raised = |alpha| Hsla::from(color::TEXT).opacity(alpha);
-        let clear = transparent_black();
         // Resting background and text, then hovered. A key press drops GPUI's hover background but keeps its text
         // color, so each must read well with the other's resting value.
         let (bg, text, hover_bg, hover_text): (Hsla, Hsla, Hsla, Hsla) = match self.look {
             Look::Default => (
-                color::FRAME.into(),
+                color::CONTROL.into(),
                 color::TEXT.into(),
-                raised(0.12),
+                color::CONTROL_HOVER.into(),
                 color::TEXT.into(),
             ),
             Look::Primary => (
@@ -113,17 +121,27 @@ impl RenderOnce for Button {
                 color::BG.into(),
             ),
             Look::Quiet => (
-                clear,
+                color::CONTROL.into(),
                 color::MUTED.into(),
-                color::HOVER.into(),
+                color::CONTROL_HOVER.into(),
                 color::TEXT.into(),
             ),
             Look::Danger => (
-                color::FRAME.into(),
+                color::CONTROL.into(),
                 color::ACTION.into(),
                 Hsla::from(color::ACTION).opacity(0.18),
                 color::ACTION.into(),
             ),
+        };
+        let (bg, text, hover_bg) = if self.plain {
+            let label = if self.look == Look::Primary {
+                color::TEXT.into()
+            } else {
+                text
+            };
+            (transparent_black(), label, color::HOVER.into())
+        } else {
+            (bg, text, hover_bg)
         };
         let live = !self.disabled;
         focusable(self.id, live)
@@ -143,7 +161,7 @@ impl RenderOnce for Button {
             .child(self.label)
             .children(
                 self.key
-                    .map(|key| div().type_micro().opacity(0.5).child(key)),
+                    .map(|key| div().type_micro().opacity(0.8).child(key)),
             )
             .when_some(self.on_click.filter(|_| live), |el, on_click| {
                 el.on_click(on_click)
@@ -209,10 +227,15 @@ impl RenderOnce for IconButton {
             .group("control")
             .size(px(28.))
             .justify_center()
-            .when(self.selected, |el| el.bg(color::FRAME))
-            .when(live, |el| {
-                el.hover(|s| s.bg(color::FRAME)).active(|s| s.opacity(0.8))
+            .bg(if self.selected {
+                color::CONTROL_SELECTED
+            } else {
+                color::CONTROL
             })
+            .when(live && !self.selected, |el| {
+                el.hover(|s| s.bg(color::CONTROL_HOVER))
+            })
+            .when(live, |el| el.active(|s| s.opacity(0.8)))
             .when(!live, |el| el.opacity(0.4))
             .child(if live {
                 glyph.group_hover("control", |s| s.text_color(color::TEXT))
@@ -270,11 +293,40 @@ pub fn checkbox(
         .child(label)
 }
 
-/// One tab: a pill when selected. The weight stays the same, so that selection never moves the tabs beside it.
+/// One tab, on the fill of a quiet button, and a brighter one when selected. The weight stays the same, so that
+/// selection never moves the tabs beside it.
 pub fn tab(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
+) -> Stateful<Div> {
+    bare_tab(id, label, selected, color::CONTROL_HOVER).bg(if selected {
+        color::CONTROL_SELECTED
+    } else {
+        color::CONTROL
+    })
+}
+
+/// A tab that is only its text until it is hovered or selected, for the top line of a window.
+pub fn text_tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    // More than its hover, so that nobody has to look for the selected one.
+    let chosen = Rgba {
+        a: 0.14,
+        ..color::TEXT
+    };
+    bare_tab(id, label, selected, color::HOVER).when(selected, |el| el.bg(chosen))
+}
+
+/// GPUI takes one hover style per element, so the fill for it comes in here.
+fn bare_tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    hover: Rgba,
 ) -> Stateful<Div> {
     let label = label.into();
     focusable(id.into(), true)
@@ -285,9 +337,8 @@ pub fn tab(
         .px(px(8.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if selected { color::TEXT } else { color::MUTED })
-        .when(selected, |el| el.bg(color::FRAME))
         .when(!selected, |el| {
-            el.hover(|s| s.bg(color::HOVER).text_color(color::TEXT))
+            el.hover(|s| s.bg(hover).text_color(color::TEXT))
         })
         .child(label)
 }
@@ -313,21 +364,19 @@ pub fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .when(!selected, |el| el.hover(|s| s.bg(color::HOVER)))
 }
 
-/// The surface around a text input. It grows with multiline input.
-pub fn field(focused: bool) -> Div {
+/// A borderless field. Focus is indicated by the caret, never a change in the surface.
+pub fn field() -> Div {
     div()
         .flex()
         .items_center()
         .w_full()
         .min_w_0()
         .min_h(px(32.))
-        .px(px(10.))
-        .py(px(5.))
+        .px(px(11.))
+        .py(px(6.))
         .gap(px(8.))
         .rounded(RADIUS)
-        .bg(color::HOVER)
-        .border_1()
-        .border_color(if focused { color::FAINT } else { color::FRAME })
+        .bg(color::CONTROL)
 }
 
 /// A quiet label above a group of rows, aligned with their text.
@@ -456,6 +505,50 @@ mod tests {
                     )),
                 )
         }
+    }
+
+    struct AtRest;
+
+    impl Render for AtRest {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // Clear of the pointer, which starts in the corner.
+            div()
+                .flex()
+                .flex_col()
+                .p(px(8.))
+                .child(Button::new("primary", "Run").primary())
+                .child(Button::new("default", "Open"))
+                .child(Button::new("quiet", "Cancel").quiet().key("esc"))
+                .child(Button::new("danger", "Delete").danger())
+                .child(IconButton::new("icon", Icon::Cross, "Dismiss"))
+                .child(IconButton::new("held", Icon::Cross, "Menu").selected(true))
+                .child(tab("tab", "Files", false))
+                .child(tab("chosen", "Rooms", true))
+                .child(field())
+        }
+    }
+
+    #[gpui::test]
+    fn fields_and_secondary_controls_share_one_fill_at_rest(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| AtRest);
+        let mut quads = cx.update(|window, _| window.painted_quads());
+        // GPUI draws rounded corners as masked edge strips. Sample only the
+        // part that paints the center, once per control.
+        quads.retain(|quad| quad.content_mask.bounds.contains(&quad.bounds.center()));
+        quads.sort_by(|a, b| a.bounds.origin.y.partial_cmp(&b.bounds.origin.y).unwrap());
+        let fills: Vec<_> = quads.iter().map(|quad| quad.background).collect();
+        let expected = [
+            color::TEXT,
+            color::CONTROL,
+            color::CONTROL,
+            color::CONTROL,
+            color::CONTROL,
+            color::CONTROL_SELECTED,
+            color::CONTROL,
+            color::CONTROL_SELECTED,
+            color::CONTROL,
+        ];
+        assert_eq!(fills, expected.map(gpui::Background::from));
     }
 
     /// GPUI clicks on key up, which `simulate_keystrokes` does not send.

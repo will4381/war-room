@@ -8,28 +8,27 @@ use std::{
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, ListAlignment, ListOffset,
-    ListState, Pixels, Rgba, SharedString, Task, Window, div, list, prelude::*, px, relative,
+    ListState, PathBuilder, Pixels, Rgba, Role, SharedString, Task, Window, canvas, div, list,
+    point, prelude::*, px, relative,
 };
 use war_core::{
-    Actor, Command, Id, Millis, Project, QuestionStatus, Review, ReviewStatus, State, Submission,
+    Actor, Id, Millis, Project, QuestionStatus, Review, ReviewStatus, State, Submission,
     Task as Work, TaskStatus,
 };
 use war_motion::sweep;
 use war_protocol::{Query, QueryResult};
-use war_ui::{Button, Icon, Status, Type, color, icon, status, tag, tooltip};
+use war_ui::{Button, Icon, IconButton, RADIUS, Type, color};
 
 use crate::{
-    keys::{CopyMarkdown, NextRevision, PreviousRevision, Read},
-    lists::{Scene, date_line, group, priority_word, task_status, verdict_phrase, verdict_tint},
-    look::{
-        self, GLYPH, QUIET_INSET, change, column, hint, margin, one_line, properties, property,
-    },
+    keys::{CopyMarkdown, DocumentActions, NextRevision, PreviousRevision, Read},
+    layout_probe::LayoutProbe,
+    lists::{Scene, date_line, group, verdict_phrase, verdict_tint},
+    look::{column, hint, leading, margin, one_line},
     portraits::{Face, SMALL},
     reader::Reader,
     room::{BAR, dispatch},
     session::{Notice, Session, SessionEvent, status_word},
     time,
-    verbs::{Do, Verb},
 };
 
 /// Texts start below the name of their author, not below the portrait.
@@ -165,12 +164,6 @@ impl Detail {
         self.list.reset(0);
         self.sync(cx);
         self.load(cx);
-    }
-
-    /// Shows the question or revision that a text is about to answer.
-    pub fn turn_to(&mut self, about: Id, cx: &mut Context<Self>) {
-        self.about = Some(about);
-        self.arrive(cx);
     }
 
     fn arrive(&mut self, cx: &mut Context<Self>) {
@@ -585,7 +578,12 @@ impl Detail {
                     _ => self
                         .task_id()
                         .and_then(|id| state.tasks.get(id))
-                        .map(|t| self.task_head(t, &state, now, cx)),
+                        .map(|task| {
+                            div()
+                                .pt(px(16.))
+                                .pb(px(12.))
+                                .child(div().type_display().child(task.title.clone()))
+                        }),
                 },
                 Entry::Brief => self
                     .task_id()
@@ -594,7 +592,7 @@ impl Detail {
                     .map(|(reader, id)| div().pb(px(24.)).child(self.preview(reader, id, 0., cx))),
                 Entry::Date(at) => Some(div().py(px(4.)).child(date_line("date", *at))),
                 Entry::Earlier => Some(
-                    div().pb(px(12.)).flex().ml(QUIET_INSET).child(
+                    div().pb(px(12.)).flex().child(
                         Button::new("earlier", "Show earlier entries")
                             .quiet()
                             .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx))),
@@ -687,105 +685,6 @@ impl Detail {
             .into_any_element()
     }
 
-    /// The title, and below it everything about the task that has a name.
-    fn task_head(&self, task: &Work, state: &State, now: Millis, cx: &Context<Self>) -> Div {
-        let session = self.session.read(cx);
-        let mark = task_status(task, now);
-        let more = match (task.status_at(now), task.active_claim(now)) {
-            (TaskStatus::InProgress, Some(claim)) => {
-                let (who, until) = (
-                    within(session.who(state, &claim.holder)),
-                    time::short(claim.expires_at),
-                );
-                // A question holds the work up longer than a claim lasts.
-                Some(if task.is_blocked() {
-                    format!("claimed by {who}")
-                } else {
-                    format!("by {who} until {until}")
-                })
-            }
-            (TaskStatus::InReview, _) => Some(format!("revision {}", task.latest_version)),
-            (TaskStatus::Done | TaskStatus::Cancelled, _) => task.closed_at.map(time::short),
-            _ => None,
-        };
-        let holder = task
-            .active_claim(now)
-            .filter(|_| task.status_at(now) == TaskStatus::InProgress);
-        let holder = holder.map(|claim| Face::actor(&claim.holder).draw(session, SMALL));
-        let word = if mark == Status::Blocked {
-            "Blocked"
-        } else {
-            status_word(task.status_at(now))
-        };
-        let standing = div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap(px(6.))
-            .child(div().flex_none().child(word))
-            .children(holder)
-            .children(more.map(|more| one_line("more", more).text_color(color::MUTED)));
-        let project = task
-            .project_id
-            .as_ref()
-            .and_then(|id| state.projects.get(id))
-            .map(|p| p.name.clone().into());
-        let assignee = task
-            .assignee
-            .as_ref()
-            .map(|target| session.whom(state, target));
-        let face = Face::target(state, task.assignee.as_ref())
-            .draw(session, SMALL)
-            .into_any_element();
-        let priority = Some(priority_word(task.priority).into());
-        let glyph = |name| icon(name, color::FAINT).size(GLYPH).into_any_element();
-        let property = |mark: AnyElement, name, left, verb: Verb, value, none| {
-            let value = change(("property", verb as usize), name, value, none);
-            let value = value
-                .tooltip(tooltip(verb.hint()))
-                .on_click(dispatch(Do(verb)));
-            property(mark, name, left, value)
-        };
-        div()
-            .pt(px(16.))
-            .pb(px(24.))
-            .child(div().type_display().child(task.title.clone()))
-            .child(
-                properties()
-                    .mt(px(14.))
-                    .child(look::property(
-                        status(("status", task.number as u64), mark),
-                        "Status",
-                        true,
-                        standing,
-                    ))
-                    .child(property(
-                        face,
-                        "Assignee",
-                        false,
-                        Verb::Assign,
-                        assignee,
-                        "Nobody",
-                    ))
-                    .child(property(
-                        glyph(Icon::Folder),
-                        "Project",
-                        true,
-                        Verb::Move,
-                        project,
-                        "None",
-                    ))
-                    .child(property(
-                        glyph(Icon::ArrowUp),
-                        "Priority",
-                        false,
-                        Verb::Prioritize,
-                        priority,
-                        "",
-                    )),
-            )
-    }
-
     fn project_head(&mut self, project: &Project) -> Div {
         let reader = self.reader(&project.id, &project.description);
         div()
@@ -832,7 +731,7 @@ impl Detail {
                 .text_color(color::FAINT)
                 .child("Loading"),
             // Earlier revisions are history. One line each is enough.
-            _ => div().pl(px(INDENT)).flex().ml(QUIET_INSET).child(
+            _ => div().pl(px(INDENT)).flex().child(
                 Button::new(
                     SharedString::from(format!("read-{id}")),
                     format!("Read revision {}", submission.version),
@@ -881,16 +780,12 @@ impl Detail {
             ),
             (None, None) => format!("Waiting for a review of revision {revision} by anyone"),
         };
-        let withdraw = Command::WithdrawReview {
-            review_id: review.id.clone(),
-        };
         let text = (!review.instructions.trim().is_empty()).then(|| {
             div()
                 .pl(px(INDENT))
                 .text_color(color::MUTED)
                 .child(review.instructions.clone())
         });
-        let own = session.me().principal_id() == review.requested_by.principal_id();
         record()
             .child(
                 div()
@@ -900,7 +795,6 @@ impl Detail {
                     .gap(px(10.))
                     .child(face.draw(session, SMALL))
                     .child(one_line("words", words).flex_1().text_color(color::MUTED))
-                    .children(self.withdraw(&review.id, own, withdraw, state, cx))
                     .child(stamp(time::clock(review.created_at))),
             )
             .children(text)
@@ -920,15 +814,8 @@ impl Detail {
             _ if own => format!("asked {whom}"),
             _ => format!("asks {whom}"),
         };
-        let withdraw = Command::WithdrawQuestion {
-            question_id: id.to_owned(),
-        };
         let head = self
             .line(color::MUTED, &question.asker, &phrase, state, cx)
-            .when(open && question.blocking, |el| {
-                el.child(tag("blocks the work", color::ACTION))
-            })
-            .children(self.withdraw(id, own && open, withdraw, state, cx))
             .child(stamp(time::clock(question.created_at)));
         let reader = self.reader(id, &question.body);
         let body = self.preview(reader, id.to_owned(), INDENT, cx);
@@ -949,7 +836,26 @@ impl Detail {
                 )
                 .child(div().pl(px(INDENT)).type_prose().child(reader.render()))
         });
-        record().child(head).child(body).children(answer)
+        // Closing a task leaves its questions open, but nothing waits for them any more.
+        let task = state.tasks.get(&question.task_id);
+        let blocks = open && question.blocking && task.is_some_and(|t| !t.status.is_closed());
+        let whole = div()
+            .id("question")
+            .child(head)
+            .child(body)
+            .children(answer)
+            .when(blocks, |el| {
+                // The stroke stands outside of the column, so the text stays in line with the other entries.
+                el.role(Role::Group)
+                    .aria_label("Blocking question: work waits for the answer")
+                    .relative()
+                    .mx(px(-12.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .child(blocking_outline())
+                    .layout_probe("blocking-question")
+            });
+        record().child(whole)
     }
 
     fn closing(&mut self, task: &Work, state: &State, cx: &mut Context<Self>) -> Div {
@@ -996,25 +902,6 @@ impl Detail {
             .child(div().flex_1())
     }
 
-    fn withdraw(
-        &self,
-        id: &str,
-        own: bool,
-        command: Command,
-        state: &State,
-        cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let command = own
-            .then(|| self.session.read(cx).check(state, command).ok())
-            .flatten()?;
-        let button = Button::new(SharedString::from(format!("withdraw-{id}")), "Withdraw").quiet();
-        Some(button.on_click(cx.listener(move |this, _, _, cx| {
-            let command = command.clone();
-            this.session
-                .update(cx, |session, cx| session.act(command, None, cx));
-        })))
-    }
-
     /// The start of a text, and a way to the rest of it.
     fn preview(&self, reader: Reader, id: Id, indent: f32, cx: &Context<Self>) -> Div {
         let (shown, total) = (reader.len().min(PREVIEW_BLOCKS), reader.len());
@@ -1024,7 +911,7 @@ impl Detail {
             .children((0..shown).map(|ix| reader.block(ix)))
             .when(total > shown, |el| {
                 el.child(
-                    div().type_body().pt(px(8.)).ml(QUIET_INSET).flex().child(
+                    div().type_body().pt(px(8.)).flex().child(
                         Button::new(SharedString::from(format!("all-{id}")), "Read all")
                             .quiet()
                             .on_click(cx.listener(move |this, _, _, cx| this.read(id.clone(), cx))),
@@ -1034,7 +921,7 @@ impl Detail {
     }
 
     /// The quiet line above the document: what it is, who else is on it, and how to read or copy it.
-    fn bar(&self, margin: Pixels, cx: &Context<Self>) -> Div {
+    fn bar(&self, margin: Pixels, window: &Window, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let state = session.state();
         let quiet = |text: String| {
@@ -1050,8 +937,9 @@ impl Detail {
             .items_center()
             .h(BAR)
             .pl(margin)
-            .pr(px(10.))
-            .gap(px(4.));
+            // Ends below the last button of the top line.
+            .pr(px(12.))
+            .gap(px(6.));
         let created = |at: Millis, by: &Actor| {
             format!(
                 "Created {} by {}",
@@ -1059,17 +947,20 @@ impl Detail {
                 within(session.who(&state, by))
             )
         };
-        let face = |actor: &Actor| Face::actor(actor).draw(session, SMALL).mr(px(2.));
+        let face = |actor: &Actor| Face::actor(actor).draw(session, SMALL);
         if let Subject::Project(id) = &self.subject {
             let Some(project) = state.projects.get(id) else {
                 return bar;
             };
-            return match project.archived_at {
+            let bar = match project.archived_at {
                 Some(at) => bar.child(quiet(format!("Archived {}", time::short(at)))),
                 None => bar
                     .child(face(&project.created_by))
                     .child(quiet(created(project.created_at, &project.created_by))),
             };
+            return bar
+                .child(div().flex_1())
+                .child(more_button("Project actions"));
         }
         let Some(task) = self.task_id().and_then(|id| state.tasks.get(id)) else {
             return bar;
@@ -1089,8 +980,14 @@ impl Detail {
             let back = Button::new("back", "Back")
                 .key("esc")
                 .on_click(dispatch(Read));
+            // The reading view has the whole window, so its way back stands below the first tab.
             return bar
-                .child(hint("Back to the task  esc", back).mr(px(10.)))
+                .pl(leading(window))
+                .child(
+                    hint("Back to the task  esc", back)
+                        .mr(px(8.))
+                        .layout_probe("detail-back"),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1111,7 +1008,7 @@ impl Detail {
                                 .flex_none()
                                 .max_w(gpui::relative(0.5))
                                 .items_center()
-                                .gap(px(4.))
+                                .gap(px(6.))
                                 .children(revision.map(|s| face(&s.author)))
                                 .child(quiet(title).min_w_0()),
                         ),
@@ -1135,7 +1032,8 @@ impl Detail {
                         ))
                     },
                 )
-                .child(copy_button());
+                .child(copy_button())
+                .child(more_button("Task details and actions"));
         }
 
         let here: Vec<_> = session
@@ -1144,41 +1042,99 @@ impl Detail {
             .filter(|p| p.task_id.as_ref() == Some(&task.id))
             .collect();
         let readable = task.latest_version > 0 || !task.body.trim().is_empty();
-        bar.child(quiet(format!("#{}", task.number)).flex_none().mr(px(8.)))
-            .child(face(&task.creator))
-            .child(
-                quiet(created(task.created_at, &task.creator))
-                    .flex_1()
-                    .min_w_0(),
-            )
-            .children(here.into_iter().map(|person| {
-                let name = session.who(&state, &person.actor);
-                let who = person.actor.principal_id();
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(5.))
-                    .mr(px(8.))
-                    .type_label()
-                    .text_color(color::MUTED)
-                    .child(Face::actor(&person.actor).draw(session, SMALL))
-                    .child(one_line(
-                        SharedString::from(format!("on-it-{who}")),
-                        format!("{name} is on it"),
-                    ))
-            }))
-            .when(readable, |el| {
-                let read = Button::new("read", "Read").on_click(dispatch(Read));
-                el.child(hint("Read all of it  space", read))
-                    .child(copy_button())
-            })
+        // Keep space for the author and the document controls even on a busy task.
+        let compact = window.viewport_size().width - px(session.prefs.list_width) < px(540.);
+        let shown = if compact { 1 } else { 3 };
+        let others = here.len().saturating_sub(shown);
+        let show_name = !compact && here.len() == 1;
+        bar.child(
+            quiet(format!("#{}", task.number))
+                .flex_none()
+                .mr(px(6.))
+                .layout_probe("task-number"),
+        )
+        .child(face(&task.creator))
+        .child(
+            one_line("created", created(task.created_at, &task.creator))
+                .flex_1()
+                .type_label()
+                .text_color(color::FAINT),
+        )
+        .children(here.into_iter().take(shown).map(|person| {
+            let name = session.who(&state, &person.actor);
+            let portrait = Face::actor(&person.actor);
+            if !show_name {
+                return portrait.profile(session, &name, SMALL).into_any_element();
+            }
+            div()
+                .flex()
+                .min_w_0()
+                .max_w(px(160.))
+                .items_center()
+                .gap(px(5.))
+                .mr(px(6.))
+                .type_label()
+                .text_color(color::MUTED)
+                .child(portrait.draw(session, SMALL))
+                .child(one_line("on-it", format!("{name} is on it")))
+                .into_any_element()
+        }))
+        .when(others > 0, |el| {
+            el.child(quiet(format!("+{others}")).flex_none())
+        })
+        .when(readable, |el| {
+            let read = Button::new("read", "Read").on_click(dispatch(Read));
+            el.child(hint("Read all of it  space", read))
+                .child(copy_button())
+        })
+        .child(more_button("Task details and actions"))
     }
 }
 
 /// A name in the middle of a sentence. `You` is not one.
 fn within(name: SharedString) -> SharedString {
     if name == "You" { "you".into() } else { name }
+}
+
+/// Fit whole dashes around the perimeter. GPUI's built-in dashed border uses
+/// a very tight 2:1 pattern at this line weight.
+fn blocking_outline() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let rect = bounds.inset(px(0.5));
+            let r = (RADIUS * 2.)
+                .min(rect.size.width / 2.)
+                .min(rect.size.height / 2.);
+            if r <= px(0.) {
+                return;
+            }
+            let perimeter =
+                (rect.size.width + rect.size.height - r * 4.) * 2. + r * std::f32::consts::TAU;
+            let step = perimeter / (perimeter / px(17.)).round().max(1.);
+            let mut path = PathBuilder::stroke(px(1.)).dash_array(&[step * 0.6, step * 0.4]);
+            let (x, y, right, bottom) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+            let radius = point(r, r);
+            path.move_to(point(x + r, y));
+            for (end, corner) in [
+                (point(right - r, y), point(right, y + r)),
+                (point(right, bottom - r), point(right - r, bottom)),
+                (point(x + r, bottom), point(x, bottom - r)),
+                (point(x, y + r), point(x + r, y)),
+            ] {
+                path.line_to(end);
+                path.arc_to(radius, px(0.), false, true, corner);
+            }
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color::ACTION);
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .size_full()
 }
 
 fn copy_button() -> impl IntoElement {
@@ -1188,6 +1144,15 @@ fn copy_button() -> impl IntoElement {
             .quiet()
             .on_click(dispatch(CopyMarkdown)),
     )
+    .layout_probe("detail-copy")
+}
+
+fn more_button(label: &'static str) -> impl IntoElement {
+    let more = IconButton::new("more", Icon::MoreHorizontal, label);
+    div()
+        .flex_none()
+        .layout_probe("detail-more")
+        .child(more.on_click(dispatch(DocumentActions)))
 }
 
 /// Sorts a history, oldest first, and puts a date above the first entry of each day. The rank settles ties.
@@ -1258,7 +1223,7 @@ impl Render for Detail {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.bar(margin, cx))
+            .child(self.bar(margin, window, cx))
             .child(div().flex_1().min_h_0().child(content))
     }
 }

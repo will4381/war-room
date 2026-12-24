@@ -8,6 +8,8 @@ pub enum Error {
     Endpoint(String),
     #[error("configuration: {0}")]
     Config(String),
+    #[error("cannot save the download: {0}")]
+    Storage(String),
     /// DNS, TCP, a timeout or a lost connection. The operation did not reach the server.
     #[error("{0}")]
     Unreachable(String),

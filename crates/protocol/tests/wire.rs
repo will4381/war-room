@@ -100,6 +100,64 @@ fn wire_format_is_frozen() {
 }
 
 #[test]
+fn releases_on_the_wire() {
+    let query = |value| serde_json::from_value::<Query>(value).unwrap();
+    let target = "macos-aarch64".to_owned();
+    assert_eq!(
+        query(json!({"release": {"target": "macos-aarch64"}})),
+        Query::Release {
+            target: target.clone()
+        }
+    );
+    let part = json!({"release_part": {"target": "macos-aarch64", "version": "1.2.3", "index": 7}});
+    let version = "1.2.3".to_owned();
+    assert_eq!(
+        query(part),
+        Query::ReleasePart {
+            target: target.clone(),
+            version: version.clone(),
+            index: 7
+        }
+    );
+    for index in [json!(-1), json!(1.5), json!(1u64 << 32)] {
+        let part = json!({"release_part": {"target": "t", "version": "v", "index": index}});
+        assert!(serde_json::from_value::<Query>(part).is_err());
+    }
+
+    let release = Release {
+        target,
+        version,
+        bytes: 9,
+        signature: "s".into(),
+    };
+    for (result, value) in [
+        (QueryResult::Release(None), json!({"release": null})),
+        (
+            QueryResult::Release(Some(release)),
+            json!({"release": {"target": "macos-aarch64", "version": "1.2.3", "bytes": 9, "signature": "s"}}),
+        ),
+        (
+            QueryResult::ReleasePart("AAAA".into()),
+            json!({"release_part": "AAAA"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&result).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<QueryResult>(value).unwrap(),
+            result
+        );
+    }
+
+    // A full part fits one message.
+    let full = "A".repeat(RELEASE_PART_BYTES.div_ceil(3) * 4);
+    let reply = ServerMessage::Reply {
+        request_id: "r".repeat(limits::ID_MAX),
+        result: Box::new(QueryResult::ReleasePart(full)),
+    };
+    assert!(encode(&reply).unwrap().len() < MAX_MESSAGE_BYTES);
+}
+
+#[test]
 fn hostile_frames_are_rejected_with_structured_errors() {
     for bad in [
         "",

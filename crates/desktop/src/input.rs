@@ -279,7 +279,7 @@ impl Input {
 
     /// A soft-wrapped document that follows the height of its parent as the window resizes.
     pub fn fill_height(mut self) -> Self {
-        self.multiline = true;
+        self = self.multiline(1..=usize::MAX);
         self.fill_height = true;
         self
     }

@@ -201,6 +201,9 @@ pub enum Cmd {
         /// Verify and report only; change nothing
         #[arg(long)]
         check: bool,
+        /// Get the release from the workspace server instead, signed in as a person
+        #[arg(long)]
+        online: bool,
     },
 }
 

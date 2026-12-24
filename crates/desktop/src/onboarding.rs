@@ -19,7 +19,7 @@ use crate::{
     app::drag_area,
     input::{Input, InputEvent},
     layout_probe::LayoutProbe,
-    look::{QUIET_INSET, hint, one_line},
+    look::{hint, one_line},
     room::BAR,
     session::{Entry, Session, sentence},
     time,
@@ -46,6 +46,7 @@ pub struct Onboarding {
     /// Why there is no key. Unlike `error` it outlives typing, until somebody asks for the key again.
     key_error: Option<SharedString>,
     copied: bool,
+    edited: Option<Arc<()>>,
     /// What the last attempt was for, and its ID. The same attempt again must have the same ID, because the first
     /// one can have succeeded without an answer.
     attempt: Option<(String, Id)>,
@@ -87,6 +88,7 @@ impl Onboarding {
             key: None,
             key_error: None,
             copied: false,
+            edited: None,
             attempt: None,
             step: "".into(),
             error: None,
@@ -139,6 +141,8 @@ impl Onboarding {
     ) {
         match event {
             InputEvent::Changed => {
+                self.edited
+                    .get_or_insert_with(|| self.session.read(cx).protect_form());
                 self.error = None;
                 if *input == self.code {
                     self.trusted = false;
@@ -377,14 +381,8 @@ impl Onboarding {
 
     // ------------------------------------------------------------ drawing
 
-    fn field(
-        &self,
-        label: &'static str,
-        input: &Entity<Input>,
-        window: &Window,
-        cx: &gpui::App,
-    ) -> Div {
-        labelled(label).child(field(input.focus_handle(cx).is_focused(window)).child(input.clone()))
+    fn field(&self, label: &'static str, input: &Entity<Input>) -> Div {
+        labelled(label).child(field().child(input.clone()))
     }
 
     /// What this device sends to the person who invites it.
@@ -509,7 +507,7 @@ impl Focusable for Onboarding {
 }
 
 impl Render for Onboarding {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.session.read(cx);
         let further = session.can_leave_onboarding();
         let working = self.working.is_some();
@@ -521,10 +519,10 @@ impl Render for Onboarding {
         let code = self.code(cx);
         let fields = match (self.joining, &code) {
             (false, _) => div()
-                .child(self.field("Your name", &self.name, window, cx))
-                .child(self.field("This device", &self.device, window, cx))
-                .child(self.field("Name of the workspace", &self.workspace, window, cx))
-                .child(self.field("Server", &self.server, window, cx)),
+                .child(self.field("Your name", &self.name))
+                .child(self.field("This device", &self.device))
+                .child(self.field("Name of the workspace", &self.workspace))
+                .child(self.field("Server", &self.server)),
             (true, code) => {
                 let pasted = !self.text(&self.code, cx).is_empty();
                 let wrong = code
@@ -533,7 +531,7 @@ impl Render for Onboarding {
                     .filter(|_| pasted && self.key.is_some())
                     .cloned();
                 let fields = div().child(self.identity(cx)).child(
-                    self.field("Invitation or workspace ID", &self.code, window, cx)
+                    self.field("Invitation or workspace ID", &self.code)
                         .children(wrong.map(|why| {
                             div()
                                 .id("wrong")
@@ -546,11 +544,9 @@ impl Render for Onboarding {
                 match code {
                     Ok(Code::Invitation(signed)) => fields
                         .child(self.invitation(signed, cx))
-                        .child(self.field("Your name", &self.name, window, cx))
-                        .child(self.field("This device", &self.device, window, cx)),
-                    Ok(Code::Workspace(_)) => {
-                        fields.child(self.field("Server", &self.server, window, cx))
-                    }
+                        .child(self.field("Your name", &self.name))
+                        .child(self.field("This device", &self.device)),
+                    Ok(Code::Workspace(_)) => fields.child(self.field("Server", &self.server)),
                     Err(_) => fields,
                 }
             }
@@ -563,7 +559,7 @@ impl Render for Onboarding {
         let foot = div()
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .when(!self.lacks_key(), |el| {
                 el.child(
                     Button::new("go", label)
@@ -615,9 +611,8 @@ impl Render for Onboarding {
                                     .id("modes")
                                     .role(gpui::Role::TabList)
                                     .mt(px(20.))
-                                    .ml(QUIET_INSET)
                                     .flex()
-                                    .gap(px(2.))
+                                    .gap(px(6.))
                                     .child(mode("Create", false))
                                     .child(mode("Join", true)),
                             )

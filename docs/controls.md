@@ -13,7 +13,7 @@ Dependencies: `gpui.workspace = true`, `pulldown-cmark = "0.13"`,
 input::init(cx); // once at startup: key bindings
 
 let title = cx.new(|cx| Input::new("Title", window, cx));
-let body = cx.new(|cx| Input::new("Write a comment", window, cx).multiline(3..=12).label("Comment"));
+let body = cx.new(|cx| Input::new("Description", window, cx).multiline(3..=12).label("Description"));
 let doc = cx.new(|cx| Input::new("Document", window, cx).fill_height());
 
 cx.subscribe_in(&title, window, |this, input, event: &InputEvent, window, cx| match event {
@@ -37,7 +37,8 @@ div().child(title.clone());
 | `text()` / `set_text(value, cx)` | `set_text` clears undo history and does **not** emit `Changed`. |
 
 An input draws only its text, selection and caret, and inherits font, size, line height and color. Wrap it in
-`war_ui::field(input.focus_handle(cx).is_focused(window)).child(input)` for the frame and focus style.
+`war_ui::field().child(input)` for a borderless field. The surface stays the same color as secondary
+buttons. The caret indicates focus.
 
 ### Keys
 
@@ -49,7 +50,7 @@ The key context is `Input`, or `Input multiline`. Bind app shortcuts with `!Inpu
 | Up, Down, Page Up, Page Down | Multiline only. A single line leaves them to the surrounding view. |
 | Delete, Option+Delete, Cmd+Delete, Ctrl+K/D/H | Delete by character, word or line |
 | Cmd+A/C/X/V, Cmd+Z, Cmd+Shift+Z | Select all, copy, cut, paste, undo, redo |
-| Return | `Submit`, or a new line in multiline |
+| Return | `Submit` in a single line, new line in a multiline document |
 | Cmd+Return | `Submit` |
 | Escape | `Escape` |
 

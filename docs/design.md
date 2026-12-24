@@ -35,10 +35,12 @@ Then `use war_ui::*;` for components and `use war_motion::*;` for motion.
 |---|---|---|
 | `BG` | `#080808` | window |
 | `PANEL` | `#0b0b0b` | sidebars, code blocks, popovers |
-| `FRAME` | `#161616` | separators, selected row, default button |
+| `FRAME` | `#161616` | separators, selected row |
 | `TEXT` | `#dcdcdc` | primary text |
 | `MUTED` / `FAINT` | `TEXT` at 68% / 53% | secondary text / metadata |
-| `HOVER` | `TEXT` at 4% | row hover |
+| `HOVER` | `TEXT` at 4% | row and navigation hover |
+| `CONTROL` / `CONTROL_HOVER` | `#1b1b1b` / white at 11% | fields and secondary actions at rest / action hover |
+| `CONTROL_SELECTED` | white at 17% | selected page tab or toggled icon button |
 | `SUCCESS` | `#22f566` | done |
 | `ACTION` | `#f0682a` | needs a person: blocked, failed, destructive, focus ring |
 | `WORKING` | `#3f8ae6` | in progress, links |
@@ -138,7 +140,7 @@ checkbox("done", checked, "Done").on_click(..)
 tab("rooms", "Rooms", selected).on_click(..)       // wrap tabs in div().role(Role::TabList)
 
 row(("room", id), selected).child(..).on_click(..) // 32px flat row; a Stateful<Div>, so chain anything
-field(focused).child(input)                        // chrome for `Input`, which draws text only
+field().child(input)                        // chrome for `Input`, which draws text only
 section("Agents")                                  // quiet section label
 tag("review", color::REVIEW)                       // small state word
 keycap("⌘K")
@@ -151,11 +153,21 @@ Pass `.tooltip(tooltip("Label"))` to any `Stateful` element.
 |---|---|
 | `Button`, `IconButton`, `tab`, `checkbox` | 28px high, 16px standalone icons, weight 500 for button and tab labels |
 | `row` | 32px (`ROW`), 8px inside padding and gap. Inset the list by 8px, so the rounded highlight stands clear |
-| `field` | at least 32px, 10px inside padding |
+| `field` | 32px minimum, 11px horizontal padding. List search and its adjacent button are 28px high. |
 | `tag`, `keycap` | 16px high, 4px corners |
 | Corners of everything else | 6px (`RADIUS`) |
 
-A selected `tab` is a pill. Do not underline it as well.
+The window's top navigation uses `text_tab`. The selected view sits on `TEXT` at 14%, while the others stay
+transparent until hover or focus. The workspace name follows the same rule. Search has a subtle fill.
+All fields and secondary buttons use the same opaque `CONTROL` fill. Fields have no border,
+including during focus. The caret shows where typing will go. In Settings, use `Button::text()`
+for inline actions and a thin divider between rows. Motion choices use `text_tab`.
+
+Read, Copy and the document menu stay filled. The menu opens below **…** at the right edge of the
+document header. `primary` is the light action. Other filled buttons use `TEXT` by default, `MUTED`
+for `quiet` and `tab`, and `ACTION` for `danger`.
+A selected `tab` has a brighter fill. Do not underline it as well. Build custom controls from the same three tokens, with
+labels no fainter than `MUTED`.
 
 - Pair a text button with a keyboard hint only. Use an icon on its own for a compact action and
   give it a tooltip and an accessible name.

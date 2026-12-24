@@ -17,8 +17,8 @@ use war_protocol::*;
 use crate::db::Db;
 use crate::host::{Host, Row, Socket, Sql, Value};
 use crate::server::{
-    CLOSE_TRY_LATER, FIRST_MESSAGE_MAX, LOCAL_DEVELOPMENT, SESSIONS_PER_KEY, STRANGERS_MAX, Server,
-    may_found,
+    CLOSE_TRY_LATER, DOWNLOADS_MAX, Download, FIRST_MESSAGE_MAX, LOCAL_DEVELOPMENT,
+    SESSIONS_PER_KEY, STRANGERS_MAX, Server, may_found,
 };
 use crate::{Route, route};
 
@@ -537,7 +537,14 @@ fn routes() {
             "{bad}"
         );
     }
-    for bad in ["/", "/v1", "/v2/workspaces/x", "/v1/workspaces"] {
+    for bad in [
+        "/",
+        "/v1",
+        "/v2/workspaces/x",
+        "/v1/workspaces",
+        "/releases/macos-aarch64/latest.json",
+        "/releases/macos-aarch64/1.2.3/0.b64",
+    ] {
         assert_eq!(ask("GET", bad, &upgrade), 404, "{bad}");
     }
     assert_eq!(
@@ -993,6 +1000,308 @@ fn nobody_can_flood() {
     assert_eq!(admin.closed(), None);
 }
 
+// ---------------------------------------------------------------- releases
+
+const TARGET: &str = "macos-aarch64";
+const SIGNATURE: &str = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lH\n-----END SSH SIGNATURE-----\n";
+
+fn latest() -> Query {
+    Query::Release {
+        target: TARGET.into(),
+    }
+}
+fn part(index: u32) -> Query {
+    Query::ReleasePart {
+        target: TARGET.into(),
+        version: "1.2.3".into(),
+        index,
+    }
+}
+fn manifest() -> serde_json::Value {
+    serde_json::json!({"target": TARGET, "version": "1.2.3", "bytes": 9, "signature": SIGNATURE})
+}
+
+impl Peer {
+    /// Asks `server`. The answer may have to wait for a file.
+    fn download(&self, server: &Server<World, World>, query: Query) -> Option<Download> {
+        let request_id = "q".into();
+        let text = encode(&ClientMessage::Query { request_id, query }).unwrap();
+        server.received(&self.socket, Some(text))
+    }
+    /// Asks, and then the file turns out to be `text`.
+    fn fetch(&mut self, query: Query, text: Option<&str>) -> Result<QueryResult> {
+        self.read();
+        let download = self.download(&self.world.server(), query).expect("a file");
+        assert_eq!(self.read(), [], "nothing before the file is there");
+        let text = Ok(text.map(Into::into));
+        self.world.server().downloaded(&self.socket, download, text);
+        self.answer()
+    }
+    fn answer(&mut self) -> Result<QueryResult> {
+        match &self.read()[..] {
+            [ServerMessage::Reply { request_id, result }] if request_id == "q" => {
+                Ok((**result).clone())
+            }
+            [
+                ServerMessage::Error {
+                    reply_to: Some(id),
+                    error,
+                },
+            ] if id == "q" => Err(error.clone()),
+            other => panic!("expected one answer, not {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn releases_come_from_static_files() {
+    let world = World::new();
+    let mut member = world.found().admit();
+    let server = world.server();
+    // The first request to a server also looks for migrations.
+    member.download(&server, latest());
+    world.statements();
+    let file = |query| member.download(&server, query).unwrap().asset;
+    assert_eq!(file(latest()).path, "/releases/macos-aarch64/latest.json");
+    assert_eq!(file(part(0)).path, "/releases/macos-aarch64/1.2.3/0.b64");
+    assert_eq!(file(part(85)).path, "/releases/macos-aarch64/1.2.3/85.b64");
+    for sql in world.statements() {
+        assert!(sql.starts_with("SELECT"), "{sql}");
+    }
+
+    let text = manifest().to_string();
+    let release: Release = serde_json::from_str(&text).unwrap();
+    assert_eq!(release.signature, SIGNATURE);
+    assert_eq!(
+        member.fetch(latest(), Some(&text)),
+        Ok(QueryResult::Release(Some(release)))
+    );
+    assert_eq!(member.fetch(latest(), None), Ok(QueryResult::Release(None)));
+    let full = "A".repeat(RELEASE_PART_BYTES / 3 * 4);
+    for text in [&full, "AA==", "+/8="] {
+        assert_eq!(
+            member.fetch(part(0), Some(text)),
+            Ok(QueryResult::ReleasePart(text.into()))
+        );
+    }
+    assert_eq!(code(member.fetch(part(0), None)), ErrorCode::NotFound);
+    assert_eq!(member.closed(), None);
+}
+
+#[test]
+fn only_people_in_the_workspace_get_releases() {
+    let world = World::new();
+    let mut admin = world.found();
+    let key = admin.delegate(None);
+    let mut bot = world.login(&key, Sync::None);
+    for query in [latest(), part(0)] {
+        assert!(bot.download(&world.server(), query.clone()).is_none());
+        assert_eq!(code(bot.answer()), ErrorCode::Forbidden);
+
+        let mut stranger = world.dial(&person());
+        assert!(stranger.download(&world.server(), query).is_none());
+        let (error, _, code) = stranger.refused();
+        assert_eq!(
+            (error, code),
+            (ErrorCode::Unauthenticated, close::UNAUTHENTICATED)
+        );
+    }
+}
+
+#[test]
+fn only_release_files_can_be_named() {
+    let world = World::new();
+    let mut admin = world.found();
+    let mut refused = |query: Query| {
+        assert!(
+            admin.download(&world.server(), query.clone()).is_none(),
+            "{query:?}"
+        );
+        assert_eq!(code(admin.answer()), ErrorCode::Invalid, "{query:?}");
+    };
+    for target in [
+        "",
+        ".",
+        "..",
+        "../secrets",
+        "macos-aarch64/..",
+        "macos-aarch64/1.2.3",
+        "macos-aarch64\0",
+        "macos-aarch64?",
+        "MACOS-AARCH64",
+        "windows-x86_64",
+        "%2e%2e",
+        "//evil.example",
+    ] {
+        let target = target.to_owned();
+        refused(Query::Release {
+            target: target.clone(),
+        });
+        refused(Query::ReleasePart {
+            target,
+            version: "1.2.3".into(),
+            index: 0,
+        });
+    }
+    let endless = "1".repeat(100_000);
+    for version in [
+        "",
+        "..",
+        "../..",
+        "1.2",
+        "1.2.3.4",
+        "1.2.3/..",
+        "1..3",
+        "01.2.3",
+        "+1.2.3",
+        "-1.2.3",
+        "1.2.3-beta",
+        " 1.2.3",
+        "1.2.3\n",
+        "1.2.%33",
+        "1.2.٣",
+        "1.2.99999999999999999999",
+        &endless,
+    ] {
+        refused(Query::ReleasePart {
+            target: TARGET.into(),
+            version: version.into(),
+            index: 0,
+        });
+    }
+    refused(part(86));
+    refused(part(u32::MAX));
+}
+
+#[test]
+fn broken_release_files_are_not_passed_on() {
+    let world = World::new();
+    let mut admin = world.found();
+    let with = |field: &str, value: serde_json::Value| {
+        let mut manifest = manifest();
+        manifest[field] = value;
+        manifest.to_string()
+    };
+    let largest = with("bytes", MAX_RELEASE_BYTES.into());
+    assert!(admin.fetch(latest(), Some(&largest)).is_ok());
+    let long = SIGNATURE.replace("U1NI", &"U1NI".repeat(4096));
+    for text in [
+        "",
+        "null",
+        "{}",
+        "<!doctype html>",
+        &with("target", "linux-x86_64".into()),
+        &with("version", "../1".into()),
+        &with("bytes", 0.into()),
+        &with("bytes", (-1).into()),
+        &with("bytes", 1.5.into()),
+        &with("bytes", (MAX_RELEASE_BYTES + 1).into()),
+        &with("signature", "".into()),
+        &with("signature", SIGNATURE.replace("U1NI", "ü").into()),
+        &with("signature", SIGNATURE.replace("END", "").into()),
+        &with("signature", long.into()),
+    ] {
+        let error = admin.fetch(latest(), Some(text)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal, "{text:.80}");
+        assert!(!error.message.contains("manifest"), "{}", error.message);
+    }
+
+    let long = "A".repeat(RELEASE_PART_BYTES / 3 * 4 + 4);
+    for text in [
+        "", "====", "A", "AAA", "A===", "AA=A", "AAA\n", "AAAA\n", "AA-_", "AÄA", &long,
+    ] {
+        let error = admin.fetch(part(0), Some(text)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal, "{text:.80}");
+    }
+
+    // The runtime could not read it.
+    let server = world.server();
+    let download = admin.download(&server, part(0)).unwrap();
+    let error = DomainError::internal("binding of host-17");
+    server.downloaded(&admin.socket, download, Err(error));
+    let error = admin.answer().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(!error.message.contains("host-17"));
+    assert_eq!(admin.closed(), None);
+}
+
+#[test]
+fn access_is_checked_again_after_reading_a_file() {
+    let world = World::new();
+    let server = world.server();
+    let mut admin = world.found();
+    let text = || Ok(Some("AAAA".to_owned()));
+    let revoke = |peer: &Peer| Command::RevokeMember {
+        member_id: peer.actor().member_id,
+    };
+
+    // The revocation closed the session.
+    let mut member = admin.admit();
+    let download = member.download(&server, part(0)).unwrap();
+    admin.run(revoke(&member)).unwrap();
+    assert_eq!(member.closed(), Some(close::REVOKED));
+    member.read();
+    world.statements();
+    server.downloaded(&member.socket, download, text());
+    assert_eq!(member.read(), []);
+    assert_eq!(world.statements(), [""; 0]);
+
+    // The key lost access, but its session was not found to be closed.
+    let mut member = admin.admit();
+    let download = member.download(&server, part(0)).unwrap();
+    let sockets = world.0.sockets.take();
+    admin.run(revoke(&member)).unwrap();
+    world.0.sockets.replace(sockets);
+    assert_eq!(member.closed(), None);
+    server.downloaded(&member.socket, download, text());
+    assert_eq!(code(member.answer()), ErrorCode::Revoked);
+    assert_eq!(member.closed(), Some(close::REVOKED));
+
+    // The peer left.
+    let mut member = admin.admit();
+    let download = member.download(&server, latest()).unwrap();
+    server.closed(&member.socket);
+    server.downloaded(&member.socket, download, Ok(None));
+    assert_eq!(member.read(), []);
+}
+
+#[test]
+fn downloads_are_bounded() {
+    let world = World::new();
+    let server = world.server();
+    let mut admin = world.found();
+    let mut waiting: Vec<_> = (0..DOWNLOADS_MAX as u32)
+        .map(|n| admin.download(&server, part(n)).unwrap())
+        .collect();
+    assert!(admin.download(&server, part(0)).is_none());
+    assert_eq!(code(admin.answer()), ErrorCode::RateLimited);
+
+    // Other requests go on, and are answered first.
+    let query = Query::Projects {
+        include_archived: false,
+    };
+    assert!(admin.download(&server, query).is_none());
+    assert!(matches!(admin.answer(), Ok(QueryResult::Projects { .. })));
+
+    // Answered or given up, each makes room for another.
+    let text = Ok(Some("AAAA".to_owned()));
+    server.downloaded(&admin.socket, waiting.remove(0), text);
+    assert!(admin.answer().is_ok());
+    drop(waiting.remove(0));
+    waiting.push(admin.download(&server, part(0)).unwrap());
+    waiting.push(admin.download(&server, part(1)).unwrap());
+    assert!(admin.download(&server, part(2)).is_none());
+
+    // The largest release fits in the requests that a key can send at once.
+    let mut member = admin.admit();
+    let server = world.server();
+    let parts = MAX_RELEASE_BYTES.div_ceil(RELEASE_PART_BYTES) as u32;
+    for query in [latest()].into_iter().chain((0..parts).map(part)) {
+        assert!(member.download(&server, query).is_some());
+    }
+    assert_eq!(member.read(), []);
+}
+
 // ---------------------------------------------------------------- losing access
 
 #[test]
@@ -1330,12 +1639,18 @@ impl Dice {
 }
 
 /// Something that might be allowed.
-fn random_command(dice: &mut Dice, state: &State, actor: &Actor, now: Millis) -> Option<Command> {
+fn random_command(
+    dice: &mut Dice,
+    state: &State,
+    actors: &[Actor],
+    actor: &Actor,
+    now: Millis,
+) -> Option<Command> {
     let person = |dice: &mut Dice| dice.pick(state.members.keys()).map(Target::member);
     let anyone = |dice: &mut Dice| {
-        let identity = dice.pick(state.identities.values())?;
+        let identity = dice.pick(actors.iter())?;
         Some(if dice.roll(2) == 0 {
-            identity.actor().as_target()
+            identity.as_target()
         } else {
             person(dice)?
         })
@@ -1599,12 +1914,19 @@ fn queries_and_snapshots_agree_with_core() {
         let keys = [admin.delegate(None), admin.delegate(None)];
         people.extend(keys.iter().map(|key| world.login(key, Sync::Snapshot)));
 
+        // The ephemeral keys sort differently in every run. Choose targets in
+        // enrollment order so the same seed exercises the same permissions.
+        let actors: Vec<_> = std::iter::once(&admin)
+            .chain(&people)
+            .map(Peer::actor)
+            .collect();
         for step in 0..400 {
             world.wait(dice.roll(8) as i64 * MINUTE);
             let turn = dice.roll(people.len() + 1);
             let peer = people.get_mut(turn).unwrap_or(&mut admin);
             peer.read();
-            let command = random_command(&mut dice, &peer.state, &peer.actor(), world.now());
+            let command =
+                random_command(&mut dice, &peer.state, &actors, &peer.actor(), world.now());
             if let Some(Ok(event)) = command.map(|command| peer.run(command)) {
                 done.insert(format!("{:?}", event.activity.kind));
             }

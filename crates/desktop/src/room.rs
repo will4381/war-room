@@ -12,9 +12,9 @@ use war_core::{Activity, Command, Event, Id, Priority, Role, TaskStatus};
 use war_motion::{AnimationExt, settle};
 use war_protocol::{PresenceStatus, Query, QueryResult};
 use war_ui::{
-    Button, Flow, Icon, IconButton, RADIUS, Type, color, field, icon, keycap, mark, mark_reveal,
+    Button, Icon, IconButton, RADIUS, Type, color, field, icon, keycap, mark, mark_reveal,
     orb::{Orb, OrbSize, orb},
-    separator, separator_vertical, tab, tooltip, transmission,
+    tab, text_tab, tooltip,
 };
 
 use crate::{
@@ -25,13 +25,13 @@ use crate::{
     keys::*,
     layout_probe::LayoutProbe,
     lists::{self, Filter, Row, Scene, View},
-    look::{GLYPH, QUIET_INSET, column, hint, margin, nav, one_line},
+    look::{GLYPH, hint, leading, nav, one_line},
     palette::{self, Item, Palette},
     portraits::{Face, SMALL},
     session::{Notice, Person, Session, SessionEvent, status_word},
-    settings::{Page, Settings},
+    settings::{Section, Settings},
     time,
-    verbs::{Case, Choice, Do, Offer, TABLE, Verb, Writing},
+    verbs::{Case, Do, TABLE, Verb},
     wave::Wave,
 };
 
@@ -39,10 +39,9 @@ const LIST_MIN: f32 = 300.;
 const DETAIL_MIN: f32 = 400.;
 /// The height of every line of tools: the filter of a list, the head of a document.
 pub const BAR: Pixels = px(48.);
-/// Room for the window's own buttons, which end at 76 px, and a clear space after them.
-const TRAFFIC_LIGHTS: f32 = 100.;
 const PEOPLE_SHOWN: usize = 5;
-
+/// Keep a little space at both ends of the divider.
+const DIVIDER_INSET: Pixels = px(14.);
 struct Pane {
     rows: Vec<Row>,
     filter: Filter,
@@ -166,15 +165,14 @@ impl Room {
 
     /// Where keys go when the control that had them is gone.
     pub fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = match (&self.palette, &self.composer) {
-            (Some((palette, _)), _) => palette.focus_handle(cx),
-            (None, Some(composer)) => composer.focus_handle(cx),
-            (None, None) => self.focus.clone(),
+        let handle = match (&self.palette, &self.composer, &self.settings) {
+            (Some((palette, _)), _, _) => palette.focus_handle(cx),
+            (None, Some(composer), _) => composer.focus_handle(cx),
+            (None, None, Some(settings)) => settings.focus_handle(cx),
+            (None, None, None) => self.focus.clone(),
         };
         window.focus(&handle, cx);
     }
-
-    // ------------------------------------------------------------ lists
 
     /// Rebuilds the list on screen after a change, and keeps the selection where it was.
     fn sync(&mut self, cx: &mut Context<Self>) {
@@ -210,7 +208,10 @@ impl Room {
     }
 
     fn is_pinned(&self, cx: &App) -> bool {
-        self.in_detail || self.composer.is_some() || self.detail.read(cx).is_reading()
+        self.in_detail
+            || self.palette.is_some()
+            || self.composer.is_some()
+            || self.detail.read(cx).is_reading()
     }
 
     fn show_selected(&mut self, cx: &mut Context<Self>) {
@@ -302,6 +303,7 @@ impl Room {
     }
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
         if self.settings.is_none() && self.view != view {
             self.wave
                 .start(self.view as usize, view as usize, window, cx);
@@ -566,12 +568,14 @@ impl Room {
     // ------------------------------------------------------------ verbs
 
     /// Does something to the task on screen, or says why that is not possible.
-    fn run(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) {
-        let busy = self.settings.is_some()
-            || self
-                .composer
-                .as_ref()
-                .is_some_and(|c| c.read(cx).purpose().is_form());
+    fn run(
+        &mut self,
+        verb: Verb,
+        shown: Option<&Command>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let busy = self.settings.is_some() || self.composer.is_some() || self.palette.is_some();
         let detail = self.detail.read(cx);
         let session = self.session.read(cx);
         let state = session.state();
@@ -580,12 +584,6 @@ impl Room {
             .and_then(|id| state.tasks.get(id))
             .filter(|_| !busy)
         else {
-            // A project has no verbs of its own, but it can be edited.
-            if let (Verb::Edit, Subject::Project(id), false) =
-                (verb, detail.subject().clone(), busy)
-            {
-                self.compose(Purpose::EditProject(id), window, cx);
-            }
             return;
         };
         let case = Case {
@@ -594,98 +592,29 @@ impl Room {
             task,
             about: detail.about(),
         };
-        let label = case.label(verb);
-        let task_id = task.id.clone();
+        let label = shown.map_or_else(|| verb.label(), |command| verb.label_for(command));
         match case.offer(verb) {
             Err(why) => {
                 let notice = Notice::error(format!("{label}: {why}"));
                 self.session
                     .update(cx, |session, cx| session.set_notice(Some(notice), cx));
             }
-            Ok(Offer::Now(command)) => {
-                let done = done(verb, &command, session.now()).map(|text| match verb {
-                    Verb::Complete => Notice::info(text).action("Reopen", move |session, cx| {
-                        session.act(
-                            Command::ReopenTask {
-                                task_id: task_id.clone(),
-                            },
-                            None,
-                            cx,
-                        );
-                    }),
-                    _ => Notice::info(text),
+            // A review can disappear while the menu is open. Never claim the task in its place.
+            Ok(command) if shown.is_some_and(|prior| *prior != command) => {
+                self.session.update(cx, |session, cx| {
+                    session.set_notice(
+                        Some(Notice::info(
+                            "This work changed. Check the available claims again.",
+                        )),
+                        cx,
+                    )
                 });
+            }
+            Ok(command) => {
+                let notice = done(&command, session.now()).map(Notice::info);
                 self.session
-                    .update(cx, |session, cx| session.act(command, done, cx));
+                    .update(cx, |session, cx| session.act(command, notice, cx));
                 window.focus(&self.focus, cx);
-            }
-            Ok(Offer::Write(writing)) => self.compose(Purpose::On(task_id, writing), window, cx),
-            Ok(Offer::Pick(choice)) => {
-                let (question, items) = self.choices(choice, &task_id, cx);
-                self.open_palette(question, items, false, window, cx);
-            }
-        }
-    }
-
-    fn choices(&self, choice: Choice, task_id: &Id, cx: &App) -> (&'static str, Vec<Item>) {
-        let session = self.session.read(cx);
-        let state = session.state();
-        let Some(task) = state.tasks.get(task_id) else {
-            return ("", vec![]);
-        };
-        let act = |command: Command, cx: &mut App| {
-            Session::global(cx).update(cx, |session, cx| session.act(command, None, cx));
-        };
-        let task_id = task_id.clone();
-        match choice {
-            Choice::Assignee => {
-                let run = move |assignee, _: &mut Window, cx: &mut App| {
-                    act(
-                        Command::AssignTask {
-                            task_id: task_id.clone(),
-                            assignee,
-                        },
-                        cx,
-                    );
-                };
-                let chosen = [task.assignee.clone()];
-                (
-                    "Who should do it?",
-                    palette::people(session, &state, Some("Nobody"), &chosen, run),
-                )
-            }
-            Choice::Project => {
-                let run = move |project_id, _: &mut Window, cx: &mut App| {
-                    act(
-                        Command::MoveTask {
-                            task_id: task_id.clone(),
-                            project_id,
-                        },
-                        cx,
-                    );
-                };
-                (
-                    "Which project?",
-                    palette::projects(&state, Some("No project"), task.project_id.as_ref(), run),
-                )
-            }
-            Choice::Priority => {
-                let run = move |priority, _: &mut Window, cx: &mut App| {
-                    let (title, body, priority) = (None, None, Some(priority));
-                    act(
-                        Command::UpdateTask {
-                            task_id: task_id.clone(),
-                            title,
-                            body,
-                            priority,
-                        },
-                        cx,
-                    );
-                };
-                (
-                    "How urgent is it?",
-                    palette::priorities(Some(task.priority), run),
-                )
             }
         }
     }
@@ -693,16 +622,13 @@ impl Room {
     // ------------------------------------------------------------ writing
 
     fn compose(&mut self, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
         if let Some(open) = self
             .composer
             .as_ref()
             .filter(|c| *c.read(cx).purpose() == purpose)
         {
             return window.focus(&open.focus_handle(cx), cx);
-        }
-        if let Purpose::On(_, Writing::Review(id) | Writing::Answer(id)) = &purpose {
-            self.detail
-                .update(cx, |detail, cx| detail.turn_to(id.clone(), cx));
         }
         let composer = cx.new(|cx| Composer::new(purpose, self.session.clone(), window, cx));
         cx.subscribe_in(
@@ -758,27 +684,8 @@ impl Room {
                 }
                 "Project created."
             }
-            Purpose::EditProject(_) | Purpose::On(_, Writing::Edit) => "Saved.",
-            Purpose::On(_, writing) => match writing {
-                Writing::Ask => "Question asked.",
-                Writing::Answer(_) => "Answer sent.",
-                Writing::Submit => "Revision submitted.",
-                Writing::Review(_) => "Review sent.",
-                Writing::RequestReview(_) => "Review requested.",
-                Writing::Complete { .. } => "Task completed.",
-                Writing::Cancel => "Task cancelled.",
-                Writing::Comment | Writing::Edit => "Comment added.",
-            },
         };
-        let mut notice = Notice::info(text);
-        // Handled things leave the inbox, and the selection moves on. This leads back.
-        if self.view == View::Inbox
-            && let Some(task_id) = event.activity.task_id.clone()
-        {
-            notice = notice.action("Show", move |_, cx| {
-                cx.emit(SessionEvent::Show(task_id.clone()))
-            });
-        }
+        let notice = Notice::info(text);
         self.session
             .update(cx, |session, cx| session.set_notice(Some(notice), cx));
         self.sync(cx);
@@ -804,11 +711,20 @@ impl Room {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = match self.palette.take() {
-            Some((_, before)) => before,
-            None => window.focused(cx),
-        };
         let palette = cx.new(|cx| Palette::new(question, items, searches, window, cx));
+        self.present_palette(palette, window, cx);
+    }
+
+    fn present_palette(
+        &mut self,
+        palette: Entity<Palette>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self
+            .palette
+            .take()
+            .map_or_else(|| window.focused(cx), |(_, before)| before);
         cx.subscribe_in(&palette, window, |this, _, _: &DismissEvent, window, cx| {
             if let Some((_, before)) = this.palette.take() {
                 window.focus(&before.unwrap_or_else(|| this.focus.clone()), cx);
@@ -821,32 +737,100 @@ impl Room {
         cx.notify();
     }
 
+    /// A short menu of facts and claims. No text entry is needed to inspect a document.
+    fn document_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let state = session.state();
+        let detail = self.detail.read(cx);
+        match detail.subject() {
+            Subject::Nothing => {}
+            Subject::Project(id) => {
+                let mut items = Vec::new();
+                let Some(project) = state.projects.get(id) else {
+                    return;
+                };
+                if project.archived_at.is_none() {
+                    items.push(action("Add task", NewTask).key("N"));
+                }
+                // Even a read-only archived project can be opened in the Tasks list.
+                let project_id = id.clone();
+                let this = cx.weak_entity();
+                items.insert(
+                    0,
+                    Item::new("View tasks", move |window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.edit_filter(
+                                |filter| {
+                                    *filter = Filter {
+                                        project_id: Some(project_id.clone()),
+                                        ..Filter::default()
+                                    }
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .ok();
+                    }),
+                );
+
+                let menu = cx.new(|cx| Palette::document(None, items, cx));
+                self.present_palette(menu, window, cx);
+            }
+            Subject::Task(id) => {
+                let Some(task) = state.tasks.get(id) else {
+                    return;
+                };
+                let case = Case {
+                    session,
+                    state: &state,
+                    task,
+                    about: detail.about(),
+                };
+                let items = Self::task_commands(&case, cx);
+                let menu = cx.new(|cx| Palette::document(Some(task.id.clone()), items, cx));
+                self.present_palette(menu, window, cx);
+            }
+        }
+    }
+
+    fn task_commands(case: &Case<'_>, cx: &Context<Self>) -> Vec<Item> {
+        TABLE
+            .iter()
+            .filter_map(|&(verb, ..)| {
+                let command = case.offer(verb).ok()?;
+                let this = cx.weak_entity();
+                Some(
+                    Item::new(verb.label_for(&command), move |window, cx| {
+                        this.update(cx, |this, cx| this.run(verb, Some(&command), window, cx))
+                            .ok();
+                    })
+                    .key(verb.cap()),
+                )
+            })
+            .collect()
+    }
+
     fn show_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let state = session.state();
         let detail = self.detail.read(cx);
         let mut items = Vec::new();
-        if let Some(task) = detail.task_id().and_then(|id| state.tasks.get(id)) {
+        let viewing = self.settings.is_none() && self.composer.is_none();
+        if viewing && let Some(task) = detail.task_id().and_then(|id| state.tasks.get(id)) {
             let case = Case {
                 session,
                 state: &state,
                 task,
                 about: detail.about(),
             };
-            items.extend(
-                TABLE
-                    .iter()
-                    .filter(|(verb, ..)| case.offer(*verb).is_ok())
-                    .map(|(verb, ..)| {
-                        let verb = *verb;
-                        action(case.label(verb), Do(verb)).key(verb.cap())
-                    }),
-            );
             items.push(action("Read", Read).key("space"));
             items.push(action("Copy as Markdown", CopyMarkdown).key("⇧⌘C"));
+            items.extend(Self::task_commands(&case, cx));
         }
         let pane = &self.panes[self.view as usize];
-        if let Some(Row::Inbox(item)) = pane.rows.get(pane.index)
+        if viewing
+            && let Some(Row::Inbox(item)) = pane.rows.get(pane.index)
             && !item.acked
         {
             items.push(action("Mark as read", Clear).key("X"));
@@ -855,11 +839,37 @@ impl Room {
         items.push(action("New project", NewProject).key("⇧N"));
         items.extend(View::ALL.map(|view| action(view.label(), Go(view)).key(view.key())));
         items.push(action("Filter tasks", Facets).key("F"));
+        type Edit = Box<dyn Fn(&mut Filter)>;
+        let filter = &self.panes[View::Tasks as usize].filter;
+        let me = &session.me().member_id;
+        let mine = filter.member_id.as_ref() == Some(me);
+        let member_id = (!mine).then(|| me.clone());
+        let toggles: [(&'static str, bool, Edit); 2] = [
+            (
+                "My tasks",
+                mine,
+                Box::new(move |f| f.member_id = member_id.clone()),
+            ),
+            (
+                "Show finished",
+                filter.closed,
+                Box::new(|f| f.closed ^= true),
+            ),
+        ];
+        let this = cx.weak_entity();
+        items.extend(toggles.map(|(label, on, edit)| {
+            let this = this.clone();
+            let item = Item::new(label, move |window, cx| {
+                this.update(cx, |this, cx| this.edit_filter(&edit, window, cx))
+                    .ok();
+            });
+            // Not `checked`: the palette would open on it instead of on its first command.
+            item.detail(if on { "Filter, on" } else { "Filter" })
+        }));
         items.push(action("Invite someone", Invite));
         items.push(action("Add an agent", AddAgent));
         items.push(action("Settings", ShowSettings).key("⌘,"));
-        let this = cx.weak_entity();
-        items.extend(Page::ALL.map(|(page, label)| {
+        items.extend(Section::ALL.map(|(page, label)| {
             let this = this.clone();
             let turn = move |window: &mut Window, cx: &mut App| {
                 let turn = |this: &mut Self, cx: &mut Context<Self>| {
@@ -1014,16 +1024,12 @@ impl Room {
     }
 
     fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Space presses the control that has the focus.
-        let pressed = !self.focus.is_focused(window) && self.focus.contains_focused(window, cx);
-        if pressed && window.last_input_was_keyboard() || self.settings.is_some() {
+        if self.settings.is_some() {
             return cx.propagate();
         }
         self.detail
             .update(cx, |detail, cx| detail.toggle_reading(cx));
-        if self.composer.is_none() {
-            window.focus(&self.focus, cx);
-        }
+        self.refocus(window, cx);
         self.sync(cx);
     }
 
@@ -1033,6 +1039,9 @@ impl Room {
 
     /// Sets the selected inbox item aside. A notification is gone then, anything else stays until it is handled.
     fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_some() || self.composer.is_some() {
+            return;
+        }
         let pane = self.pane();
         if let Some(Row::Inbox(item)) = pane.rows.get(pane.index)
             && !item.acked
@@ -1054,13 +1063,14 @@ impl Room {
     }
 
     fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Settings> {
+        self.palette = None;
         self.close_composer(cx);
-        // Open already, it keeps its page and what is typed there.
+        // Keep the current scroll position and any open form.
         let settings = self.settings.clone();
         let settings = settings
             .unwrap_or_else(|| cx.new(|cx| Settings::new(self.session.clone(), window, cx)));
         self.settings = Some(settings.clone());
-        window.focus(&self.focus, cx);
+        window.focus(&settings.focus_handle(cx), cx);
         cx.notify();
         settings
     }
@@ -1077,11 +1087,6 @@ impl Room {
     fn strip(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
         let state = session.state();
-        let left = if window.is_fullscreen() {
-            16.
-        } else {
-            TRAFFIC_LIGHTS
-        };
         // In a narrower window people give way first, then the length of the search field, then the name of the workspace.
         // The words that lead somewhere stay.
         let width = f32::from(window.viewport_size().width);
@@ -1091,12 +1096,12 @@ impl Room {
             ..1100. => 3,
             _ => PEOPLE_SHOWN,
         };
-        let tight = |el: Stateful<Div>| if roomy { el } else { el.px(px(8.)) };
+        let sized = |el: Stateful<Div>| el.h(px(30.)).px(px(if roomy { 11. } else { 8. }));
 
         let tabs = View::ALL.map(|view| {
             let on = self.settings.is_none() && self.view == view;
             let count = (view == View::Inbox && self.waiting > 0).then_some(self.waiting);
-            tight(nav(view.label(), view.label(), on))
+            sized(text_tab(view.label(), view.label(), on))
                 .when_some(count, |el, n| {
                     el.gap(px(6.))
                         .aria_label(format!("{}, {n} waiting", view.label()))
@@ -1202,7 +1207,7 @@ impl Room {
 
         // Also for a single workspace, because the next one is created or joined from here.
         let name = state.workspace.as_ref().map_or("", |w| &w.name).to_owned();
-        let workspace = tab("workspace", "", false)
+        let workspace = text_tab("workspace", "", false)
             .layout_probe("workspace")
             .role(gpui::Role::Button)
             .aria_label(format!("Switch workspace: {name}"))
@@ -1218,32 +1223,38 @@ impl Room {
                 name
             }));
         // It looks like the field that it opens.
-        let search = tab("search", "Search", false)
+        let search = field()
+            .id("search")
+            .layout_probe("global-search")
             .role(gpui::Role::Button)
             .aria_label("Search and commands")
+            .tab_stop(true)
+            .focusable()
+            .cursor_pointer()
+            .flex_none()
+            .w_auto()
+            .min_h(px(28.))
+            .py(px(4.))
             .justify_between()
             .gap(px(10.))
-            .pl(px(10.))
-            .bg(color::HOVER)
-            .border_color(color::FRAME)
+            .text_color(color::MUTED)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .hover(|s| s.bg(color::CONTROL_HOVER).text_color(color::TEXT))
+            .focus_visible(|s| s.bg(color::CONTROL_HOVER).text_color(color::TEXT))
+            .child("Search")
             // Shorter by all that it can be before the name of the workspace loses a letter.
             .when(!narrow, |el| {
                 el.w(px(220.)).flex_shrink(9999.).child(keycap("⌘K"))
             })
             .tooltip(tooltip("Find a task, a text or a command  ⌘K"))
             .on_click(dispatch(Commands));
-        let settings = tight(nav("settings", "Settings", self.settings.is_some()))
-            .layout_probe("settings")
-            .role(gpui::Role::Button)
-            .tooltip(tooltip("You, members, agents and this workspace  ⌘,"))
-            .on_click(dispatch(ShowSettings));
 
         div()
             .flex()
             .flex_none()
             .items_center()
             .h(BAR)
-            .child(drag_area().w(px(left)))
+            .child(drag_area().w(leading(window)))
             .child(
                 div()
                     .id("views")
@@ -1252,7 +1263,7 @@ impl Room {
                     .aria_label("Views")
                     .flex()
                     .flex_none()
-                    .gap(px(if roomy { 4. } else { 2. }))
+                    .gap(px(6.))
                     .children(tabs),
             )
             .child(drag_area().flex_1().min_w(px(16.)))
@@ -1262,13 +1273,12 @@ impl Room {
                     .flex()
                     .min_w_0()
                     .items_center()
-                    .gap(px(if narrow { 2. } else { 8. }))
+                    .gap(px(6.))
                     .pr(px(12.))
                     .children(connection)
                     .children(people)
-                    .child(workspace)
                     .child(search)
-                    .child(settings),
+                    .child(workspace),
             )
     }
 
@@ -1282,15 +1292,16 @@ impl Room {
             .projects
             .values()
             .any(|p| p.archived_at.is_some());
-        let roomy = session.prefs.list_width >= 380.;
         let (count, filter) = (self.pane().rows.len(), self.pane().filter.clone());
         let search = self.pane().input.clone().map(|input| {
             let handle = input.focus_handle(cx);
             let focused = handle.is_focused(window);
             let typed = !filter.text.is_empty();
-            field(focused)
+            field()
                 .id("filter")
-                .flex_1()
+                // A 20-point line and four points on either side match the +.
+                .min_h(px(28.))
+                .py(px(4.))
                 .when(!focused, |el| el.tooltip(tooltip("Filter this list  ⌘F")))
                 .on_click(move |_, window, cx| window.focus(&handle, cx))
                 .child(
@@ -1309,29 +1320,28 @@ impl Room {
                     let clear = tab("clear-text", "Clear", false)
                         .role(gpui::Role::Button)
                         .h(px(20.))
-                        .px(px(6.))
-                        .mr(px(-6.));
-                    el.child(clear.on_click(cx.listener(move |this, _, window, cx| {
-                        this.clear_search(cx);
-                        window.focus(&input.focus_handle(cx), cx);
-                    })))
+                        .px(px(6.));
+                    // As far from the side of the field as from its top.
+                    el.pr(px(4.))
+                        .child(clear.on_click(cx.listener(move |this, _, window, cx| {
+                            this.clear_search(cx);
+                            window.focus(&input.focus_handle(cx), cx);
+                        })))
                 })
         });
-        let add = |button: Button, about: &'static str, key: &'static str| {
-            hint(about, if roomy { button.key(key) } else { button })
-        };
+        let add = |id, label| IconButton::new(id, Icon::Plus, label);
         let new = match view {
-            View::Projects => {
-                let button = Button::new("new-project", "New project");
-                let button = button.on_click(dispatch(NewProject));
-                Some(add(button, "Create a project  ⇧N", "⇧N"))
-            }
-            View::Tasks => {
-                let button = Button::new("new-task", "New task").on_click(dispatch(NewTask));
-                Some(add(button, "Write a new task  N", "N"))
-            }
+            View::Projects => Some((
+                "new-project",
+                add("new-project", "New project").on_click(dispatch(NewProject)),
+            )),
+            View::Tasks => Some((
+                "new-task",
+                add("new-task", "New task").on_click(dispatch(NewTask)),
+            )),
             View::Inbox | View::Activity => None,
-        };
+        }
+        .map(|(id, button)| div().flex_none().layout_probe(id).child(button));
 
         let clear = |label| {
             let button = Button::new("clear", label)
@@ -1349,25 +1359,6 @@ impl Room {
         }
         if view == View::Tasks {
             let mine = filter.member_id.as_ref() == Some(&me);
-            let my_tasks =
-                switch("My tasks", mine).on_click(cx.listener(move |this, _, window, cx| {
-                    let member_id = (!mine).then(|| me.clone());
-                    this.edit_filter(|f| f.member_id = member_id, window, cx);
-                }));
-            let finished = switch("Show finished", filter.closed).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.edit_filter(|f| f.closed ^= true, window, cx);
-                },
-            ));
-            let add = Button::new("facets", "Add filter")
-                .quiet()
-                .on_click(dispatch(Facets));
-            let add = hint("By status, priority, project or person  F", add);
-            tools.extend([
-                my_tasks.into_any_element(),
-                finished.into_any_element(),
-                add.into_any_element(),
-            ]);
             tools.extend(self.chips(&filter, mine, cx));
             // With nothing to list, the button is below, beside the reason.
             if count > 0
@@ -1433,8 +1424,14 @@ impl Room {
                     line()
                         .key_context("Filter")
                         .h(BAR)
-                        .gap(px(8.))
-                        .child(search)
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .layout_probe("list-search")
+                                .flex_1()
+                                .min_w_0()
+                                .child(search),
+                        )
                         .children(new),
                 ),
                 // The first line stands level with the head of the document.
@@ -1452,6 +1449,9 @@ impl Room {
         let state = session.state();
         type Chip = (String, Option<Face>, fn(&mut Filter));
         let mut chips: Vec<Chip> = vec![];
+        if mine {
+            chips.push(("My tasks".into(), None, |f| f.member_id = None));
+        }
         if let Some(project) = filter
             .project_id
             .as_ref()
@@ -1479,6 +1479,9 @@ impl Room {
         }
         if filter.min_priority.is_some() {
             chips.push(("High or urgent".into(), None, |f| f.min_priority = None));
+        }
+        if filter.closed {
+            chips.push(("Show finished".into(), None, |f| f.closed = false));
         }
         let chip = |(index, (label, face, clear)): (usize, Chip)| {
             let remove = IconButton::new(
@@ -1657,14 +1660,34 @@ impl Room {
                     .px(px(24.))
                     .text_color(color::MUTED),
             )
-            .child(div().mt(px(22.)).flex().gap(px(8.)).children(buttons))
+            .child(div().mt(px(22.)).flex().gap(px(6.)).children(buttons))
             .into_any_element()
     }
 
-    /// The latest notice, above everything in the corner below the list.
-    fn toast(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// With no list, the notice belongs to the reader.
+    fn reader_notice(&self, cx: &App) -> bool {
+        self.detail.read(cx).is_reading() && self.settings.is_none() && self.composer.is_none()
+    }
+
+    fn list_width(&self, window: &Window, cx: &App) -> Pixels {
+        let most = (f32::from(window.viewport_size().width) - DETAIL_MIN).max(LIST_MIN);
+        px(self.session.read(cx).prefs.list_width.clamp(LIST_MIN, most))
+    }
+
+    fn toast(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let session = self.session.read(cx);
         let notice = session.notice()?;
+        let page = self.composer.is_some();
+        let split = !page
+            && !self.reader_notice(cx)
+            && self.settings.is_none()
+            && !self.solo
+            && !self.is_empty();
+        let width = if split {
+            (self.list_width(window, cx) - px(32.)).min(px(460.))
+        } else {
+            px(460.)
+        };
         let (glyph, tint) = if notice.failed {
             (Icon::AlertCircle, color::ACTION)
         } else {
@@ -1677,6 +1700,7 @@ impl Room {
         };
         let toast = div()
             .id("notice")
+            .layout_probe("notice")
             .role(if notice.failed {
                 gpui::Role::Alert
             } else {
@@ -1686,24 +1710,24 @@ impl Room {
             .occlude()
             .absolute()
             .left(px(16.))
-            .max_w(px(460.))
+            .max_w(width)
             .flex()
             .items_center()
             .min_h(px(44.))
             .pl(px(14.))
             .pr(px(8.))
             .py(px(7.))
-            .gap(px(10.))
+            .gap(px(6.))
             .rounded(RADIUS * 1.5)
             .bg(color::FRAME)
-            .child(icon(glyph, tint).size(GLYPH))
-            .child(text.flex_1().mr(px(6.)))
+            .child(icon(glyph, tint).size(GLYPH).mr(px(4.)))
+            .child(text.flex_1().mr(px(10.)))
             .children(notice.action.as_ref().map(|(label, _)| {
                 Button::new("notice-action", label.clone()).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.session
                             .update(cx, |session, cx| session.run_notice_action(cx));
-                        window.focus(&this.focus, cx);
+                        this.refocus(window, cx);
                     },
                 ))
             }))
@@ -1712,15 +1736,11 @@ impl Room {
                     |this, _, window, cx| {
                         this.session
                             .update(cx, |session, cx| session.set_notice(None, cx));
-                        window.focus(&this.focus, cx);
+                        this.refocus(window, cx);
                     },
                 )),
             );
         // The buttons of a page stay free.
-        let page = self
-            .composer
-            .as_ref()
-            .is_some_and(|c| c.read(cx).purpose().is_form());
         let foot = if page { PAGE_FOOT } else { px(0.) };
         Some(
             toast.with_spring("notice-in", settle(true).from(false), move |el, shown| {
@@ -1730,95 +1750,15 @@ impl Room {
         )
     }
 
-    /// What can be done with the document on screen.
-    fn actions(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
-        let detail = self.detail.read(cx);
-        let session = self.session.read(cx);
-        let state = session.state();
-        // The first button lines up with the text above: by its edge if it has one, else by its word.
-        let row = |solid: bool, buttons: Vec<AnyElement>, sending: bool| {
-            column(margin(session, window))
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(56.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(!solid, |el| el.ml(QUIET_INSET))
-                        .children(buttons),
-                )
-                .when(sending, |el| el.child(transmission(px(48.), Flow::Out)))
-        };
-        if let Subject::Project(id) = detail.subject() {
-            let change = |archived| Command::UpdateProject {
-                project_id: id.clone(),
-                name: None,
-                description: None,
-                archived,
-            };
-            let archived = state
-                .projects
-                .get(id)
-                .is_some_and(|p| p.archived_at.is_some());
-            let task = Button::new("task", "Add task").on_click(dispatch(NewTask));
-            let mut buttons =
-                vec![hint("Write a task for this project  N", task).into_any_element()];
-            if session.check(&state, change(None)).is_ok() {
-                let edit = Button::new("edit", "Edit")
-                    .quiet()
-                    .on_click(dispatch(Do(Verb::Edit)));
-                buttons.push(hint("Edit  E", edit).into_any_element());
-                let archive = change(Some(!archived));
-                let label = if archived { "Bring back" } else { "Archive" };
-                let button = Button::new("archive", label).quiet().on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let archive = archive.clone();
-                        this.session
-                            .update(cx, |session, cx| session.act(archive, None, cx));
-                    },
-                ));
-                buttons.push(button.into_any_element());
-            }
-            return Some(row(true, buttons, session.is_sending(id)));
-        }
-        let task = detail.task_id().and_then(|id| state.tasks.get(id))?;
-        let case = Case {
-            session,
-            state: &state,
-            task,
-            about: detail.about(),
-        };
-        let primary = case.primary();
-        let button = |verb: Verb| {
-            let button = Button::new(("verb", verb as usize), case.label(verb));
-            let button = if Some(verb) == primary {
-                button.primary()
-            } else {
-                button.quiet()
-            };
-            hint(verb.hint(), button.on_click(dispatch(Do(verb)))).into_any_element()
-        };
-        let mut buttons: Vec<_> = case.bar().into_iter().map(button).collect();
-        buttons.push(
-            IconButton::new("more", Icon::MoreHorizontal, "Everything you can do  ⌘K")
-                .on_click(dispatch(Commands))
-                .into_any_element(),
-        );
-        Some(row(
-            primary.is_some(),
-            buttons,
-            session.is_sending(&task.id),
-        ))
-    }
-
-    /// The right side: what is selected, and below it the text being written or the actions.
+    /// The document occupies the whole pane below its toolbar.
     fn detail_pane(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let pane = div()
+            .layout_probe("detail-pane")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col();
         if *self.detail.read(cx).subject() == Subject::Nothing {
             let faint = Hsla::from(color::TEXT).opacity(0.1);
             return pane
@@ -1827,28 +1767,20 @@ impl Room {
                 .child(mark(px(200.), faint));
         }
         pane.child(
-            div().flex_1().min_h_0().w_full().child(
-                self.detail
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            ),
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    self.detail
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .when(self.reader_notice(cx), |el| {
+                    el.children(self.toast(window, cx))
+                }),
         )
-        .child(separator())
-        .map(|el| {
-            match self
-                .composer
-                .as_ref()
-                .filter(|c| !c.read(cx).purpose().is_form())
-            {
-                Some(composer) => el.child(
-                    div()
-                        .flex_none()
-                        .max_h(gpui::relative(0.7))
-                        .child(composer.clone()),
-                ),
-                None => el.children(self.actions(window, cx)),
-            }
-        })
     }
 
     fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1884,24 +1816,24 @@ impl Room {
                 .into_any_element();
         }
         let alone = empty || self.detail.read(cx).is_reading();
-        let most = (f32::from(window.viewport_size().width) - DETAIL_MIN).max(LIST_MIN);
-        let width = px(self.session.read(cx).prefs.list_width.clamp(LIST_MIN, most));
+        let width = self.list_width(window, cx);
         // The list keeps its width while it slides away, so that no line of text is cut again.
+        let sidebar = div()
+            .w(width)
+            .h_full()
+            .flex_none()
+            .child(self.list(window, cx));
         let list = div()
             .h_full()
             .flex_none()
             .overflow_hidden()
             .flex()
             .justify_end()
-            .child(
-                div()
-                    .w(width)
-                    .h_full()
-                    .flex_none()
-                    .child(self.list(window, cx)),
-            )
             .with_spring("list", settle(!alone), move |el, open| {
+                // Keep the animation, but take the collapsed search field out of the
+                // tab order and the accessibility tree once the reader is open.
                 el.w(width * open.0.clamp(0., 1.))
+                    .when(open.0 > 0., |el| el.child(sidebar))
             });
         let handle = div()
             .id("divider")
@@ -1909,10 +1841,10 @@ impl Room {
             .h_full()
             .w(px(1.))
             .flex_none()
-            .child(separator_vertical())
             .child(
                 div()
                     .id("divider-handle")
+                    .layout_probe("splitter")
                     .absolute()
                     .top_0()
                     .h_full()
@@ -1925,8 +1857,10 @@ impl Room {
                         div()
                             .absolute()
                             .left(px(4.))
-                            .h_full()
+                            .top(DIVIDER_INSET)
+                            .bottom(DIVIDER_INSET)
                             .w(px(1.))
+                            .bg(color::FRAME)
                             .group_hover("divider", |s| s.bg(color::FAINT)),
                     )
                     .on_drag(Divider, |_, _, _, cx| cx.new(|_| Empty))
@@ -1958,18 +1892,17 @@ impl Room {
     }
 }
 
-/// Something that a list shows or leaves out: outlined, and filled while it is on.
+/// Something that a list shows or leaves out. Its fill is stronger while it is on.
 fn switch(label: &'static str, on: bool) -> Stateful<Div> {
-    let button = nav(label, label, on)
+    nav(label, label, on)
         .h(px(28.))
         .px(px(9.))
-        .role(gpui::Role::Button);
-    let button = button.aria_toggled(if on {
-        gpui::Toggled::True
-    } else {
-        gpui::Toggled::False
-    });
-    button.when(!on, |el| el.border_color(color::FRAME))
+        .role(gpui::Role::Button)
+        .aria_toggled(if on {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
 }
 
 /// For `on_click`: does what the key for it does.
@@ -1979,7 +1912,6 @@ pub fn dispatch(
     move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx)
 }
 
-/// The same for the palette.
 fn action(label: impl Into<SharedString>, action: impl gpui::Action + Clone) -> Item {
     Item::new(label, move |window, cx| {
         window.dispatch_action(Box::new(action.clone()), cx)
@@ -1987,7 +1919,7 @@ fn action(label: impl Into<SharedString>, action: impl gpui::Action + Clone) -> 
 }
 
 /// What a command without a form reports back. Only what the screen does not show anyway.
-fn done(verb: Verb, command: &Command, now: i64) -> Option<String> {
+fn done(command: &Command, now: i64) -> Option<String> {
     let until = |lease: &Option<i64>| {
         time::short(now + lease.unwrap_or(war_core::limits::LEASE_DEFAULT_MS))
     };
@@ -1996,13 +1928,11 @@ fn done(verb: Verb, command: &Command, now: i64) -> Option<String> {
         Command::ClaimReview { lease_ms, .. } => {
             format!("You review it. Others wait until {}.", until(lease_ms))
         }
-        Command::RenewClaim { lease_ms, .. } => format!("Yours until {}.", until(lease_ms)),
-        _ => match verb {
-            Verb::Complete => "Completed.".into(),
-            Verb::Reopen => "Open again.".into(),
-            Verb::Release => "Released. Anyone can take it.".into(),
-            _ => return None,
-        },
+        Command::RenewClaim { lease_ms, .. } | Command::RenewReview { lease_ms, .. } => {
+            format!("Yours until {}.", until(lease_ms))
+        }
+        Command::ReleaseClaim { .. } | Command::ReleaseReview { .. } => "Released.".into(),
+        _ => return None,
     })
 }
 
@@ -2011,11 +1941,7 @@ impl Render for Room {
         let body = self.body(window, cx);
         let palette = self.palette.as_ref().map(|(palette, _)| palette.clone());
         // Forms and settings can show secrets, such as invitations. The wave must not remember those.
-        let form = self
-            .composer
-            .as_ref()
-            .is_some_and(|c| c.read(cx).purpose().is_form());
-        let private = palette.is_some() || form || self.settings.is_some();
+        let private = palette.is_some() || self.composer.is_some() || self.settings.is_some();
         div()
             .key_context("Room")
             .track_focus(&self.focus)
@@ -2024,9 +1950,13 @@ impl Render for Room {
             .flex()
             .flex_col()
             .on_action(cx.listener(|this, action: &Go, window, cx| this.go(action.0, window, cx)))
-            .on_action(cx.listener(|this, action: &Do, window, cx| this.run(action.0, window, cx)))
             .on_action(
-                cx.listener(|this, action: &Choose, window, cx| this.run(action.0, window, cx)),
+                cx.listener(|this, action: &Do, window, cx| this.run(action.0, None, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, action: &Choose, window, cx| {
+                    this.run(action.0, None, window, cx)
+                }),
             )
             .on_action(cx.listener(|this, _: &Up, _, cx| {
                 match this.scrolls_detail(cx) {
@@ -2078,6 +2008,13 @@ impl Render for Room {
             }))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open(window, cx)))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
+            .on_action(cx.listener(|this, _: &ReadSelection, window, cx| {
+                if this.focus.is_focused(window) {
+                    this.read(window, cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|this, _: &Read, window, cx| this.read(window, cx)))
             .on_action(cx.listener(|this, _: &NextRevision, _, cx| {
                 this.detail.update(cx, |detail, cx| detail.turn(1, cx));
@@ -2086,11 +2023,17 @@ impl Render for Room {
                 this.detail.update(cx, |detail, cx| detail.turn(-1, cx));
             }))
             .on_action(cx.listener(|this, _: &CopyMarkdown, _, cx| {
+                if this.settings.is_some() || this.composer.is_some() {
+                    return;
+                }
                 this.detail
                     .update(cx, |detail, cx| detail.copy_markdown(cx));
             }))
             .on_action(cx.listener(|this, _: &Clear, _, cx| this.clear(cx)))
             .on_action(cx.listener(|this, _: &Commands, window, cx| this.show_commands(window, cx)))
+            .on_action(cx.listener(|this, _: &DocumentActions, window, cx| {
+                this.document_actions(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &Workspaces, window, cx| this.show_workspaces(window, cx)),
             )
@@ -2136,12 +2079,10 @@ impl Render for Room {
                     .bottom_0()
                     .child(self.wave.area(private)),
             )
-            .children(
-                self.composer
-                    .clone()
-                    .filter(|c| c.read(cx).purpose().is_form()),
-            )
-            .children(self.toast(cx))
+            .children(self.composer.clone())
+            .when(!self.reader_notice(cx), |el| {
+                el.children(self.toast(window, cx))
+            })
             .children(palette)
     }
 }

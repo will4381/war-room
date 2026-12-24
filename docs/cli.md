@@ -99,7 +99,7 @@ war search TEXT [--limit N]
 war activity [--task TASK] [--project P] [--before SEQ] [--limit N]
 war watch [--since SEQ] [--kind KIND,…] [--task TASK] [--count N]
 war doctor                                   negotiated TLS version, key exchange and cipher
-war update [--check]
+war update [--online] [--check]
 ```
 
 ### Profiles, workspaces and servers
@@ -130,9 +130,14 @@ without echo.
 
 ### Updates
 
-`war update` downloads nothing. It installs the newest signed release bundle from `~/Downloads`, or from
-`WAR_UPDATE_BUNDLE`: a bundle, or a directory of bundles. `--check` verifies and reports only.
-See [distribution.md](distribution.md).
+`war update` reads local files in `~/Downloads`. Set `WAR_UPDATE_BUNDLE` to use a file or folder of
+your choice. `war update --online` instead asks the selected workspace for this platform's release
+over the authenticated connection. It requires a human member and ignores `WAR_UPDATE_BUNDLE`.
+
+Add `--check` to either command to verify a newer build without installing it. In JSON output,
+`current` is the installed version after the command, `latest` the reported version or `null`,
+`update_available` indicates a newer verified bundle and `updated` indicates an installation.
+An online check of an equal or older version reads just the manifest. See [distribution](distribution.md).
 
 ### Keys
 

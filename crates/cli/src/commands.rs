@@ -27,11 +27,10 @@ pub fn run(cli: Cli) -> Result<()> {
             Out::new(json!({ "launched": app }), "")
         }
         // Blocking, and independent of any configuration, so that a broken setup can still be updated.
-        Some(Cmd::Update { check }) => {
-            let data = update::run(check).map_err(|e| Error::new(Code::Internal, e))?;
-            let message = text(data["message"].as_str().unwrap_or_default()) + "\n";
-            Out::new(data, message)
-        }
+        Some(Cmd::Update {
+            check,
+            online: false,
+        }) => updated(update::run(check).map_err(|e| Error::new(Code::Internal, e))?),
         Some(command) => {
             let ctx = Ctx::new(cli.global)?;
             tokio::runtime::Builder::new_multi_thread()
@@ -56,9 +55,17 @@ async fn dispatch(ctx: &Ctx, command: Cmd) -> Result<Out> {
         Cmd::Agent(action) => agent(ctx, action).await,
         Cmd::Watch(args) => watch(ctx, args).await,
         Cmd::Doctor => diagnose(ctx).await,
-        Cmd::Update { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::Update { check, .. } => {
+            let (client, _) = ctx.sign_in().await?;
+            Ok(updated(update::online(&client, check).await?))
+        }
         command => work(ctx, command).await,
     }
+}
+
+fn updated(data: Value) -> Out {
+    let message = text(data["message"].as_str().unwrap_or_default()) + "\n";
+    Out::new(data, message)
 }
 
 // ---------------------------------------------------------------- reading

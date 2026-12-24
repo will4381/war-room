@@ -66,13 +66,17 @@ impl Fixture {
     }
 
     fn run(&self, check: bool) -> Result<Value> {
+        self.run_from(&self.downloads(), check)
+    }
+
+    fn run_from(&self, source: &Path, check: bool) -> Result<Value> {
         let current = version_of(&self.exe).unwrap();
         Updater {
             exe: self.exe.clone(),
             current: &current,
             signers: &self.signers,
         }
-        .run(&self.downloads(), check)
+        .run(source, check)
     }
 
     /// Replaces all downloads with one bundle named `version`, signed by the trusted key.
@@ -197,8 +201,13 @@ fn codesign_locally(dir: &Path) {
 
 #[cfg(target_os = "macos")]
 fn codesign(dir: &Path, id: &str) {
-    let requirement = format!("=designated => identifier \"{id}\"");
-    for path in [dir.join(WAR), dir.join(APP)] {
+    codesign_each(dir, id, id);
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_each(dir: &Path, war: &str, app: &str) {
+    for (path, id) in [(dir.join(WAR), war), (dir.join(APP), app)] {
+        let requirement = format!("=designated => identifier \"{id}\"");
         sh(
             "codesign",
             &[
@@ -259,6 +268,28 @@ fn installs_a_signed_update_once() {
     assert_eq!(f.run(false).unwrap()["updated"], false);
     f.bundle("0.1.9", |_| ());
     assert_eq!(f.run(false).unwrap()["updated"], false);
+}
+
+/// What `--online` and the desktop app do with a download.
+#[test]
+fn takes_one_exact_bundle_and_never_a_neighbor_or_an_older_one() {
+    let f = Fixture::new();
+    let old = f.bundle("0.0.9", |_| ());
+    let report = f.run_from(&old, false).unwrap();
+    assert_eq!((&report["latest"], &report["updated"]), {
+        (&Value::Null, &json!(false))
+    });
+
+    let bundle = f.bundle("0.2.0", |_| ());
+    // Newer and unsigned: choosing it would fail.
+    fs::write(
+        bundle.with_file_name(format!("war-room-0.3.0-{}{EXTENSION}", target())),
+        "",
+    )
+    .unwrap();
+    assert_eq!(f.run_from(&bundle, true).unwrap()["latest"], "0.2.0");
+    assert_eq!(f.run_from(&bundle, false).unwrap()["updated"], true);
+    f.is(&version_of(&f.exe).unwrap(), "0.2.0");
 }
 
 #[test]
@@ -325,6 +356,14 @@ fn refuses_signed_bundles_with_the_wrong_contents() {
 fn refuses_an_app_with_another_code_signature() {
     let f = Fixture::new();
     f.bundle("0.2.0", |p| codesign(p, "test.other"));
+    assert!(
+        f.run(true)
+            .unwrap_err()
+            .contains("different or damaged code signature")
+    );
+    f.refuses("different or damaged code signature");
+    // The app itself is right, but it holds a `war` that could not read the keys of the installed one.
+    f.bundle("0.2.0", |p| codesign_each(p, "test.other", ID));
     assert!(
         f.run(true)
             .unwrap_err()

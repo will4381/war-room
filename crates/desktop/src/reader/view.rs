@@ -313,7 +313,9 @@ impl RenderOnce for CodeView {
             .border_1()
             .border_color(gpui::transparent_black())
             .focus_visible(|el| el.border_color(color::MUTED))
-            .hover(|el| el.bg(color::HOVER).text_color(color::TEXT))
+            .bg(color::CONTROL)
+            .text_color(color::MUTED)
+            .hover(|el| el.bg(color::CONTROL_HOVER).text_color(color::TEXT))
             .cursor_pointer()
             .child(label)
             .on_click(move |_, _, cx| {

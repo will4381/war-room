@@ -33,6 +33,7 @@ fn failures_are_one_json_document_on_stderr_with_a_stable_exit_code() {
         (&["--json", "comment", "1", "-"], 2, "usage"),
         (&["--json", "status"], 8, "not_configured"),
         (&["watch"], 8, "not_configured"),
+        (&["--json", "update", "--online"], 8, "not_configured"),
         // Bare `war` launches the installed app even with an empty HOME on macOS.
         (
             &["--json", "workspace", "select", "missing"],
@@ -50,6 +51,23 @@ fn failures_are_one_json_document_on_stderr_with_a_stable_exit_code() {
         assert_eq!(document["error"]["code"], code, "{args:?}");
         assert_eq!(document["error"]["exit_code"], exit);
     }
+}
+
+/// A setup that cannot connect can still be updated from a file.
+#[test]
+fn a_local_update_needs_no_configuration() {
+    let out = Command::new(env!("CARGO_BIN_EXE_war"))
+        .env_clear()
+        .env("WAR_CONFIG_DIR", "/does/not/exist")
+        .env("WAR_UPDATE_BUNDLE", env!("CARGO_MANIFEST_DIR"))
+        .args(["--json", "update", "--check"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(document["data"]["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(document["data"]["latest"], Value::Null);
+    assert_eq!(document["data"]["update_available"], false);
 }
 
 #[test]
