@@ -9,7 +9,7 @@ use gpui::{
 use war_client::Error;
 use war_core::{Command, Event, Id, Priority, State, Target, limits};
 use war_ui::{
-    Button, Type, color, field,
+    Button, Type, color,
     orb::{Orb, OrbSize, orb},
 };
 
@@ -506,6 +506,7 @@ impl Render for Composer {
                 }
             }));
 
+        // The title and description share the document's left edge and canvas.
         let fields = div()
             .id("fields")
             .flex_1()
@@ -514,7 +515,7 @@ impl Render for Composer {
             .flex_col()
             .overflow_y_scroll()
             .child(
-                field()
+                div()
                     .layout_probe("compose-title")
                     .flex_none()
                     .type_display()
@@ -529,15 +530,13 @@ impl Render for Composer {
                     )
                     .child(self.title.clone()),
             )
-            .children(options.map(|options| options.flex_none().mt(px(14.))))
+            .children(options.map(|options| options.flex_none().mt(px(16.))))
             .child(
-                field()
-                    .items_start()
-                    .py(px(11.))
+                div()
                     .layout_probe("compose-body")
                     .flex_1()
                     .min_h(ROW * 2.)
-                    .mt(px(16.))
+                    .mt(px(20.))
                     .type_prose()
                     .child(self.body.clone()),
             );

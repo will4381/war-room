@@ -1192,12 +1192,52 @@ fn the_task_list_starts_with_just_search_and_add() {
         check_fills(&mut desk, &["list-search"]);
         desk.hands.simulate_click(plus.center(), Modifiers::none());
         assert_eq!(desk.focused(), "Task title");
-        check_fills(
-            &mut desk,
-            &["compose-title", "compose-body", "compose-buttons"],
-        );
+        check_fills(&mut desk, &["compose-buttons"]);
         desk.keys("escape n");
         assert_eq!(desk.focused(), "Task title");
+    }
+}
+
+#[test]
+fn creation_text_sits_directly_on_the_page() {
+    for (width, height) in SIZES {
+        for (scene, key, title) in [
+            (Scene::Projects, "shift-n", "Project name"),
+            (Scene::Tasks, "n", "Task title"),
+        ] {
+            let mut desk = Desk::open(scene, (width, height));
+            desk.keys(key);
+            let page = desk.bounds("sheet");
+            for focus in [title, "Description"] {
+                assert_eq!(desk.focused(), focus);
+                let image = desk.picture();
+                let scale = image.width() as f32 / width;
+                let pixel = |p: Pixels| (f32::from(p) * scale).round() as u32;
+                let canvas = image.get_pixel(pixel(page.left() - px(8.)), pixel(page.top()));
+                for name in ["compose-title", "compose-body"] {
+                    let bounds = desk.bounds(name);
+                    assert_eq!(bounds.left(), page.left());
+                    // The clear strip beside the text must stay flush with the canvas, even in focus.
+                    let x = pixel(bounds.right() - px(24.));
+                    for y in pixel(bounds.top())..pixel(bounds.bottom()) {
+                        assert_eq!(image.get_pixel(x, y), canvas, "{name} at {x}, {y}");
+                    }
+                    // Check the actual text origin too. A padded field would indent it.
+                    assert!(
+                        (pixel(bounds.left())..pixel(bounds.left() + px(6.))).any(|x| {
+                            (pixel(bounds.top())..pixel(bounds.top() + px(24.)))
+                                .any(|y| image.get_pixel(x, y) != canvas)
+                        }),
+                        "{name} is indented"
+                    );
+                }
+                if focus == title {
+                    desk.write("First light");
+                    desk.keys("enter");
+                    desk.write("Test the camera at dawn.");
+                }
+            }
+        }
     }
 }
 
