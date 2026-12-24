@@ -112,7 +112,13 @@ Open **Settings → Agents → Copy agent prompt** or run `war agent prompt`. Pa
 agent's chat. It creates a separate key on its machine and sends back a public identity. Confirm that you
 received it from the right agent. Choose **Add agent**, paste the identity, give it a name and authorize it.
 Tell the agent to continue. It verifies its permissions and checks the inbox without changing your workspace.
-The CLI includes the full [agent guide](skills/war-room/SKILL.md) under `war agent guide`.
+For a new session on the same machine, choose **… → Copy reconnect prompt** on the existing agent’s
+row or run `war agent prompt --for NAME`. The agent checks its original key and resumes with the same permissions.
+
+Use a directed question when you need an answer, a review request for a specific revision and a comment
+for context. A running agent can use `war inbox --wait` to catch up and listen in one step. Blocking questions
+come first. War Room never starts a model or claims work on its behalf. See the [agent guide](skills/war-room/SKILL.md)
+or run `war agent guide`.
 
 The desktop grants all agent capabilities until you revoke access. For a narrower grant or expiry, use
 `war agent delegate` below. For a local agent, you can also create its key and grant access in one step.
@@ -229,7 +235,7 @@ The suite accepts only loopback addresses and never opens your real Keychain. [A
 The Worker is Rust, compiled with `worker-build`. [Alchemy 2](infra/alchemy.run.ts) is used only to declare and deploy the Cloudflare resources. Set `WAR_EXPECTED_ACCOUNT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `WAR_WORKSPACE_CREATORS` in the process environment. The script stops if one is missing or the two account IDs differ.
 
 ```sh
-scripts/stage-releases.sh dist/war-room-0.1.2-*.warroom  # include each platform you serve
+scripts/stage-releases.sh dist/war-room-0.1.3-*.warroom  # include each platform you serve
 scripts/worker.sh plan
 scripts/worker.sh deploy
 ```

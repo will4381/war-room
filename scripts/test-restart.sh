@@ -14,7 +14,7 @@ usage() { echo "test-restart: $*" >&2; exit 2; }
 [[ -s $bundle && -x $root/infra/node_modules/.bin/alchemy ]] || usage "no Worker build; run scripts/worker.sh build first"
 for tool in curl jq nc pgrep uuidgen; do command -v "$tool" >/dev/null || usage "$tool is not installed"; done
 
-work='' worker='' watcher='' port='' step='setup'
+work='' worker='' watcher='' inbox='' port='' step='setup'
 build=$(cksum <"$bundle")
 
 fail() { echo "test-restart: $*" >&2; exit 1; }
@@ -44,6 +44,8 @@ cleanup() {
   trap '' INT TERM HUP
   # shellcheck disable=SC2046 # a list of process IDs
   [[ -z $watcher ]] || kill $(tree "$watcher") 2>/dev/null
+  # shellcheck disable=SC2046 # a list of process IDs
+  [[ -z $inbox ]] || kill $(tree "$inbox") 2>/dev/null
   stop_worker
   if ((code > 0 && code < 128)); then
     echo "test-restart: FAILED during: $step" >&2
@@ -115,6 +117,10 @@ seen() { # JQ_CONDITION: the watcher printed such a line
   kill -0 "$watcher" 2>/dev/null || fail "the watcher ended: $(cat "$work/watch.err")"
   jq -es "any(.[]; $1)" "$work/events" >/dev/null 2>&1
 }
+delivered() {
+  kill -0 "$inbox" 2>/dev/null || fail "the inbox listener ended: $(cat "$work/inbox.err")"
+  jq -es "any(.[]; $1)" "$work/inbox" >/dev/null 2>&1
+}
 # Everything that was committed so far, as the server tells it.
 record() {
   ok ana task "$long"
@@ -164,6 +170,20 @@ ok ben join --file "$work/invitation" --as Ben
 ben_member=$(get .data.member.id)
 pass "Ben joined by invitation"
 
+step='inbox before the restart'
+ok ana agent create helper --can work
+ok ana create "Before the restart" --assignee helper
+earlier=$(get .data.subject_id)
+ok ana create "Shared after expiry" --assignee me
+shared=$(get .data.subject_id)
+ok ana claim "$shared" --lease 1m
+war ana --profile helper inbox --wait >"$work/inbox" 2>"$work/inbox.err" &
+inbox=$!
+disown
+wait_for 20 "the initial inbox" delivered '.type == "ready"'
+jq -es --arg first "$earlier" '[.[] | select(.type == "item").item.task_id] == [$first]' "$work/inbox" >/dev/null ||
+  fail "the agent should only see the available assignment"
+
 step='live events before the restart'
 war ana watch >"$work/events" 2>"$work/watch.err" &
 watcher=$!
@@ -194,16 +214,18 @@ step='the restart'
 record >"$work/before"
 stop_worker
 wait_for 20 "the watcher to notice" seen '.state == "offline"'
+wait_for 20 "the inbox to notice" delivered '.state == "offline"'
 refused 6 - ana status
 start_worker
 record >"$work/after"
 diff "$work/before" "$work/after" >&2 || fail "the restart changed committed data"
 pass "tasks, comments, people and history are the same after the restart"
 
-ok ana create "After the restart"
+ok ana create "After the restart" --assignee helper
 later=$(get .data.subject_id)
 wait_for 60 "the watcher to catch up" seen ".subject_id == \"$later\""
-pass "the watcher reconnected by itself"
+wait_for 20 "the inbox to catch up" delivered ".item.task_id == \"$later\""
+pass "the watcher and inbox reconnected by themselves"
 
 refused 4 revoked old status
 ok ben status
@@ -216,6 +238,12 @@ pass "the new key has Ben's membership and claim, and the old key is still refus
 step='the lease'
 echo "waiting for the one-minute lease to expire"
 while (($(date +%s) * 1000 <= expires)); do sleep 1; done
+# There has been no event since Ben renewed his claim. An expiry must wake the listener.
+wait_for 10 "the agent to see the expired lease" delivered ".item.task_id == \"$shared\""
+jq -es --arg a "$earlier" --arg b "$later" --arg c "$shared" \
+  '[.[] | select(.type == "item").item.task_id] == [$a, $b, $c]' "$work/inbox" >/dev/null ||
+  fail "inbox missed, reordered or repeated an assignment"
+pass "the agent caught up once and saw a lease expire without a new event"
 ok ana claim "$short"
 [[ $(get '.data.changes[].task.claim.id') != "$short_claim" ]] || fail "the old claim is still active"
 refused 5 claim_lost ben submit "$short" "Too late" --claim "$short_claim"

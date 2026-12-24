@@ -45,10 +45,10 @@ impl Machine {
         machine
     }
 
-    fn run(&self, args: &[&str], stdin: &str) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let bin = env::var("WAR_TEST_BIN").expect("run scripts/test-live.sh, which builds `war`");
-        let mut child = Command::new(bin)
-            .env_clear() // No WAR_* variable, home directory or credential of the caller.
+        let mut cmd = Command::new(bin);
+        cmd.env_clear() // No WAR_* variable, home directory or credential of the caller.
             .env("HOME", &self.dir)
             .env("WAR_CONFIG_DIR", self.dir.join("config"))
             .env("WAR_DEV_KEYSTORE", self.dir.join("keys"))
@@ -57,7 +57,13 @@ impl Machine {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = self
+            .command(args)
             .spawn()
             .expect("WAR_TEST_BIN is executable");
         // A command that does not read stdin may have ended already.
@@ -306,9 +312,184 @@ fn copied_agent_prompt_sets_up_a_separate_profile_without_switching() {
         assert!(machine.ok(&args(&inbox))["items"].is_array());
         assert_eq!(machine.ok(&["workspace", "list"]), before);
 
-        owner.ok(&["agent", "revoke", profile]);
+        let reconnect = owner.ok(&["agent", "prompt", "--for", profile]);
+        let fingerprint = text(&key, "fingerprint");
+        assert_eq!(reconnect["fingerprint"], fingerprint);
+        let resume = text(&reconnect, "prompt")
+            .lines()
+            .find_map(|line| line.strip_prefix("war --json "))
+            .unwrap()
+            .replace('\'', "");
+        let renamed = format!("Renamed-{profile}");
+        owner.ok(&["agent", "update", profile, "--name", &renamed]);
+        assert_eq!(owner.ok(&["agent", "prompt", "--for", &renamed]), reconnect);
+        // The owner's machine must not create a key or fall back to the owner.
+        if machine.owner == "Agent" {
+            owner.fails(&args(&resume), 8, None);
+        }
+        machine.fails(
+            &[&["--profile=default"][..], &args(&resume)].concat(),
+            8,
+            None,
+        );
+        let resumed = machine.ok(&args(&resume));
+        assert_eq!(resumed["profile"], profile);
+        assert_eq!(resumed["me"]["identity_id"], fingerprint);
+        assert_eq!(resumed["me"]["capabilities"], serde_json::json!(["review"]));
+        assert_eq!(resumed["workspace"]["id"], id);
+        assert_eq!(resumed["items"], machine.ok(&args(&inbox))["items"]);
+        assert_eq!(machine.ok(&["workspace", "list"]), before);
+        owner.ok(&["agent", "revoke", &renamed]);
+        machine.fails(&args(&resume), 4, Some("revoked"));
         machine.fails(&args(&status), 4, Some("revoked"));
         assert_eq!(owner.ok(&["status"])["me"]["kind"], "human");
         assert_eq!(owner.ok(&["workspace", "list"]), workspace);
     }
+}
+
+/// Follow the actual shell stream while another process writes in the same workspace.
+#[tokio::test]
+#[ignore = "needs a local Worker: scripts/test-live.sh"]
+async fn inbox_wait_catches_up_and_follows_the_right_agent() {
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        time::timeout,
+    };
+
+    let owner = Machine::new("Owner");
+    owner.ok(&["init"]);
+    owner.ok(&["workspace", "create", "Studio", "--as", "Owner"]);
+    owner.ok(&["agent", "create", "writer", "--can", "work,discuss"]);
+    owner.ok(&["agent", "create", "editor", "--can", "review"]);
+    owner.fails(
+        &["create", "Cannot claim", "--assignee", "editor"],
+        5,
+        Some("conflict"),
+    );
+    owner.ok(&["create", "Decide"]);
+    owner.fails(
+        &["ask", "1", "Cannot answer", "--to", "editor", "--blocking"],
+        5,
+        Some("conflict"),
+    );
+    let question = subject(&owner.ok(&["ask", "1", "Which?", "--to", "writer", "--blocking"]));
+    let newer = subject(&owner.ok(&["create", "Shared work", "--assignee", "me"]));
+    assert!(
+        owner.ok(&["--profile=editor", "inbox"])["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let first = owner.ok(&["--profile=writer", "inbox", "--limit=1"]);
+    assert_eq!(first["items"][0]["blocking"], true);
+    assert_eq!(first["items"][0]["subject_id"], question);
+    let second = owner.ok(&["--profile=writer", "inbox", "--after", text(&first, "next")]);
+    assert_eq!(second["items"][0]["subject_id"], newer);
+    assert_eq!(second["seq"], first["seq"]);
+    assert!(second["next"].is_null());
+
+    let cmd = owner.command(&[
+        "--profile=writer",
+        "inbox",
+        "--wait",
+        "--limit=1",
+        "--count=3",
+    ]);
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut rows = Vec::new();
+    let mut latest = None;
+    timeout(Duration::from_secs(20), async {
+        while let Some(line) = output.next_line().await.unwrap() {
+            let row: Value = serde_json::from_str(&line).unwrap();
+            match text(&row, "type") {
+                "connection" => continue,
+                "ready" => {
+                    assert_eq!(rows, [question.clone(), newer.clone()]);
+                    // An unrelated event must not re-deliver existing work.
+                    owner.ok(&["comment", "1", "For context"]);
+                    owner.ok(&["--profile=writer", "answer", &question, "The first one"]);
+                }
+                "removed" => {
+                    assert_eq!(row["id"], format!("question:{question}"));
+                    latest = Some(subject(
+                        &owner.ok(&["ask", "1", "Another?", "--to", "writer"]),
+                    ));
+                }
+                "item" => rows.push(subject(&row["item"])),
+                other => panic!("unexpected stream record {other}"),
+            }
+        }
+    })
+    .await
+    .expect("writer receives the next question without restarting");
+    let result = child.wait_with_output().await.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(rows, [question, newer, latest.unwrap()]);
+}
+
+#[tokio::test]
+#[ignore = "needs a local Worker: scripts/test-live.sh"]
+async fn a_listening_agent_tracks_permissions_until_its_key_is_revoked() {
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        time::timeout,
+    };
+
+    let owner = Machine::new("Owner");
+    owner.ok(&["init"]);
+    owner.ok(&["workspace", "create", "Studio", "--as", "Owner"]);
+    owner.ok(&["agent", "create", "writer", "--can", "work,discuss"]);
+    owner.ok(&["create", "Shared work", "--assignee", "me"]);
+    let cmd = owner.command(&["--profile=writer", "inbox", "--wait"]);
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(20), async {
+        let mut assignment = None;
+        let mut visible = false;
+        let mut step = 0;
+        while let Some(line) = output.next_line().await.unwrap() {
+            let row: Value = serde_json::from_str(&line).unwrap();
+            match text(&row, "type") {
+                "connection" => continue,
+                "item" => {
+                    assert!(!visible);
+                    let id = text(&row["item"], "id");
+                    assert_eq!(assignment.get_or_insert_with(|| id.to_owned()), id);
+                    visible = true;
+                }
+                "removed" => {
+                    assert!(visible);
+                    assert_eq!(assignment.as_deref(), Some(text(&row, "id")));
+                    visible = false;
+                }
+                "ready" => {
+                    assert_eq!(visible, step != 1);
+                    match step {
+                        0 => owner.ok(&["agent", "update", "writer", "--can", "discuss"]),
+                        1 => owner.ok(&["agent", "update", "writer", "--can", "work,discuss"]),
+                        2 => owner.ok(&["agent", "revoke", "writer"]),
+                        _ => panic!("listener continued after revocation"),
+                    };
+                    step += 1;
+                }
+                other => panic!("unexpected stream record {other}"),
+            }
+        }
+        let result = child.wait_with_output().await.unwrap();
+        assert_eq!(step, 3);
+        assert_eq!(result.status.code(), Some(4));
+        let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(error["error"]["reason"], "revoked");
+    })
+    .await
+    .expect("the listener must exit after revocation");
 }

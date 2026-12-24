@@ -18,10 +18,10 @@ Accepted before or after the subcommand.
 
 ## Output
 
-- Success: stdout has exactly one JSON document, `{"ok":true,"data":…}`. Changes add `"op_id"`.
-- Failure: stdout is empty and stderr has one JSON document:
+- With `--json`, a successful one-shot command prints `{"ok":true,"data":…}`. Changes add `"op_id"`.
+- A failed one-shot command leaves stdout empty. With `--json` the error goes to stderr.
   `{"ok":false,"error":{"code":"conflict","message":"…","exit_code":5,"retryable":false,"op_id":"…"}}`.
-- `war watch` prints one JSON document per line, with or without `--json`.
+- `war inbox --wait` and `war watch` print one JSON document per line, with or without `--json`.
 - Without `--json`, output is for people and may change. Control characters, escape sequences and
   bidirectional overrides in workspace text are made visible and never reach the terminal.
 - The CLI never prompts, except for a passphrase when stdin is a terminal and `--json` is not set.
@@ -68,14 +68,16 @@ war join INVITATION|- --as MY_NAME [--file PATH] [--device NAME]
 war member list | rename WHO NAME | role WHO member|admin | revoke WHO
 war member revoke-key FINGERPRINT | replace-key FINGERPRINT PUBLIC
 
-war agent prompt [--agent-profile NAME]
+war agent prompt [--agent-profile NAME | --for AGENT]
+war --workspace=ID --endpoint=URL agent resume --id=FINGERPRINT
 war agent guide
 war agent create NAME [--can create,work,review,discuss] [--expires 30d]
 war agent delegate PUBLIC --name NAME [--can …] [--expires …]
 war agent update AGENT [--name NAME] [--can …] [--expires …|--no-expiry]
 war agent list | rotate NAME | revoke AGENT
 
-war inbox [--all] [--limit N]
+war inbox [--all] [--limit N] [--after CURSOR]
+war inbox --wait [--all] [--limit N] [--count N]
 war inbox ack ITEM...
 war status
 war projects [list [--all]] | create NAME [--description TEXT]
@@ -128,9 +130,9 @@ selecting it.
 
 Select the workspace first, then run `war agent prompt`. On macOS, `war agent prompt | pbcopy` copies the
 same instructions as **Settings → Agents → Copy agent prompt**. Paste them into the agent's chat.
-Each prompt proposes a new profile. Use `--agent-profile scout` to reuse a known agent profile.
-`--profile` still selects your own workspace entry. The prompt generator reads local configuration only.
-It grants no access and prints no credentials or workspace content.
+Each setup prompt proposes a new profile. Use `--agent-profile scout` to pick a specific profile name.
+`--profile` still selects your own workspace entry. Setup reads local configuration only. Neither kind
+of prompt grants access or contains credentials or workspace content.
 
 The agent returns its public identity. Confirm that it came from the intended agent, then choose **Add agent**
 or run `war agent delegate PUBLIC --name scout --can work,discuss --expires 30d` as yourself. The desktop
@@ -138,7 +140,17 @@ grants all four agent capabilities until revoked. Use the CLI for a narrower gra
 Tell the agent to continue. Its `status` and `inbox` commands include the workspace ID, origin and profile,
 so there is no need to run `workspace add` or change the human user's selection.
 
-With `--json`, the prompt is in `data.prompt`, alongside `profile`, `endpoint` and `workspace_id`.
+For another session with an approved agent, run `war agent prompt --for scout` from the owner's profile
+or choose **… → Copy reconnect prompt** on its row. This checks that the agent is still active. Paste
+the result on the machine holding the original key. The prompt runs `agent resume` with the exact
+workspace ID, endpoint and public fingerprint. It looks for a matching local agent key, skips the default
+profile and only signs in with that key. An explicit `--profile` or `WAR_PROFILE` restricts the lookup.
+No key or configuration is created. Use the returned `data.profile` for subsequent commands.
+
+Both prompts return `data.prompt`, `endpoint` and `workspace_id` with `--json`. Setup also returns
+`profile`. Reconnect returns `fingerprint`. The resume command returns `workspace`, `me`, `profile` and
+the first inbox page together.
+
 For agents, `status` also reports `data.me.capabilities` and `data.me.expires_at` (Unix milliseconds or
 `null`). `war agent guide` prints the bundled skill offline, or returns it in `data.guide` with `--json`.
 
@@ -179,6 +191,30 @@ already been applied, and that the answer is the original one.
 - Member and agent references have a `name`. A lapsed task claim is `null`. The task returns to `open` or `in_review`.
 - `war invite list` includes `invalidated` IDs for otherwise pending invitations whose signing key lost admin access. Revoke and reissue them.
 - An error without `op_id` means that nothing was sent. Key rotation is the exception: repeat the command itself.
+
+### Inbox
+
+`war inbox` puts open blockers first. Each group prioritizes unseen items, then recent ones. Assignments, questions and
+review requests respect the agent's capabilities and current claims. A comment adds context to the task.
+Use `ask --to` for a response or request a review to put a revision in someone's inbox.
+
+For a single check use `war --json inbox`. Read `data.items` and pass a non-null `data.next` to
+`--after` with the same workspace, profile and `--all` setting. Each page has a workspace sequence
+`data.seq`. The list is live, so recheck from the beginning if that sequence changes during paging.
+
+A running agent can use `war inbox --wait` instead. It subscribes before reading the first page,
+walks every page and stays connected. It rechecks on reconnect and lease expiry. Each line has a `type`.
+
+| Type | What to do |
+| --- | --- |
+| `item` | Insert or update the supplied `item` by `item.id`. Read the task before acting. |
+| `removed` | Drop the supplied `id` from the current list. |
+| `ready` | The initial scan or a refresh of the connection or member list has settled at `seq`. |
+| `connection` | Observe connection state while the client reconnects. |
+
+`--limit` sets page size. `--count 1` exits on the first item, even if it was already waiting.
+Restarting the command replays outstanding work. It never acknowledges items or claims tasks.
+For a history including work that appeared and disappeared between scans, use `war watch --since SEQ`.
 
 ### Watch
 

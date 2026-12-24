@@ -188,6 +188,9 @@ pub enum Query {
         include_acked: bool,
         #[serde(default)]
         limit: Option<usize>,
+        /// Opaque position from the previous page, exclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     Status,
     Projects {
@@ -260,6 +263,14 @@ pub struct Release {
 pub enum QueryResult {
     Inbox {
         items: Vec<InboxItem>,
+        /// Workspace sequence at the time of this read. Zero on legacy servers.
+        #[serde(default)]
+        seq: i64,
+        #[serde(default)]
+        next: Option<String>,
+        /// A lease or grant can expire even if no new event is written.
+        #[serde(default)]
+        refresh_at: Option<Millis>,
     },
     Status(StatusSummary),
     Projects {

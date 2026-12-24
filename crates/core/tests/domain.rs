@@ -498,6 +498,17 @@ fn reviews_are_independent_and_version_specific() {
     let a = w.make("will-bot", claim_review(&r(0)));
     w.fails("sam", claim_review(&r(0)), ErrorCode::AlreadyClaimed);
     // One slot per principal and revision, but slots are independent.
+    assert_eq!(w.inbox("will-bot"), [(InboxKind::ReviewRequested, r(0))]);
+    assert!(
+        inbox_item(
+            &w.state,
+            &w.actor("will-bot"),
+            &format!("review:{}", r(1)),
+            w.now
+        )
+        .unwrap()
+        .is_none()
+    );
     w.fails("will-bot", claim_review(&r(1)), ErrorCode::Conflict);
     w.run("alex", claim_review(&r(1))).unwrap();
     w.run("sam", verdict(&r(2), None, Verdict::Approved))
@@ -2039,4 +2050,139 @@ fn an_invitation_says_when_its_signing_key_is_gone() {
     let invite_id = invitation.invitation.id;
     w.run("will-2", Command::RevokeInvite { invite_id })
         .unwrap();
+}
+
+#[test]
+fn agent_handoffs_must_match_the_grant() {
+    let mut w = War::new();
+    w.agent("alex", "reviewer", [Capability::Review].into());
+    w.agent("alex", "worker", [Capability::Work].into());
+    w.agent("alex", "responder", [Capability::Discuss].into());
+    let reviewer = Some(w.actor("reviewer").as_target());
+    let worker = Some(w.actor("worker").as_target());
+    let responder = Some(w.actor("responder").as_target());
+    let task = w.task("will", None);
+    w.fails(
+        "will",
+        Command::CreateTask {
+            title: "No way to claim this".into(),
+            body: String::new(),
+            assignee: reviewer.clone(),
+            project_id: None,
+            priority: Priority::Normal,
+        },
+        ErrorCode::Conflict,
+    );
+    w.fails("will", assign(&task, reviewer), ErrorCode::Conflict);
+    w.fails(
+        "will",
+        ask(&task, worker.clone(), true),
+        ErrorCode::Conflict,
+    );
+    assert!(!w.state.tasks[&task].is_blocked());
+    w.run("will", assign(&task, worker)).unwrap();
+    let question = w.make("will", ask(&task, responder, true));
+    assert_eq!(
+        w.inbox("responder"),
+        [(InboxKind::QuestionAsked, question.clone())]
+    );
+    w.run("responder", answer(&question)).unwrap();
+    // An implicit addressee without Discuss must not strand the question.
+    let general = w.make("will", ask(&task, None, true));
+    assert_eq!(w.state.questions[&general].target, None);
+    w.run("responder", answer(&general)).unwrap();
+    w.run("worker", claim(&task)).unwrap();
+}
+
+#[test]
+fn an_agent_only_sees_inherited_work_it_can_act_on() {
+    let mut w = War::new();
+    w.agent("alex", "reviewer", [Capability::Review].into());
+    w.agent("alex", "worker", [Capability::Work].into());
+    w.agent("alex", "responder", [Capability::Discuss].into());
+    let task = w.task("will", w.to("alex"));
+    let question = w.make("will", ask(&task, w.to("alex"), false));
+    let other = w.task("will", None);
+    w.run("will", submit(&other, None, vec![None])).unwrap();
+    let review = w.state.reviews.values().next().unwrap().id.clone();
+    assert_eq!(w.inbox("reviewer"), [(InboxKind::ReviewRequested, review)]);
+    assert_eq!(
+        w.inbox("responder"),
+        [(InboxKind::QuestionAsked, question.clone())]
+    );
+    assert_eq!(w.inbox("worker"), [(InboxKind::Assigned, task.clone())]);
+    for (who, id) in [
+        ("worker", format!("question:{question}")),
+        ("reviewer", format!("assigned:{task}:{}", w.now)),
+    ] {
+        w.fails(
+            who,
+            Command::AckInbox { item_ids: vec![id] },
+            ErrorCode::NotFound,
+        );
+    }
+    w.run("alex-bot", claim(&task)).unwrap();
+    assert!(w.inbox("worker").is_empty());
+    for who in ["alex", "alex-bot"] {
+        assert!(w.inbox(who).contains(&(InboxKind::Assigned, task.clone())));
+    }
+    w.now = w.state.tasks[&task].claim.as_ref().unwrap().expires_at;
+    assert_eq!(w.inbox("worker"), [(InboxKind::Assigned, task)]);
+}
+
+#[test]
+fn an_open_blocker_surfaces_ahead_of_newer_work_until_resolved() {
+    let mut w = War::new();
+    let task = w.task("will", None);
+    let question = w.make("will", ask(&task, w.to("alex"), true));
+    w.now += 1;
+    let other = w.task("will", w.to("alex"));
+    let me = w.actor("alex");
+    let rows = inbox(&w.state, &me, w.now, false);
+    assert_eq!(rows[0].subject_id, question);
+    assert!(rows[0].blocking && !rows[1].blocking);
+    assert_eq!(rows[1].task_id, other);
+    w.run(
+        "alex",
+        Command::AckInbox {
+            item_ids: vec![rows[0].id.clone()],
+        },
+    )
+    .unwrap();
+    assert!(inbox(&w.state, &me, w.now, false)[0].blocking);
+    w.run("will", done(&task, true)).unwrap();
+    let rows = inbox(&w.state, &me, w.now, false);
+    assert_eq!(rows[0].task_id, other);
+    assert!(rows.iter().all(|i| !i.blocking));
+    w.run("alex", answer(&question)).unwrap();
+    assert_eq!(w.inbox("alex"), [(InboxKind::Assigned, other)]);
+}
+
+#[test]
+fn agents_receive_requests_and_their_own_results_without_duplicating_the_owners_inbox() {
+    let mut w = War::new();
+    let task = w.task("will", None);
+    let question = w.make("will", ask(&task, w.to("alex"), false));
+    w.run("alex", answer(&question)).unwrap();
+    let request = Some(w.actor("will-bot").as_target());
+    let submission = w.make("will", submit(&task, None, vec![request]));
+    let review = format!("{submission}-0");
+    assert_eq!(
+        w.inbox("will-bot"),
+        [(InboxKind::ReviewRequested, review.clone())]
+    );
+    w.run("will-bot", verdict(&review, None, Verdict::Approved))
+        .unwrap();
+    assert!(w.inbox("will-bot").is_empty());
+    let owner = w.inbox("will");
+    assert!(owner.contains(&(InboxKind::QuestionAnswered, question)));
+    assert!(owner.contains(&(InboxKind::ReviewCompleted, review)));
+    let own_task = w.task("will-bot", w.to("alex"));
+    w.run("alex", submit(&own_task, None, vec![])).unwrap();
+    for who in ["will-bot", "will"] {
+        assert!(
+            w.inbox(who)
+                .contains(&(InboxKind::SubmissionReceived, own_task.clone()))
+        );
+    }
 }

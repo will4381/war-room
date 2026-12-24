@@ -53,6 +53,14 @@ for staging and [distribution](distribution.md) for client verification.
 
 None of these tells whether the workspace exists.
 
+## Inbox
+
+The Worker checks the caller’s current permissions and claims before building each
+inbox page. It keeps at most the requested number of candidates plus one
+while ranking items, then applies the wire size limit. The next cursor refers to the last item returned.
+`refresh_at` lets a connected client wake on lease or agent expiry without polling. A task lease paused
+by a blocking question has no timer until the last blocker is resolved.
+
 ## Connections
 
 1. The Worker accepts the socket and sends a challenge. The challenge is kept in the socket's attachment, together with

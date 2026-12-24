@@ -49,6 +49,9 @@ those that the CLI added since, and **Create or join another workspace**, **Invi
 
 ## Lists and documents
 
+Inbox puts questions that are still blocking work first. Each group prioritizes unseen items, then recent ones.
+A directed question or review request alerts the recipient. Comments stay in the task history.
+
 The list sits to the left of the selected document. Drag anywhere along the split, including the gaps at
 the ends of the line. Double-click to restore the usual width.
 
@@ -110,7 +113,8 @@ War Room follows macOS Reduce Motion. Manage individual device keys with the [CL
 To connect an agent, choose **Copy agent prompt** in **Agents**, the File menu or ⌘K. Paste the prompt
 into the agent’s chat. Check that the returned public identity came from the agent you intend to authorize.
 Choose **Add agent**, paste that identity, enter a name and choose **Authorize**. Tell the agent to
-continue so it can check the workspace and read its inbox. Copy a fresh prompt for each new agent.
+continue so it can check the workspace and read its inbox. For an existing agent, use **… → Copy reconnect
+prompt** on its row. Paste it into a new session on the same machine to reuse the approved identity.
 The desktop grants all four agent capabilities until you revoke access. To restrict capabilities or set
 an expiry, use [war agent delegate](cli.md#give-an-agent-access).
 

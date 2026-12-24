@@ -1,7 +1,7 @@
 # Restart test
 
-`scripts/test-restart.sh` checks with the real `war` that a workspace and an open `war watch` survive a restart of the
-local Worker. It covers what `scripts/test-live.sh` cannot, because it starts and stops its own Worker.
+`scripts/test-restart.sh` checks that a workspace, `war watch` and an agent running `war inbox --wait`
+survive a restart of the local Worker. It covers what `scripts/test-live.sh` cannot, because it starts and stops its own Worker.
 See [acceptance.md](acceptance.md) for the main suite.
 
 ## Running
@@ -34,6 +34,7 @@ Ana's key is the only one in `WAR_WORKSPACE_CREATORS`. Ben is invited.
 | Key replacement | `war identity rotate` works, and a copy of the old key gets `revoked` |
 | Restart | While the Worker is down, commands exit with code 6. Afterwards a task with its comment, the members with their keys, and the history are identical |
 | Watcher | The same process reconnects and delivers an event that was committed after the restart |
+| Agent inbox | The original listener reconnects, catches up and picks up an expired assignment without a new write. Each item appears once. |
 | Replaced key | The new key signs in as Ben and renews the claim made with the old key. The old key is still refused |
 | Lease | After the minute, Ana claims the task. Ben's result under the old claim gets `claim_lost` |
 | Event stream | No gap, repeat or `resync` in the whole run |
@@ -72,7 +73,7 @@ and claims nothing about it.
 
 ## Results
 
-The complete script passed on December 23, 2026 with the real CLI and the Rust Worker under
+The complete script passed on December 24, 2026 with the real CLI and the Rust Worker under
 Alchemy on macOS. The creator restriction held, and the replacement key retained its claim
 across a process restart. The old key stayed revoked. The same watcher received every event
 exactly once in order, and after lease expiry the server refused the previous holder's submission.

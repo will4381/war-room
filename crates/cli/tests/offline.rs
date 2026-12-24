@@ -19,6 +19,23 @@ fn failures_are_one_json_document_on_stderr_with_a_stable_exit_code() {
     for (args, exit, code) in [
         (&["--json", "frobnicate"][..], 2, "usage"),
         (&["task", "--json"], 2, "usage"),
+        (&["--json", "inbox", "--count=1"], 2, "usage"),
+        (&["--json", "inbox", "--wait", "--count=0"], 2, "usage"),
+        (&["--json", "inbox", "--wait", "--after=x"], 2, "usage"),
+        (&["--json", "inbox", "--wait", "ack", "x"], 2, "usage"),
+        (
+            &[
+                "--json",
+                "agent",
+                "prompt",
+                "--for=old",
+                "--agent-profile=new",
+            ],
+            2,
+            "usage",
+        ),
+        (&["--json", "agent", "resume", "--id=short"], 2, "usage"),
+        (&["inbox", "--wait"], 8, "not_configured"),
         (&["--json", "--op-id", "short", "status"], 2, "usage"),
         (
             &["--json", "--endpoint", "http://war.example", "doctor"],

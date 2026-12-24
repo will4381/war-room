@@ -7,7 +7,9 @@ use gpui::{
     HighlightStyle, MouseButton, ScrollStrategy, SharedString, StyledText, Task,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
-use war_core::{ActorKind, Id, Millis, Priority, SearchKind, State, Target, TaskStatus};
+use war_core::{
+    ActorKind, Capability, Id, Millis, Priority, SearchKind, State, Target, TaskStatus,
+};
 use war_motion::{AnimationExt, snap};
 use war_protocol::{Query, QueryResult};
 use war_ui::{
@@ -656,7 +658,10 @@ fn agents(state: &State, now: Millis) -> Vec<Target> {
             .members
             .get(&i.member_id)
             .is_some_and(|m| m.revoked_at.is_none());
-        i.kind == ActorKind::Agent && i.is_active(now) && owned
+        i.kind == ActorKind::Agent
+            && i.is_active(now)
+            && owned
+            && i.capabilities.contains(&Capability::Work)
     });
     agents.map(|i| i.actor().as_target()).collect()
 }

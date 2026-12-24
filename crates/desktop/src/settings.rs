@@ -501,19 +501,33 @@ impl Settings {
 
     /// Generate at click time so that two agents on the same machine get different profiles.
     pub fn copy_agent_prompt(session: &Entity<Session>, cx: &mut App) {
+        Self::copy_prompt(session, None, cx)
+    }
+
+    fn copy_prompt(session: &Entity<Session>, existing: Option<&str>, cx: &mut App) {
         let result = {
             let session = session.read(cx);
             let state = session.state();
             match (&state.workspace, server(session)) {
-                (Some(workspace), Some(endpoint)) if session.me().is_human() => {
-                    AgentPrompt::new(&workspace.id, &endpoint, None)
-                }
+                (Some(workspace), Some(endpoint)) if session.me().is_human() => match existing {
+                    Some(id)
+                        if state.identities.get(id).is_some_and(|key| {
+                            key.kind == ActorKind::Agent
+                                && key.member_id == session.me().member_id
+                                && key.is_active(session.now())
+                        }) =>
+                    {
+                        AgentPrompt::reconnect(&workspace.id, &endpoint, id)
+                    }
+                    Some(_) => Err("This agent is no longer active.".to_owned()),
+                    None => AgentPrompt::new(&workspace.id, &endpoint, None).map(|p| p.text),
+                },
                 _ => Err("Open a workspace as a person to set up an agent.".to_owned()),
             }
         };
         let notice = match result {
             Ok(prompt) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(prompt.text));
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt));
                 Notice::info("Prompt copied. Paste it into your agent’s chat.")
             }
             Err(why) => Notice::error(why),
@@ -864,6 +878,17 @@ impl Settings {
                     identity_id: key.public.id.clone(),
                 };
                 el.child(secondary(agent_access(key, expired), true))
+                    .when(mine && !expired, |el| {
+                        let fingerprint = key.public.id.clone();
+                        el.child(
+                            Button::new("reconnect", "Copy reconnect prompt")
+                                .quiet()
+                                .text()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    Self::copy_prompt(&this.session, Some(&fingerprint), cx);
+                                })),
+                        )
+                    })
                     .child(self.revoke(
                         command,
                         format!("{} no longer has access.", key.label),

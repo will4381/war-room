@@ -20,8 +20,12 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => return usage(&e),
     };
-    // The output of `watch` is always JSON, so its errors are too.
-    let json = cli.global.json || matches!(cli.command, Some(args::Cmd::Watch(_)));
+    // The streams always print JSON, so their errors do too.
+    let json = cli.global.json
+        || matches!(
+            cli.command,
+            Some(args::Cmd::Watch(_) | args::Cmd::Inbox { wait: true, .. })
+        );
     match commands::run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

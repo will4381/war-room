@@ -540,7 +540,7 @@ impl<S: Store> Cx<'_, S> {
             None => Ok(identity),
         }
     }
-    fn check_target(&self, target: &Target) -> Result<()> {
+    fn check_target(&self, target: &Target, required: Capability) -> Result<()> {
         self.active_member(&target.member_id)?;
         if let Some(id) = &target.identity_id {
             let identity = self.active_identity(id)?;
@@ -549,6 +549,12 @@ impl<S: Store> Cx<'_, S> {
             }
             if !identity.is_active(self.now()) {
                 return Err(DomainError::conflict("identity has expired"));
+            }
+            if identity.kind == ActorKind::Agent && !identity.capabilities.contains(&required) {
+                let permission = format!("{required:?}").to_lowercase();
+                return Err(DomainError::conflict(format!(
+                    "the selected agent needs the {permission} capability"
+                )));
             }
         }
         Ok(())
@@ -1333,7 +1339,7 @@ impl<S: Store> Cx<'_, S> {
             self.check_project(id)?;
         }
         if let Some(target) = &assignee {
-            self.check_target(target)?;
+            self.check_target(target, Capability::Work)?;
         }
         let last = self.store.max_task_number()?;
         limit(last < limits::TASKS_MAX, "tasks")?;
@@ -1393,7 +1399,7 @@ impl<S: Store> Cx<'_, S> {
             "only the creator, current assignee or an admin can assign this task",
         )?;
         if let Some(target) = &assignee {
-            self.check_target(target)?;
+            self.check_target(target, Capability::Work)?;
             if task
                 .claim
                 .as_ref()
@@ -1624,7 +1630,7 @@ impl<S: Store> Cx<'_, S> {
             }
         }
         for target in &requested {
-            self.check_target(target)?;
+            self.check_target(target, Capability::Review)?;
             if !named.insert(target) {
                 return Err(DomainError::conflict(
                     "a review of this revision is already requested from this reviewer",
@@ -1823,7 +1829,7 @@ impl<S: Store> Cx<'_, S> {
         }
         let target = match target {
             Some(target) => {
-                self.check_target(&target)?;
+                self.check_target(&target, Capability::Discuss)?;
                 if target.identity_id.as_deref() == Some(self.actor().principal_id()) {
                     return Err(DomainError::invalid("cannot ask yourself"));
                 }
@@ -1836,7 +1842,8 @@ impl<S: Store> Cx<'_, S> {
                 .flatten()
                 .find(|t| {
                     let addressee = t.identity_id.as_ref().unwrap_or(&t.member_id);
-                    addressee != self.actor().principal_id() && self.check_target(t).is_ok()
+                    addressee != self.actor().principal_id()
+                        && self.check_target(t, Capability::Discuss).is_ok()
                 }),
         };
         task.question_count += 1;

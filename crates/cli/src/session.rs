@@ -17,6 +17,7 @@ pub struct Ctx {
 }
 
 /// Everything needed to open a connection.
+#[derive(Clone)]
 pub struct Place {
     pub workspace_id: Id,
     pub identity: ProfileName,
@@ -225,7 +226,7 @@ pub struct Session {
 impl Session {
     // ponytail: every command reads the member list for names. It is bounded (1,000 keys); if that round
     // trip becomes noticeable, let the server send names with its replies.
-    async fn new(client: Client, place: Place) -> Result<Self> {
+    pub(crate) async fn new(client: Client, place: Place) -> Result<Self> {
         let welcome = client
             .welcome()
             .ok_or_else(|| Error::new(Code::Internal, "no welcome from the server"))?;

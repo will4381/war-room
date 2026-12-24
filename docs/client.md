@@ -44,7 +44,7 @@ cx.spawn(async move |cx| while let Some(update) = updates.next().await { /* cx.u
 | --- | --- | --- |
 | `Once` | one CLI command | nothing: commands and queries only |
 | `Live` (default) | desktop | complete `State`, presence, events |
-| `Watch { since: Option<i64> }` | `war watch` | events and presence. `None` starts at the present |
+| `Watch { since: Option<i64> }` | `war watch` and `war inbox --wait` | events and presence. `None` starts at the present |
 
 `options.start` creates or joins a workspace. Later reconnections always authenticate.
 
@@ -65,7 +65,7 @@ Start::JoinWorkspace { op_id: new_id(), invitation: Box::new(signed), member_nam
 ```rust
 let ack = client.command(Command::ClaimTask { task_id, lease_ms: None }).await?;   // Ack { event, duplicate }
 let ack = client.command_with_id(op_id, command).await?;   // same op_id = same operation, applied once
-let QueryResult::Inbox { items } = client.query(Query::Inbox { include_acked: false, limit: None }).await? else { … };
+let QueryResult::Inbox { items, next, seq, .. } = client.query(Query::Inbox { include_acked: false, limit: None, after: None }).await? else { … };
 client.set_presence(PresenceUpdate { status: PresenceStatus::Working, task_id }).await?;  // repeated on reconnect
 
 client.state()        // Arc<State>, at one sequence. Do not hold it across awaits

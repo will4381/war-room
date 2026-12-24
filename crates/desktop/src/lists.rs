@@ -389,7 +389,7 @@ impl Scene<'_> {
             }
             InboxKind::QuestionAsked => {
                 let body = question.map(|q| excerpt(&q.body, 160)).unwrap_or_default();
-                let tint = if question.is_some_and(|q| q.blocking) {
+                let tint = if item.blocking {
                     color::ACTION
                 } else {
                     color::TEXT

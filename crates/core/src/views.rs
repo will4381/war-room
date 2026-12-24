@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::rules::{Access, authorize};
 use crate::state::{State, Store};
 use crate::types::*;
 
@@ -23,6 +24,15 @@ pub enum InboxKind {
 }
 
 impl InboxKind {
+    fn requires(self) -> Option<Capability> {
+        match self {
+            Self::Assigned => Some(Capability::Work),
+            Self::ReviewRequested => Some(Capability::Review),
+            Self::QuestionAsked => Some(Capability::Discuss),
+            Self::SubmissionReceived | Self::QuestionAnswered | Self::ReviewCompleted => None,
+        }
+    }
+
     /// Notifications leave the inbox when acked; the rest when handled.
     pub fn is_notification(self) -> bool {
         matches!(self, Self::ReviewCompleted | Self::QuestionAnswered)
@@ -46,6 +56,17 @@ pub struct InboxItem {
     pub from: Actor,
     pub at: Millis,
     pub acked: bool,
+    /// Only an unanswered question that currently holds up an open task.
+    #[serde(default)]
+    pub blocking: bool,
+}
+
+impl InboxItem {
+    /// Stable order shared by the desktop, the server and its page cursors.
+    pub fn sort_key(&self) -> (u8, Reverse<Millis>, &str) {
+        let group = 2 * u8::from(!self.blocking) + u8::from(self.acked);
+        (group, Reverse(self.at), &self.id)
+    }
 }
 
 fn item(
@@ -68,13 +89,25 @@ fn item(
         from: from.clone(),
         at,
         acked: false,
+        blocking: false,
     }
+}
+
+// Addressed work can go to any capable agent of the member. Results go back
+// to the principal that initiated the exchange and to its human owner.
+fn follows(actor: &Actor, initiator: &Actor) -> bool {
+    actor.principal_id() == initiator.principal_id()
+        || (actor.is_human() && actor.member_id == initiator.member_id)
 }
 
 fn task_items(t: &Task, actor: &Actor, now: Millis) -> Vec<InboxItem> {
     let mut items = Vec::new();
     let mine = t.assignee.as_ref().is_some_and(|a| a.includes(actor));
-    if mine && matches!(t.status_at(now), TaskStatus::Open | TaskStatus::InProgress) {
+    // Owners keep oversight. Sibling agents can pick up the work once the lease ends.
+    let available = actor.is_human()
+        || t.active_claim(now)
+            .is_none_or(|c| c.holder.principal_id() == actor.principal_id());
+    if mine && available && matches!(t.status_at(now), TaskStatus::Open | TaskStatus::InProgress) {
         let at = t.assigned_at.unwrap_or(t.created_at);
         let from = t.assigned_by.as_ref().unwrap_or(&t.creator);
         items.push(item(
@@ -87,7 +120,7 @@ fn task_items(t: &Task, actor: &Actor, now: Millis) -> Vec<InboxItem> {
         ));
     }
     if let (TaskStatus::InReview, Some(worker), Some(at)) = (t.status, &t.worker, t.submitted_at)
-        && t.creator.as_target().includes(actor)
+        && follows(actor, &t.creator)
         && worker.principal_id() != actor.principal_id()
     {
         let id = format!("submission:{}:{}", t.id, t.latest_version);
@@ -101,6 +134,36 @@ fn task_items(t: &Task, actor: &Actor, now: Millis) -> Vec<InboxItem> {
         ));
     }
     items
+}
+
+/// Only one review per principal and revision. A named slot takes precedence
+/// over an open one, and a held slot takes precedence over every alternative.
+fn review_choices<'a>(
+    reviews: impl Iterator<Item = &'a Review> + Clone,
+    actor: &Actor,
+    now: Millis,
+) -> impl Iterator<Item = &'a Review> {
+    let mut engaged = BTreeSet::new();
+    let mut assigned = BTreeSet::new();
+    for r in reviews.clone() {
+        let reviewer = r
+            .outcome
+            .as_ref()
+            .map(|o| &o.reviewer)
+            .or_else(|| r.active_claim(now).map(|c| &c.holder));
+        if reviewer.is_some_and(|a| a.principal_id() == actor.principal_id()) {
+            engaged.insert(&r.submission_id);
+        }
+        if r.waiting_for(actor, now) {
+            assigned.insert(&r.submission_id);
+        }
+    }
+    reviews.filter(move |r| {
+        r.outcome.is_some()
+            || r.active_claim(now).is_some()
+            || (!engaged.contains(&r.submission_id)
+                && (r.reviewer.is_some() || !assigned.contains(&r.submission_id)))
+    })
 }
 
 fn review_item(r: &Review, t: &Task, actor: &Actor, now: Millis) -> Option<InboxItem> {
@@ -129,8 +192,7 @@ fn review_item(r: &Review, t: &Task, actor: &Actor, now: Millis) -> Option<Inbox
             })
         }
         (ReviewStatus::Completed, Some(outcome)) => {
-            let audience =
-                r.author.as_target().includes(actor) || r.requested_by.as_target().includes(actor);
+            let audience = follows(actor, &r.author) || follows(actor, &r.requested_by);
             (audience && outcome.reviewer.principal_id() != actor.principal_id()).then(|| {
                 let id = format!("outcome:{}", r.id);
                 item(
@@ -156,19 +218,21 @@ fn question_item(q: &Question, t: &Task, actor: &Actor) -> Option<InboxItem> {
             };
             (audience && q.asker.principal_id() != actor.principal_id()).then(|| {
                 let id = format!("question:{}", q.id);
-                item(
+                let mut row = item(
                     id,
                     InboxKind::QuestionAsked,
                     t,
                     &q.id,
                     &q.asker,
                     q.created_at,
-                )
+                );
+                row.blocking = q.blocking && !t.status.is_closed();
+                row
             })
         }
         (QuestionStatus::Answered, Some(answer)) => {
-            let audience = q.asker.as_target().includes(actor)
-                && answer.by.principal_id() != actor.principal_id();
+            let audience =
+                follows(actor, &q.asker) && answer.by.principal_id() != actor.principal_id();
             audience.then(|| {
                 let id = format!("answer:{}", q.id);
                 item(
@@ -185,39 +249,36 @@ fn question_item(q: &Question, t: &Task, actor: &Actor) -> Option<InboxItem> {
     }
 }
 
-/// Everything that needs this actor's attention: unacked first, then newest.
-/// Agents see work addressed to their owner unless it names another agent.
+/// Open blockers first, then other items. Within each group, unseen first and newest first.
 pub fn inbox(state: &State, actor: &Actor, now: Millis, include_acked: bool) -> Vec<InboxItem> {
-    // One independent review per principal and revision: hide the other slots.
-    let reviewed: BTreeSet<&str> = state
-        .reviews
-        .values()
-        .filter(|r| {
-            r.outcome
-                .as_ref()
-                .is_some_and(|o| o.reviewer.principal_id() == actor.principal_id())
-        })
-        .map(|r| r.submission_id.as_str())
-        .collect();
-    let assigned: BTreeSet<&str> = state
-        .reviews
-        .values()
-        .filter(|r| r.waiting_for(actor, now))
-        .map(|r| r.submission_id.as_str())
-        .collect();
+    if actor.is_human() {
+        return inbox_rows(state, actor, now, include_acked, |_| true);
+    }
+    match authorize(state, &actor.identity_id, now) {
+        Ok(access) => access.inbox(state, now, include_acked),
+        Err(_) => vec![],
+    }
+}
+
+impl Access {
+    /// For an already authorized reader, including a Worker processing a single task
+    /// whose partial state has no copy of the workspace directory.
+    pub fn inbox(&self, state: &State, now: Millis, include_acked: bool) -> Vec<InboxItem> {
+        inbox_rows(state, &self.actor, now, include_acked, |cap| self.can(cap))
+    }
+}
+
+fn inbox_rows(
+    state: &State,
+    actor: &Actor,
+    now: Millis,
+    include_acked: bool,
+    can: impl Fn(Capability) -> bool,
+) -> Vec<InboxItem> {
     let task = |id: &str| state.tasks.get(id);
 
     let tasks = state.tasks.values().flat_map(|t| task_items(t, actor, now));
-    let reviews = state
-        .reviews
-        .values()
-        .filter(|r| r.outcome.is_some() || !reviewed.contains(r.submission_id.as_str()))
-        .filter(|r| {
-            r.reviewer.is_some()
-                || r.outcome.is_some()
-                || r.active_claim(now).is_some()
-                || !assigned.contains(r.submission_id.as_str())
-        })
+    let reviews = review_choices(state.reviews.values(), actor, now)
         .filter_map(|r| review_item(r, task(&r.task_id)?, actor, now));
     let questions = state
         .questions
@@ -227,6 +288,7 @@ pub fn inbox(state: &State, actor: &Actor, now: Millis, include_acked: bool) -> 
     let mut items: Vec<_> = tasks
         .chain(reviews)
         .chain(questions)
+        .filter(|item| item.kind.requires().is_none_or(&can))
         .map(|mut item| {
             let key = (actor.principal_id().to_owned(), item.id.clone());
             item.acked = state.inbox_acks.contains_key(&key);
@@ -234,7 +296,7 @@ pub fn inbox(state: &State, actor: &Actor, now: Millis, include_acked: bool) -> 
         })
         .filter(|item| include_acked || !item.acked || !item.kind.is_notification())
         .collect();
-    items.sort_by(|a, b| (a.acked, Reverse(a.at), &a.id).cmp(&(b.acked, Reverse(b.at), &b.id)));
+    items.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     items
 }
 
@@ -256,7 +318,15 @@ pub fn inbox_item(
             .unwrap_or_default(),
         "review" | "outcome" => match store.review(subject)? {
             Some(r) => match store.task(&r.task_id)? {
-                Some(t) => review_item(&r, &t, actor, now).into_iter().collect(),
+                Some(t) => {
+                    if r.status == ReviewStatus::Pending && r.active_claim(now).is_none() {
+                        let slots = store.reviews_for_task(&r.task_id)?;
+                        if !review_choices(slots.iter(), actor, now).any(|slot| slot.id == r.id) {
+                            return Ok(None);
+                        }
+                    }
+                    review_item(&r, &t, actor, now).into_iter().collect()
+                }
                 None => vec![],
             },
             None => vec![],
@@ -270,7 +340,14 @@ pub fn inbox_item(
         },
         _ => vec![],
     };
-    Ok(found.into_iter().find(|item| item.id == item_id))
+    let row = found.into_iter().find(|item| item.id == item_id);
+    if !actor.is_human()
+        && let Some(required) = row.as_ref().and_then(|i| i.kind.requires())
+        && !authorize(store, &actor.identity_id, now)?.can(required)
+    {
+        return Ok(None);
+    }
+    Ok(row)
 }
 
 // ---------------------------------------------------------------- tasks

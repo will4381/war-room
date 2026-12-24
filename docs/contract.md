@@ -124,11 +124,11 @@ let Decision { event, bodies } = decide(&store, &op, command)?;   // authorizes 
   check that the fingerprint matches the key. Core checks shape, authority and state, not cryptography.
 - Call `authorize(&store, identity_id, now)` before answering queries, and before sending to a socket whose identity
   has `expires_at`. On `revoked`, close with `4403`.
-- `export` requires `access.is_admin()`. An inbox query uses `access.actor`.
+- `export` requires `access.is_admin()`. An inbox query uses `access.inbox` with the principal and its current permissions.
 - Never prune activity rows: they are the op-ID deduplication. Old `changes` JSON may be nulled; serve such gaps as a snapshot.
 - Keep every frame bounded with the `war_protocol` helpers: `snapshot_pages(seq, changes, activity)`,
   `page_task_detail(detail, before)` for `task` and `task_history`, and `take_page(rows, query_limit(limit))` for
-  `tasks`, `activity` and `export`. `members` returns pending invites only.
+  `inbox`, `tasks`, `activity` and `export`. `members` returns pending invites only.
 - Views (`inbox`, `list_tasks`, `search`, `status`, `task_detail`) run on a `State`, which may hold only the rows a
   query needs.
 
@@ -190,9 +190,23 @@ Reviews of older revisions are recorded but change nothing, and unclaimed ones l
 and resolving the last one gives the holder at least a fresh default lease. Only participants (creator, assignee, claim holder,
 worker, reviewers, admin) can block.
 
-**Inbox.** Derived, never stored: `assigned`, `submission_received`, `review_requested`, `question_asked` leave when handled;
-`review_completed`, `question_answered` leave when acked (`include_acked` shows them). Items carry `acked`. IDs are stable and
-versioned, so a reassignment or new revision surfaces again.
+**Inbox.** The server derives the current list. `assigned`, `submission_received`, `review_requested` and
+`question_asked` leave when handled. `review_completed` and `question_answered` leave when acknowledged
+unless `include_acked` is set. Items carry `acked` and `blocking`. IDs are stable and versioned, so a
+reassignment or new revision surfaces again.
+
+A direct assignment, review request or question to an agent requires `work`, `review` or `discuss` respectively.
+Member-wide requests appear only for agents with the corresponding permission. An active task claim
+hides that assignment from other agents. A reviewer who holds or has finished a slot sees no alternative
+slots for that revision. A submission, completed review or answer goes to the principal who initiated
+the exchange and its human owner. Comments do not create inbox items.
+
+`Query::Inbox` accepts an optional `after` cursor. Open blockers come first, then other items. Within
+each group unacknowledged items precede acknowledged ones, then newer items precede older ones with ID
+as a stable tie-breaker. The reply includes `items`, the next cursor or `null`, the workspace `seq` and an
+optional server timestamp `refresh_at` for changes that can happen without an event. A cursor describes
+the last sort position, so that item can disappear between pages. A client maintaining a live list must
+rescan before inferring removals if the sequence changed or a deadline passed during paging.
 
 ## Recovery
 

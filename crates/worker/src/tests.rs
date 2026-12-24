@@ -1780,9 +1780,22 @@ fn compare(peer: &mut Peer, full: &State, now: Millis) {
             .ask(Query::Inbox {
                 include_acked,
                 limit,
+                after: None,
             })
             .unwrap();
-        assert_eq!(answer, QueryResult::Inbox { items: expected });
+        let QueryResult::Inbox {
+            items,
+            seq,
+            next,
+            refresh_at,
+        } = answer
+        else {
+            panic!("wrong reply")
+        };
+        assert_eq!(items, expected);
+        assert_eq!(seq, full.seq);
+        assert!(next.is_none());
+        assert!(refresh_at.is_none_or(|at| at > now));
     }
     assert_eq!(
         peer.ask(Query::Status).unwrap(),
@@ -2236,4 +2249,116 @@ fn statements_use_indexes() {
             panic!("reads a whole table: {sql}\n{plan:#?}");
         }
     }
+}
+
+#[test]
+fn inbox_pages_prioritize_blockers_and_continue_after_a_removed_row() {
+    let world = World::new();
+    let mut owner = world.found();
+    let mut other = owner.admit();
+    let task = owner.task("Choose");
+    let question = owner
+        .run(Command::AskQuestion {
+            task_id: task,
+            submission_id: None,
+            target: Some(other.actor().as_target()),
+            blocking: true,
+            body: "Which option?".into(),
+        })
+        .unwrap()
+        .op_id;
+    world.wait(1);
+    let mut assigned = vec![];
+    for name in ["A", "B", "C"] {
+        assigned.push(
+            owner
+                .run(new_task(name, "", Some(other.actor().as_target())))
+                .unwrap()
+                .op_id,
+        );
+    }
+    let page = |after| Query::Inbox {
+        include_acked: false,
+        limit: Some(1),
+        after,
+    };
+    let QueryResult::Inbox {
+        items, next, seq, ..
+    } = other.ask(page(None)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+    assert!(items[0].blocking);
+    assert_eq!(items[0].subject_id, question);
+    assert_eq!(seq, world.db().seq().unwrap());
+    let mut cursor = next.unwrap();
+    other
+        .run(Command::AnswerQuestion {
+            question_id: question,
+            body: "A".into(),
+        })
+        .unwrap();
+    let mut ids = vec![];
+    loop {
+        let QueryResult::Inbox { items, next, .. } = other.ask(page(Some(cursor))).unwrap() else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        ids.push(items[0].task_id.clone());
+        let Some(next) = next else { break };
+        cursor = next;
+        assert!(ids.len() < 3);
+    }
+    assert_eq!(ids, assigned);
+    assert_eq!(
+        other.ask(page(Some("invalid".into()))).unwrap_err().code,
+        ErrorCode::Invalid
+    );
+}
+
+#[test]
+fn the_inbox_rechecks_hidden_assignments_at_lease_expiry() {
+    let world = World::new();
+    let mut owner = world.found();
+    let agent = owner.delegate(None);
+    let mut sibling = world.login(&agent, Sync::Snapshot);
+    let task = owner
+        .run(new_task("Wait", "", Some(owner.actor().as_target())))
+        .unwrap()
+        .op_id;
+    owner.run(claim(&task)).unwrap();
+    let page = || Query::Inbox {
+        include_acked: false,
+        limit: None,
+        after: None,
+    };
+    let QueryResult::Inbox {
+        items,
+        refresh_at,
+        seq,
+        ..
+    } = sibling.ask(page()).unwrap()
+    else {
+        panic!()
+    };
+    assert!(items.is_empty());
+    let at = refresh_at.unwrap();
+    assert_eq!(
+        at,
+        owner.state.tasks[&task].claim.as_ref().unwrap().expires_at
+    );
+    world.wait(at - world.now());
+    let QueryResult::Inbox {
+        items,
+        refresh_at,
+        seq: later,
+        ..
+    } = sibling.ask(page()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(items[0].task_id, task);
+    assert_eq!(seq, later);
+    assert!(refresh_at.is_none());
 }

@@ -151,8 +151,9 @@ impl Peer {
         let query = Query::Inbox {
             include_acked,
             limit: None,
+            after: None,
         };
-        let QueryResult::Inbox { items } = self.query("the inbox", query).await else {
+        let QueryResult::Inbox { items, .. } = self.query("the inbox", query).await else {
             panic!(
                 "{}: an inbox query was answered with something else",
                 self.name

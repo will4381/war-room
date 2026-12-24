@@ -3,14 +3,14 @@
 //! Every answer is bounded, and no more than about one page of records is in memory at a time.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use war_core::{
-    Access, Actor, Change, DomainError, ErrorCode, ExportPage, Id, InboxItem, Millis, Result,
-    SearchHit, SearchKind, State, StatusSummary, Store, Submission, SubmissionBody, Task,
-    TaskDetail, TaskFilter, limits, snippet_around, text_matches,
+    Access, Change, DomainError, ErrorCode, ExportPage, Id, Millis, Result, SearchHit, SearchKind,
+    State, StatusSummary, Store, Submission, SubmissionBody, Task, TaskDetail, TaskFilter, limits,
+    snippet_around, text_matches,
 };
 use war_protocol::{
     PAGE_BYTES, PAGE_RECORDS, Query, QueryResult, page_task_detail, query_limit, take_page,
@@ -159,18 +159,45 @@ const EXPORTS: [(&str, &str); 12] = [
     ("activity", export!("data, NULL", "activity")),
 ];
 
+// A position, independent of whether that particular row is still in the inbox.
+fn inbox_cursor(cursor: &str) -> Result<(u8, Reverse<Millis>, &str)> {
+    let invalid = || DomainError::invalid("invalid inbox cursor");
+    let mut parts = cursor.splitn(3, ':');
+    let group: u8 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
+    let at = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
+    let id = parts.next().ok_or_else(invalid)?;
+    if group > 3
+        || id.len() > limits::ID_MAX + 40
+        || !id.contains(':')
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:".contains(&c))
+    {
+        return Err(invalid());
+    }
+    Ok((group, Reverse(at), id))
+}
+
 impl<S: Sql> Db<S> {
     pub fn query(&self, access: &Access, query: Query, now: Millis) -> Result<QueryResult> {
         Ok(match query {
             Query::Inbox {
                 include_acked,
                 limit,
-            } => {
-                let items = self.inbox(&access.actor, include_acked, now)?;
-                QueryResult::Inbox {
-                    items: take_page(items, query_limit(limit)).0,
-                }
-            }
+                after,
+            } => self.inbox(
+                access,
+                include_acked,
+                now,
+                query_limit(limit),
+                after.as_deref(),
+            )?,
             Query::Status => QueryResult::Status(self.status(now)?),
             Query::Projects { include_archived } => {
                 let mut projects = self.projects()?;
@@ -235,8 +262,23 @@ impl<S: Sql> Db<S> {
 
     /// The same as `war_core::inbox` over the whole workspace. Every item belongs to one task, so core can
     /// derive it task by task.
-    fn inbox(&self, actor: &Actor, include_acked: bool, now: Millis) -> Result<Vec<InboxItem>> {
+    fn inbox(
+        &self,
+        access: &Access,
+        include_acked: bool,
+        now: Millis,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<QueryResult> {
+        let after = after.map(inbox_cursor).transpose()?;
+        let actor = &access.actor;
         let principal = actor.principal_id();
+        let mut refresh_at = if actor.is_human() {
+            None
+        } else {
+            self.identity(&actor.identity_id)?
+                .and_then(|i| i.expires_at)
+        };
         let mut tasks: BTreeSet<Id> = BTreeSet::new();
         for sql in INBOX_WORK {
             for id in self.texts(sql, vec![(&actor.member_id).into()])? {
@@ -251,7 +293,8 @@ impl<S: Sql> Db<S> {
             }
         }
 
-        let mut items = vec![];
+        // Only the first page plus a lookahead row need to stay in memory.
+        let mut items = BTreeMap::new();
         for id in tasks {
             let mut state = State::default();
             for (kind, sql) in [
@@ -263,17 +306,49 @@ impl<S: Sql> Db<S> {
                     state.put(change(kind, &data?)?);
                 }
             }
-            for mut item in war_core::inbox(&state, actor, now, true) {
+            let task_expiry = state
+                .tasks
+                .get(&id)
+                .filter(|t| !t.is_blocked())
+                .and_then(|t| t.active_claim(now))
+                .map(|c| c.expires_at);
+            let review_expiries = state
+                .reviews
+                .values()
+                .filter_map(|r| r.active_claim(now).map(|c| c.expires_at));
+            refresh_at = refresh_at
+                .into_iter()
+                .chain(task_expiry)
+                .chain(review_expiries)
+                .min();
+            for mut item in access.inbox(&state, now, true) {
                 let sql =
                     "SELECT count(*) FROM inbox_state WHERE principal_id = ?1 AND item_id = ?2";
                 item.acked = self.number(sql, vec![principal.into(), (&item.id).into()])? > 0;
-                if include_acked || !item.acked || !item.kind.is_notification() {
-                    items.push(item);
+                if !include_acked && item.acked && item.kind.is_notification() {
+                    continue;
+                }
+                let key = item.sort_key();
+                if after.is_some_and(|cursor| key <= cursor) {
+                    continue;
+                }
+                items.insert((key.0, key.1, key.2.to_owned()), item);
+                if items.len() > limit + 1 {
+                    items.pop_last();
                 }
             }
         }
-        items.sort_by(|a, b| (a.acked, Reverse(a.at), &a.id).cmp(&(b.acked, Reverse(b.at), &b.id)));
-        Ok(items)
+        let (items, more) = take_page(items.into_values(), limit);
+        let next = items.last().filter(|_| more).map(|item| {
+            let (group, Reverse(at), id) = item.sort_key();
+            format!("{group}:{at}:{id}")
+        });
+        Ok(QueryResult::Inbox {
+            items,
+            next,
+            seq: self.seq()?,
+            refresh_at,
+        })
     }
 
     /// The same as `war_core::status` over the whole workspace.

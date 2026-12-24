@@ -78,9 +78,18 @@ pub enum Cmd {
         /// Include acknowledged items
         #[arg(long)]
         all: bool,
-        /// Most items to return
+        /// Most items per page
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+        /// Continue after the previous page's next cursor
+        #[arg(long, value_name = "CURSOR", conflicts_with = "wait")]
+        after: Option<String>,
+        /// Stream the entire current inbox and subsequent changes as JSON lines
+        #[arg(long)]
+        wait: bool,
+        /// With --wait, exit after this many item lines
+        #[arg(long, short = 'n', requires = "wait", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        count: Option<u64>,
         #[command(subcommand)]
         action: Option<InboxCmd>,
     },
@@ -458,8 +467,17 @@ pub enum AgentCmd {
     /// Print instructions to paste into an agent. Does not create keys or grant access
     Prompt {
         /// Agent's own profile, independent of your --profile [default: a fresh name]
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", conflicts_with = "existing")]
         agent_profile: Option<String>,
+        /// Reconnect one of your existing agents by name or fingerprint
+        #[arg(long = "for", value_name = "AGENT")]
+        existing: Option<String>,
+    },
+    /// Open an already approved local agent key and read its inbox without changing defaults
+    Resume {
+        /// Exact fingerprint from the owner's reconnect prompt
+        #[arg(long, value_name = "FINGERPRINT")]
+        id: String,
     },
     /// Print the bundled agent instructions, including task, review and retry examples
     Guide,

@@ -1368,6 +1368,16 @@ fn copy_prompt_and_authorize_the_agents_public_identity() {
     assert!(desk.says("All agent permissions"));
     assert!(!desk.says("Agent authorized. Ask it to check its connection."));
     desk.keep("manage-agent-760");
+    desk.press("Copy reconnect prompt");
+    let reconnect = desk.clipboard();
+    assert!(reconnect.contains("--workspace=demo-workspace-research"));
+    assert!(reconnect.contains("--endpoint='wss://demo.invalid'"));
+    assert!(reconnect.contains(&format!("agent resume --id={}", agent.public().id)));
+    assert!(!reconnect.contains("init --agent"));
+    assert!(!reconnect.contains("Relay"));
+    desk.press("Copy reconnect prompt");
+    assert_eq!(desk.clipboard(), reconnect);
+    assert_eq!(desk.act(|s, _| s.state().seq), before + 1);
     desk.press("Revoke");
     desk.press("Revoke for good");
     desk.act(|session, _| {

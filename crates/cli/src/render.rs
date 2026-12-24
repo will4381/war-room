@@ -64,11 +64,14 @@ pub fn inbox(items: &[InboxItem], people: &People, now: Millis) -> String {
     let rows: Vec<_> = items
         .iter()
         .map(|i| {
-            let kind = if i.acked {
-                format!("{} (acked)", word(i.kind))
+            let mut kind = if i.blocking {
+                "blocking question".into()
             } else {
                 word(i.kind)
             };
+            if i.acked {
+                kind.push_str(" (acked)");
+            }
             vec![
                 format!("#{}", i.task_number),
                 kind,

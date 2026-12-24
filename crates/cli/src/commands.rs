@@ -16,6 +16,8 @@ use war_identity::{
 };
 use war_protocol::{Query, QueryResult};
 
+mod inbox;
+
 /// Far above any real workspace, and still a limit.
 const EXPORT_MAX: usize = 1 << 30;
 
@@ -34,12 +36,24 @@ pub fn run(cli: Cli) -> Result<()> {
         }) => updated(update::run(check).map_err(|e| Error::new(Code::Internal, e))?),
         Some(command) => {
             let ctx = Ctx::new(cli.global)?;
-            tokio::runtime::Builder::new_multi_thread()
+            return tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .map_err(|e| Error::new(Code::Internal, e.to_string()))?
-                .block_on(dispatch(&ctx, command))?
+                .block_on(async {
+                    match command {
+                        Cmd::Watch(args) => watch(&ctx, args).await,
+                        Cmd::Inbox {
+                            wait: true,
+                            all,
+                            count,
+                            limit,
+                            ..
+                        } => inbox::wait(&ctx, all, limit, count).await,
+                        command => dispatch(&ctx, command).await?.print(json),
+                    }
+                });
         }
     };
     out.print(json)
@@ -54,7 +68,6 @@ async fn dispatch(ctx: &Ctx, command: Cmd) -> Result<Out> {
         Cmd::Join(args) => join(ctx, args).await,
         Cmd::Member(action) => member(ctx, action).await,
         Cmd::Agent(action) => agent(ctx, action).await,
-        Cmd::Watch(args) => watch(ctx, args).await,
         Cmd::Doctor => diagnose(ctx).await,
         Cmd::Update { check, .. } => {
             let (client, _) = ctx.sign_in().await?;
@@ -240,21 +253,11 @@ async fn work(ctx: &Ctx, command: Cmd) -> Result<Out> {
         Cmd::Inbox {
             all,
             limit,
+            after,
             action: None,
+            ..
         } => {
-            let QueryResult::Inbox { items } = query(
-                &s,
-                Query::Inbox {
-                    include_acked: all,
-                    limit,
-                },
-            )
-            .await?
-            else {
-                return Err(unexpected());
-            };
-            let human = render::inbox(&items, &s.people, now);
-            return Ok(Out::new(json!({ "items": present(&s, items) }), human));
+            return inbox::show(&s, all, limit, after).await;
         }
         Cmd::Status => {
             let QueryResult::Status(summary) = query(&s, Query::Status).await? else {
@@ -263,11 +266,7 @@ async fn work(ctx: &Ctx, command: Cmd) -> Result<Out> {
             let human = render::status(&s.welcome.workspace, &summary);
             let mut data = json!(summary);
             data["workspace"] = json!(s.welcome.workspace);
-            data["me"] = present(&s, &s.people.me);
-            if s.welcome.identity.kind == ActorKind::Agent {
-                data["me"]["capabilities"] = json!(s.welcome.identity.capabilities);
-                data["me"]["expires_at"] = json!(s.welcome.identity.expires_at);
-            }
+            data["me"] = me(&s);
             return Ok(Out::new(data, human));
         }
         Cmd::Projects { action } => match action.unwrap_or(ProjectCmd::List { all: false }) {
@@ -466,25 +465,22 @@ fn held(s: &Session, claim: Option<&Claim>) -> Option<Id> {
 
 /// There is no query for a single review, but a review that you hold is always in your inbox.
 async fn held_review(s: &Session, review_id: &str) -> Result<Option<Id>> {
-    let limit = Some(limits::QUERY_LIMIT_MAX);
-    let QueryResult::Inbox { items } = query(
-        s,
-        Query::Inbox {
-            include_acked: true,
-            limit,
-        },
-    )
-    .await?
-    else {
-        return Err(unexpected());
+    let mut after = None;
+    let task = loop {
+        let page = inbox::page(&s.client, false, Some(limits::QUERY_LIMIT_MAX), after).await?;
+        if let Some(item) = page
+            .items
+            .into_iter()
+            .find(|i| i.kind == InboxKind::ReviewRequested && i.subject_id == review_id)
+        {
+            break item.task_id;
+        }
+        let Some(next) = page.next else {
+            return Ok(None);
+        };
+        after = Some(next);
     };
-    let Some(item) = items
-        .iter()
-        .find(|i| i.kind == InboxKind::ReviewRequested && i.subject_id == review_id)
-    else {
-        return Ok(None);
-    };
-    let detail = s.whole_task(&item.task_id).await?;
+    let detail = s.whole_task(&task).await?;
     Ok(detail
         .reviews
         .iter()
@@ -1392,10 +1388,117 @@ fn agent_guide() -> Out {
     Out::new(json!({ "guide": guide }), guide)
 }
 
+fn me(s: &Session) -> Value {
+    let mut me = present(s, &s.people.me);
+    if s.welcome.identity.kind == ActorKind::Agent {
+        me["capabilities"] = json!(s.welcome.identity.capabilities);
+        me["expires_at"] = json!(s.welcome.identity.expires_at);
+    }
+    me
+}
+
+/// The local profile can differ from the display name. Never sign a request
+/// until both the local key kind and the approved public fingerprint match.
+async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
+    if !is_fingerprint(id) {
+        return Err(Error::usage("expected the agent's full fingerprint"));
+    }
+    let workspace = ctx
+        .global
+        .workspace
+        .as_deref()
+        .filter(|id| is_valid_op_id(id))
+        .ok_or_else(|| Error::usage("use the --workspace ID from the reconnect prompt"))?;
+    let endpoint = Endpoint::parse(
+        ctx.global
+            .endpoint
+            .as_deref()
+            .ok_or_else(|| Error::usage("use the --endpoint from the reconnect prompt"))?,
+    )?;
+    let store = keys()?;
+    let profiles = match &ctx.global.profile {
+        Some(name) => vec![name.parse()?],
+        None => store.list()?,
+    };
+    for profile in profiles {
+        if profile.as_str() == "default" {
+            continue;
+        }
+        let key = store.load(&profile)?;
+        if key.kind() != ActorKind::Agent || key.public().id != id {
+            continue;
+        }
+        let place = Place {
+            workspace_id: workspace.to_owned(),
+            endpoint,
+            identity: profile,
+        };
+        let client = ctx
+            .connect(&place, key, Start::Authenticate, Mode::Once)
+            .await?;
+        let s = Session::new(client, place).await?;
+        if s.welcome.identity.kind != ActorKind::Agent
+            || s.welcome.identity.public.id != id
+            || s.welcome.workspace.id != workspace
+        {
+            return Err(Error::new(
+                Code::Denied,
+                "this connection is not the requested agent",
+            ));
+        }
+        let mut out = inbox::show(&s, false, None, None).await?;
+        out.data["me"] = me(&s);
+        out.data["profile"] = json!(s.place.identity.as_str());
+        out.data["workspace"] = json!(s.welcome.workspace);
+        out.human = format!(
+            "Connected as {} in {}.\n{}",
+            s.place.identity,
+            line(&s.welcome.workspace.name),
+            out.human
+        );
+        return Ok(out);
+    }
+    Err(Error::new(
+        Code::NotConfigured,
+        "this agent key is unavailable here. Reconnect on the original machine with its agent profile",
+    ))
+}
+
 async fn agent(ctx: &Ctx, action: AgentCmd) -> Result<Out> {
     match action {
         AgentCmd::Guide => Ok(agent_guide()),
-        AgentCmd::Prompt { agent_profile } => {
+        AgentCmd::Resume { id } => resume_agent(ctx, &id).await,
+        AgentCmd::Prompt {
+            existing: Some(agent),
+            ..
+        } => {
+            let s = ctx.session().await?;
+            let key = s.people.agent(&agent)?;
+            if !s.people.me.is_human()
+                || s.people.me.member_id != key.member_id
+                || !key.is_active(s.now())
+            {
+                return Err(Error::new(
+                    Code::Denied,
+                    "choose an active agent that belongs to you",
+                ));
+            }
+            let prompt = war_client::AgentPrompt::reconnect(
+                &s.place.workspace_id,
+                &s.place.endpoint,
+                &key.public.id,
+            )
+            .map_err(Error::usage)?;
+            let data = json!({
+                "workspace_id": s.place.workspace_id, "endpoint": s.place.endpoint,
+                "fingerprint": key.public.id, "prompt": prompt,
+            });
+            Ok(Out::new(data, prompt))
+        }
+        AgentCmd::Prompt {
+            agent_profile,
+            existing: None,
+        } => {
             let place = ctx.place()?;
             let prompt = war_client::AgentPrompt::new(
                 &place.workspace_id,
@@ -1522,7 +1625,7 @@ fn delegate(s: &Session, identity: PublicIdentity, label: String, grant: Grant) 
 
 // ---------------------------------------------------------------- live and diagnostics
 
-async fn watch(ctx: &Ctx, args: Watch) -> Result<Out> {
+async fn watch(ctx: &Ctx, args: Watch) -> Result<()> {
     let kinds: Vec<ActivityKind> = args
         .kind
         .iter()
@@ -1588,7 +1691,7 @@ async fn watch(ctx: &Ctx, args: Watch) -> Result<Out> {
         print(&(json_line(&row) + "\n"))?;
         if left == Some(0) {
             client.close().await;
-            std::process::exit(0);
+            return Ok(());
         }
     }
     Err(war_client::Error::Closed.into())
