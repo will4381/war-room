@@ -32,7 +32,7 @@ until then. A CLI update also takes effect in the desktop on the next launch.
 - `install.sh --local` accepts a locally built macOS app pending notarization. It verifies the release and code
   signatures and refuses quarantined downloads. Use a notarized release for other Macs.
 - `--skills ~/.claude/skills` links the War Room skill for agents. `--prefix` and `--apps` change the locations.
-- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`. The 0.1.1 Linux builds require glibc 2.39 or newer.
+- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`. The 0.1.2 Linux builds require glibc 2.39 or newer.
 - If macOS blocks `war update`, allow the terminal in System Settings > Privacy & Security > App Management.
 
 ## Files

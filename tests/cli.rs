@@ -246,3 +246,69 @@ fn two_people_and_an_agent_finish_a_task_from_the_command_line() {
     bot_fails(&["status"], 4, "revoked");
     assert_eq!(alex.ok(&["status"])["done"], 1);
 }
+
+/// Follow the commands actually emitted by both Settings and the CLI. No saved
+/// workspace, owner key, or manual selection is required on the agent's side.
+#[test]
+#[ignore = "needs a local Worker: scripts/test-live.sh"]
+fn copied_agent_prompt_sets_up_a_separate_profile_without_switching() {
+    let owner = Machine::new("Owner");
+    let remote = Machine::new("Agent");
+    owner.ok(&["init"]);
+    owner.ok(&["workspace", "create", "Studio", "--as", "Owner"]);
+    let workspace = owner.ok(&["workspace", "list"]);
+    let id = text(&workspace["workspaces"][0], "workspace_id");
+    for machine in [&remote, &owner] {
+        let before = machine.ok(&["workspace", "list"]);
+        let generated = owner.ok(&["agent", "prompt"]);
+        assert_eq!(generated["workspace_id"], id);
+        let profile = text(&generated, "profile");
+        let mut cmds = text(&generated, "prompt").lines().filter_map(|line| {
+            // Machine already supplies --json. Strip the literal POSIX quotes around the origin.
+            line.strip_prefix("war --json ")
+                .map(|args| args.replace('\'', ""))
+        });
+        let (init, status, inbox) = (
+            cmds.next().unwrap(),
+            cmds.next().unwrap(),
+            cmds.next().unwrap(),
+        );
+        assert!(cmds.next().is_none());
+        fn args(i: &str) -> Vec<&str> {
+            i.split_ascii_whitespace().collect()
+        }
+        let key = machine.ok(&args(&init));
+        assert_eq!(key["kind"], "agent");
+        assert_eq!(key["created"], true);
+        assert_eq!(key["profile"], profile);
+        let again = machine.ok(&args(&init));
+        assert_eq!(again["created"], false);
+        assert_eq!(again["fingerprint"], key["fingerprint"]);
+        machine.fails(&args(&status), 4, None);
+
+        owner.ok(&[
+            "agent",
+            "delegate",
+            text(&key, "public_identity"),
+            "--name",
+            profile,
+            "--can",
+            "review",
+            "--expires",
+            "1d",
+        ]);
+        let report = machine.ok(&args(&status));
+        assert_eq!(report["workspace"]["id"], id);
+        assert_eq!(report["me"]["kind"], "agent");
+        assert_eq!(report["me"]["identity_id"], key["fingerprint"]);
+        assert_eq!(report["me"]["capabilities"], serde_json::json!(["review"]));
+        assert!(report["me"]["expires_at"].is_number());
+        assert!(machine.ok(&args(&inbox))["items"].is_array());
+        assert_eq!(machine.ok(&["workspace", "list"]), before);
+
+        owner.ok(&["agent", "revoke", profile]);
+        machine.fails(&args(&status), 4, Some("revoked"));
+        assert_eq!(owner.ok(&["status"])["me"]["kind"], "human");
+        assert_eq!(owner.ok(&["workspace", "list"]), workspace);
+    }
+}

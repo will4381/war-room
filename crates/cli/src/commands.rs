@@ -26,6 +26,7 @@ pub fn run(cli: Cli) -> Result<()> {
             let app = launch::desktop()?;
             Out::new(json!({ "launched": app }), "")
         }
+        Some(Cmd::Agent(AgentCmd::Guide)) => agent_guide(),
         // Blocking, and independent of any configuration, so that a broken setup can still be updated.
         Some(Cmd::Update {
             check,
@@ -263,6 +264,10 @@ async fn work(ctx: &Ctx, command: Cmd) -> Result<Out> {
             let mut data = json!(summary);
             data["workspace"] = json!(s.welcome.workspace);
             data["me"] = present(&s, &s.people.me);
+            if s.welcome.identity.kind == ActorKind::Agent {
+                data["me"]["capabilities"] = json!(s.welcome.identity.capabilities);
+                data["me"]["expires_at"] = json!(s.welcome.identity.expires_at);
+            }
             return Ok(Out::new(data, human));
         }
         Cmd::Projects { action } => match action.unwrap_or(ProjectCmd::List { all: false }) {
@@ -1382,8 +1387,33 @@ async fn member(ctx: &Ctx, action: MemberCmd) -> Result<Out> {
     change(ctx, &s, command).await
 }
 
+fn agent_guide() -> Out {
+    let guide = include_str!("../../../skills/war-room/SKILL.md");
+    Out::new(json!({ "guide": guide }), guide)
+}
+
 async fn agent(ctx: &Ctx, action: AgentCmd) -> Result<Out> {
     match action {
+        AgentCmd::Guide => Ok(agent_guide()),
+        AgentCmd::Prompt { agent_profile } => {
+            let place = ctx.place()?;
+            let prompt = war_client::AgentPrompt::new(
+                &place.workspace_id,
+                &place.endpoint,
+                agent_profile.as_deref(),
+            )
+            .map_err(Error::usage)?;
+            if prompt.profile == place.identity.as_str() {
+                return Err(Error::usage("choose a separate profile for the agent"));
+            }
+            let data = json!({
+                "workspace_id": place.workspace_id,
+                "endpoint": place.endpoint,
+                "profile": prompt.profile,
+                "prompt": prompt.text,
+            });
+            Ok(Out::new(data, prompt.text))
+        }
         AgentCmd::Create { name, grant } => {
             let profile: ProfileName = name.parse()?;
             let s = ctx.session().await?;

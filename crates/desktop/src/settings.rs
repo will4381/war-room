@@ -1,28 +1,27 @@
 //! One scrolling Settings page. Palette shortcuts jump directly to a section.
 
 use gpui::{
-    ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Pixels,
-    ScrollAnchor, ScrollHandle, SharedString, Stateful, Task, Window, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
+    FontWeight, Pixels, ScrollHandle, SharedString, Stateful, Task, Window, div, prelude::*, px,
 };
-use war_client::{Endpoint, new_id};
+use war_client::{AgentPrompt, Endpoint, new_id};
 use war_core::{
-    ActorKind, Capability, Change, Command, Id, Identity, Invitation, Invite, Member, Millis, Role,
-    State, Target, authorize,
+    ActorKind, Capability, Command, Id, Identity, Invitation, Invite, Member, Millis, Role, State,
+    Target, authorize,
 };
 use war_identity::{
     decode_identity, encode_identity, encode_invitation, recovery::MIN_PASSWORD_CHARS,
 };
 use war_ui::{
-    Button, Icon, Type, checkbox, color, field, icon,
+    Button, Icon, IconButton, Type, checkbox, color, field,
     orb::{Orb, OrbSize, orb},
-    text_tab,
 };
 
 use crate::{
     input::{Input, InputEvent},
     layout_probe::LayoutProbe,
-    look::{GLYPH, column, one_line},
-    portraits::{Face, MEDIUM, SMALL},
+    look::{column, one_line},
+    portraits::{Face, MEDIUM},
     session::{Notice, Session, sentence},
     time, updates,
 };
@@ -36,7 +35,7 @@ pub enum Section {
     Preferences,
     Workspace,
     Members,
-    Keys,
+    Agents,
 }
 
 impl Section {
@@ -45,19 +44,29 @@ impl Section {
         (Self::Preferences, "Preferences"),
         (Self::Workspace, "Workspace"),
         (Self::Members, "Members"),
-        (Self::Keys, "Agents and devices"),
+        (Self::Agents, "Agents"),
     ];
 }
 
-/// The one form that is open. Forms unfold below the line that they belong to.
+/// A form edits a single row in place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Name,
     Recovery,
-    Device,
     Agent,
     Invite,
     WorkspaceName,
+}
+
+impl Kind {
+    fn section(self) -> Section {
+        match self {
+            Self::Name | Self::Recovery => Section::Account,
+            Self::WorkspaceName => Section::Workspace,
+            Self::Agent => Section::Agents,
+            Self::Invite => Section::Members,
+        }
+    }
 }
 
 struct Form {
@@ -74,12 +83,11 @@ pub struct Settings {
     session: Entity<Session>,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    form_anchor: ScrollAnchor,
     form: Option<Form>,
     /// The button that waits for a second click.
     asked: Option<SharedString>,
-    /// The latest invitation, to send to its recipient.
-    invitation: Option<SharedString>,
+    /// At most one person, agent or invitation shows its management actions.
+    managing: Option<SharedString>,
 }
 
 impl Settings {
@@ -87,21 +95,20 @@ impl Settings {
         cx.observe_in(&session, window, |_, _, _, cx| cx.notify())
             .detach();
         let scroll = ScrollHandle::new();
-        let form_anchor = ScrollAnchor::for_handle(scroll.clone());
         Self {
             session,
             focus: cx.focus_handle(),
             scroll,
-            form_anchor,
             form: None,
             asked: None,
-            invitation: None,
+            managing: None,
         }
     }
 
     pub fn turn_to(&mut self, section: Section, cx: &mut Context<Self>) {
         // The title is child zero. Opening another section preserves an unfinished form.
         self.asked = None;
+        self.managing = None;
         self.scroll.scroll_to_top_of_item(1 + section as usize);
         cx.notify();
     }
@@ -119,22 +126,30 @@ impl Settings {
     pub fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.turn_to(Section::Members, cx);
         let session = self.session.read(cx);
-        if session
-            .state()
-            .members
-            .get(&session.me().member_id)
-            .is_some_and(|m| m.role == Role::Admin)
-        {
+        if is_admin(session, &session.state()) {
             self.open(Kind::Invite, window, cx);
+        } else {
+            self.session.update(cx, |session, cx| {
+                session.set_notice(Some(Notice::info("Only an admin can invite people.")), cx);
+            });
         }
     }
 
     pub fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.turn_to(Section::Keys, cx);
+        self.turn_to(Section::Agents, cx);
         self.open(Kind::Agent, window, cx);
     }
 
     fn open(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &self.form {
+            if form.sending.is_some() {
+                return;
+            }
+            if form.kind == kind {
+                window.focus(&form.fields[0].1.focus_handle(cx), cx);
+                return;
+            }
+        }
         let session = self.session.read(cx);
         let state = session.state();
         let member = state.members.get(&session.me().member_id);
@@ -144,22 +159,15 @@ impl Settings {
             .as_ref()
             .map(|w| w.name.clone())
             .unwrap_or_default();
-        let code = |label| (label, "warid1.ed25519.…", String::new());
+        let code = ("Public identity", "Paste public identity", String::new());
         let fields = match kind {
             Kind::Name => vec![("Your name", "Name", own_name)],
             Kind::WorkspaceName => vec![("Workspace name", "Name", workspace)],
-            Kind::Device => vec![
-                code("Identity, from “Send this” on that device"),
-                ("Device name", "For example Studio Mac", String::new()),
-            ],
-            Kind::Agent => vec![
-                code("Identity, from war identity init --agent"),
-                ("Agent name", "For example scout", String::new()),
-            ],
-            Kind::Invite => vec![code("Identity, from “Send this” on their device")],
+            Kind::Agent => vec![code, ("Agent name", "Agent name", String::new())],
+            Kind::Invite => vec![code],
             Kind::Recovery => vec![
-                ("Password", "At least 12 characters", String::new()),
-                ("Password again", "", String::new()),
+                ("Password", "Password (12+ chars)", String::new()),
+                ("Password again", "Repeat password", String::new()),
             ],
         };
         let fields: Vec<_> = fields
@@ -180,6 +188,7 @@ impl Settings {
             .collect();
         window.focus(&fields[0].1.focus_handle(cx), cx);
         self.asked = None;
+        self.managing = None;
         self.form = Some(Form {
             kind,
             fields,
@@ -189,7 +198,9 @@ impl Settings {
             sending: None,
         });
         cx.notify();
-        self.form_anchor.scroll_to(window, cx);
+        // The field, heading and validation message belong together. In a long list
+        // the form comes first, so the heading remains in view here too.
+        self.scroll.scroll_to_item(1 + kind.section() as usize);
     }
 
     fn on_input(
@@ -219,8 +230,10 @@ impl Settings {
                 }
             }
             InputEvent::Escape => {
-                self.form = None;
-                window.focus(&self.focus, cx);
+                if form.sending.is_none() {
+                    self.form = None;
+                    window.focus(&self.focus, cx);
+                }
             }
         }
         cx.notify();
@@ -255,11 +268,6 @@ impl Settings {
                 name: text(0)?,
             },
             Kind::WorkspaceName => Command::RenameWorkspace { name: text(0)? },
-            Kind::Device => Command::AuthorizeDevice {
-                member_id,
-                identity: identity()?,
-                label: text(1)?,
-            },
             Kind::Agent => Command::AuthorizeAgent {
                 identity: identity()?,
                 label: text(1)?,
@@ -274,17 +282,15 @@ impl Settings {
                     .as_ref()
                     .ok_or("The workspace is not loaded yet.")?;
                 let key = session.identity().ok_or("This device has no key.")?;
-                let endpoint = session.endpoint().map(Endpoint::to_string);
-                // The demo has no server, so its invitations lead nowhere.
-                #[cfg(feature = "demo")]
-                let endpoint =
-                    endpoint.or_else(|| session.demo().map(|_| "wss://demo.invalid".into()));
+                let endpoint = server(session);
                 let now = session.now();
                 let signed = key.sign_invitation(Invitation {
                     id: op_id.clone(),
                     workspace_id: workspace.id.clone(),
                     workspace_name: workspace.name.clone(),
-                    endpoint: endpoint.ok_or("The workspace has no server yet.")?,
+                    endpoint: endpoint
+                        .ok_or("The workspace has no server yet.")?
+                        .to_string(),
                     inviter: key.public().clone(),
                     recipient_id: recipient.id,
                     role: if form.admin {
@@ -329,26 +335,16 @@ impl Settings {
         let sending = cx.spawn(async move |this, cx| {
             let result = answer.await;
             this.update(cx, |this, cx| {
-                let ack = match result {
-                    Ok(ack) => ack,
-                    Err(error) => {
-                        let why = this.session.read(cx).explain(&error);
-                        return this.refuse(why, cx);
-                    }
-                };
-                // Only what the server registered is worth sending to anyone.
-                let invite = ack.event.changes.iter().find_map(|change| match change {
-                    Change::Invite(invite) => Some(encode_invitation(&invite.signed)),
-                    _ => None,
-                });
+                if let Err(error) = result {
+                    let why = this.session.read(cx).explain(&error);
+                    return this.refuse(why, cx);
+                }
                 let kind = this.form.take().map(|form| form.kind);
                 let said = match kind {
-                    Some(Kind::Device) => "Authorized. On that device, join with the workspace ID.",
-                    Some(Kind::Agent) => "Authorized. It can work in this workspace now.",
-                    Some(Kind::Invite) => "Invitation created. Copy it, and send it.",
+                    Some(Kind::Agent) => "Agent authorized. Ask it to check its connection.",
+                    Some(Kind::Invite) => "Invitation ready to copy.",
                     _ => "Saved.",
                 };
-                this.invitation = invite.map(Into::into).or(this.invitation.take());
                 this.session.update(cx, |session, cx| {
                     session.set_notice(Some(Notice::info(said)), cx)
                 });
@@ -450,6 +446,7 @@ impl Settings {
         button.text().on_click(cx.listener(move |this, _, _, cx| {
             if asked {
                 this.asked = None;
+                this.managing = None;
                 this.session.update(cx, |session, cx| run(session, cx));
             } else {
                 this.asked = Some(id.clone());
@@ -502,45 +499,56 @@ impl Settings {
             .on_click(cx.listener(move |this, _, window, cx| this.open(kind, window, cx)))
     }
 
-    /// The form of this kind, if it is open.
-    fn form(
-        &self,
-        kind: Kind,
-        explanation: &'static str,
-        cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    /// Generate at click time so that two agents on the same machine get different profiles.
+    pub fn copy_agent_prompt(session: &Entity<Session>, cx: &mut App) {
+        let result = {
+            let session = session.read(cx);
+            let state = session.state();
+            match (&state.workspace, server(session)) {
+                (Some(workspace), Some(endpoint)) if session.me().is_human() => {
+                    AgentPrompt::new(&workspace.id, &endpoint, None)
+                }
+                _ => Err("Open a workspace as a person to set up an agent.".to_owned()),
+            }
+        };
+        let notice = match result {
+            Ok(prompt) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt.text));
+                Notice::info("Prompt copied. Paste it into your agent’s chat.")
+            }
+            Err(why) => Notice::error(why),
+        };
+        session.update(cx, |session, cx| session.set_notice(Some(notice), cx));
+    }
+
+    fn editing(&self, kind: Kind) -> bool {
+        self.form.as_ref().is_some_and(|f| f.kind == kind)
+    }
+
+    /// Place controls in the same space as the value. Errors and permission
+    /// information use the available space in this section's heading.
+    fn form(&self, kind: Kind, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let form = self.form.as_ref().filter(|form| form.kind == kind)?;
-        let label = match kind {
-            Kind::Name | Kind::WorkspaceName => "Save",
-            Kind::Recovery => "Save to a file",
-            Kind::Device | Kind::Agent => "Authorize",
-            Kind::Invite => "Create invitation",
+        let (title, label) = match kind {
+            Kind::Name | Kind::WorkspaceName => (Some("Name"), "Save"),
+            Kind::Recovery => (Some("Recovery"), "Save file"),
+            Kind::Agent => (None, "Authorize"),
+            Kind::Invite => (None, "Create invitation"),
         };
         let sending = form.sending.is_some();
-        let fields = form.fields.iter().map(|(label, input)| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().type_label().text_color(color::MUTED).child(*label))
-                .child(field().child(input.clone()))
-        });
+        let row = title.map_or_else(setting_row, line);
         Some(
-            div()
-                .id("settings-form")
-                .anchor_scroll(Some(self.form_anchor.clone()))
-                .pl(px(LABEL))
-                .pt(px(4.))
-                .pb(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(one_line("explanation", explanation).text_color(color::MUTED))
-                .children(fields)
+            row.id("settings-form")
+                .layout_probe("settings-form")
+                .children(
+                    form.fields
+                        .iter()
+                        .map(|(_, input)| field().flex_1().child(input.clone())),
+                )
                 .when(kind == Kind::Invite, |el| {
                     el.child(
-                        checkbox("admin", form.admin, "Admin: can invite and remove people")
-                            .ml(CHECKBOX_INSET)
+                        checkbox("admin", form.admin, "Admin")
+                            .tooltip(war_ui::tooltip("Admins can invite and remove people."))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = &mut this.form {
                                     form.admin = !form.admin;
@@ -549,37 +557,130 @@ impl Settings {
                             })),
                     )
                 })
-                .children(form.error.clone().map(|why| {
-                    div()
-                        .id("error")
-                        .role(gpui::Role::Alert)
-                        .aria_label(why.clone())
-                        .text_color(color::ACTION)
-                        .child(why)
-                }))
+                .when(sending, |el| {
+                    el.child(orb("saving", Orb::Working, OrbSize::Inline))
+                })
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Button::new("send", label)
-                                .text()
-                                .disabled(sending)
-                                .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
-                        )
-                        .child(Button::new("cancel", "Cancel").quiet().text().on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.form = None;
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .when(sending, |el| {
-                            el.child(orb("saving", Orb::Working, OrbSize::Inline))
-                        }),
+                    Button::new("cancel", "Cancel")
+                        .quiet()
+                        .text()
+                        .disabled(sending)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.form = None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("send", label)
+                        .text()
+                        .disabled(sending)
+                        .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                 ),
         )
+    }
+
+    fn editable(&self, kind: Kind, row: Div, cx: &Context<Self>) -> AnyElement {
+        self.form(kind, cx)
+            .map_or_else(|| row.into_any_element(), IntoElement::into_any_element)
+    }
+
+    /// The heading holds the shared actions once, outside the list.
+    fn heading(
+        &self,
+        section: Section,
+        title: &'static str,
+        state: &State,
+        cx: &Context<Self>,
+    ) -> Div {
+        let session = self.session.read(cx);
+        let admin = is_admin(session, state);
+        let form = self.form.as_ref().filter(|f| f.kind.section() == section);
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .mb(px(8.))
+            .child(
+                div()
+                    .layout_probe(title)
+                    .id("heading")
+                    .role(gpui::Role::Heading)
+                    .aria_label(title)
+                    .type_title()
+                    .flex_none()
+                    .child(title),
+            )
+            .child(div().flex_1());
+        if let Some(form) = form {
+            if let Some(why) = &form.error {
+                return head.child(
+                    one_line("error", why.clone())
+                        .role(gpui::Role::Alert)
+                        .aria_label(why.clone())
+                        .text_color(color::ACTION),
+                );
+            }
+            let help = match form.kind {
+                Kind::Name => "Your name in this workspace",
+                Kind::WorkspaceName => "Changes the name for everyone",
+                Kind::Recovery => {
+                    "Store the file and password separately. The password can’t be reset."
+                }
+                Kind::Invite => "Use the identity from Join. The invitation lasts seven days.",
+                Kind::Agent => "Can create, work, review and discuss until you revoke access.",
+            };
+            return head.child(one_line("help", help).text_color(color::MUTED));
+        }
+        match section {
+            Section::Members if admin => head.child(self.open_button(Kind::Invite, "Invite", cx)),
+            Section::Agents if session.me().is_human() => head
+                .child(
+                    Button::new("agent-prompt", "Copy agent prompt")
+                        .quiet()
+                        .text()
+                        .on_click(
+                            cx.listener(|this, _, _, cx| {
+                                Self::copy_agent_prompt(&this.session, cx)
+                            }),
+                        ),
+                )
+                .child(self.open_button(Kind::Agent, "Add agent", cx)),
+            _ => head,
+        }
+    }
+
+    fn collapse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.managing = None;
+        self.asked = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Management replaces the secondary label in just the selected row.
+    fn manage(&self, id: SharedString, name: &str, cx: &Context<Self>) -> AnyElement {
+        if self.managing.as_ref() == Some(&id) {
+            Button::new("cancel-action", "Cancel")
+                .quiet()
+                .text()
+                .on_click(cx.listener(|this, _, window, cx| this.collapse(window, cx)))
+                .into_any_element()
+        } else {
+            IconButton::new("manage", Icon::MoreHorizontal, format!("Manage {name}"))
+                .plain()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.managing = Some(id.clone());
+                    this.asked = None;
+                    // A previous success message can cover the last row on a short screen.
+                    if this.session.read(cx).notice().is_some_and(|n| !n.failed) {
+                        this.session.update(cx, |s, cx| s.set_notice(None, cx));
+                    }
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        }
     }
 
     // ------------------------------------------------------------ sections
@@ -595,12 +696,15 @@ impl Settings {
         let identity = session.identity().map(|key| encode_identity(key.public()));
         div()
             .child(
-                line("Name")
-                    .child(Face::actor(me).profile(session, &name, MEDIUM).mr(px(4.)))
-                    .child(value(name))
-                    .child(self.open_button(Kind::Name, "Rename", cx)),
+                self.editable(
+                    Kind::Name,
+                    line("Name")
+                        .child(Face::actor(me).profile(session, &name, MEDIUM).mr(px(4.)))
+                        .child(value(name))
+                        .child(self.open_button(Kind::Name, "Rename", cx)),
+                    cx,
+                ),
             )
-            .children(self.form(Kind::Name, "Everyone in this workspace sees it.", cx))
             .child(
                 line("Identity")
                     .child(value(me.identity_id.clone()))
@@ -609,115 +713,14 @@ impl Settings {
                     ),
             )
             .child(
-                line("Recovery")
-                    .child(
-                        value("Your key exists only in the Keychain of this Mac")
-                            .text_color(color::MUTED),
-                    )
-                    .child(self.open_button(Kind::Recovery, "Save recovery file", cx)),
+                self.editable(
+                    Kind::Recovery,
+                    line("Recovery")
+                        .child(value("Encrypted backup").text_color(color::MUTED))
+                        .child(self.open_button(Kind::Recovery, "Save recovery file", cx)),
+                    cx,
+                ),
             )
-            .children(self.form(
-                Kind::Recovery,
-                "Keep the file and the password apart. Nobody can reset the password.",
-                cx,
-            ))
-    }
-
-    fn keys(&self, state: &State, cx: &Context<Self>) -> Div {
-        let me = &self.session.read(cx).me().member_id;
-        let mut keys: Vec<_> = state
-            .identities
-            .values()
-            .filter(|i| i.member_id == *me && i.revoked_at.is_none())
-            .collect();
-        keys.sort_by_key(|i| i.created_at);
-        let (agents, devices): (Vec<_>, Vec<_>) =
-            keys.into_iter().partition(|i| i.kind == ActorKind::Agent);
-        div()
-            .child(
-                line("Agents")
-                    .child(
-                        value("They act for you, each with its own key").text_color(color::MUTED),
-                    )
-                    .child(self.open_button(Kind::Agent, "Add an agent", cx)),
-            )
-            .children(self.form(
-                Kind::Agent,
-                "It can create, do and review tasks for you, but not manage people.",
-                cx,
-            ))
-            .children(agents.into_iter().map(|key| self.key(state, key, cx)))
-            .child(
-                line("Devices")
-                    .child(
-                        value("Your Macs and terminals, each with its own key")
-                            .text_color(color::MUTED),
-                    )
-                    .child(self.open_button(Kind::Device, "Add a device", cx)),
-            )
-            .children(self.form(
-                Kind::Device,
-                "On the other device, open War Room, choose Join, and copy its identity.",
-                cx,
-            ))
-            .children(devices.into_iter().map(|key| self.key(state, key, cx)))
-    }
-
-    /// One device or agent.
-    fn key(&self, state: &State, key: &Identity, cx: &Context<Self>) -> Div {
-        let session = self.session.read(cx);
-        let agent = key.kind == ActorKind::Agent;
-        let this_one = key.public.id == session.me().identity_id;
-        let what = match agent {
-            _ if this_one => "This Mac",
-            true => "Agent",
-            false => "Device",
-        };
-        let mut facts = vec![format!("{what} since {}", time::short(key.created_at))];
-        if let Some(at) = key.expires_at {
-            let word = if at > session.now() {
-                "until"
-            } else {
-                "expired"
-            };
-            facts.push(format!("{word} {}", time::short(at)));
-        }
-        let command = Command::RevokeIdentity {
-            identity_id: key.public.id.clone(),
-        };
-        let may = !this_one && session.check(state, command.clone()).is_ok();
-        // A device is only a key of its person, so it has no face.
-        let mark = if agent {
-            Face::actor(&key.actor())
-                .profile(session, &key.label, SMALL)
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .w(px(SMALL))
-                .child(icon(Icon::Laptop, color::MUTED).size(GLYPH))
-                .into_any_element()
-        };
-        entry()
-            .child(mark)
-            .child(one_line(
-                SharedString::from(format!("label-{}", key.public.id)),
-                key.label.clone(),
-            ))
-            // Never cut: a long label gives way.
-            .child(
-                div()
-                    .flex_grow(1.)
-                    .flex_shrink_0()
-                    .type_label()
-                    .text_color(color::FAINT)
-                    .child(facts.join(", ")),
-            )
-            .when(may, |el| {
-                el.child(self.revoke(command, format!("{} is revoked.", key.label), "Revoke", cx))
-            })
     }
 
     fn members(&self, state: &State, cx: &Context<Self>) -> Div {
@@ -728,124 +731,154 @@ impl Settings {
             .values()
             .filter(|m| m.revoked_at.is_none())
             .collect();
-        members.sort_by_cached_key(|m| (m.id != *me, m.name.to_lowercase()));
-        let now = session.now();
+        members.sort_by_cached_key(|m| (m.id != *me, m.name.to_lowercase(), &m.id));
+        let admin = is_admin(session, state);
+        let may_demote = members.iter().filter(|m| m.role == Role::Admin).count() > 1;
         let mut invites: Vec<_> = state
             .invites
             .values()
-            .filter(|i| i.is_pending(now))
+            .filter(|i| admin && i.is_pending(session.now()))
             .collect();
-        let usable = invites
-            .iter()
-            .filter(|i| signer_may_invite(state, i, now))
-            .count();
         invites.sort_by_key(|i| std::cmp::Reverse(i.created_at));
-        let admin = state.members.get(me).is_some_and(|m| m.role == Role::Admin);
         div()
-            .child(
-                line("Invitations")
-                    .child(
-                        value(match (admin, usable) {
-                            (false, _) => "Only an admin can invite people".to_owned(),
-                            (true, 0) => "None pending".to_owned(),
-                            (true, n) => format!("{n} pending"),
-                        })
-                        .text_color(color::MUTED),
-                    )
-                    .when(admin, |el| {
-                        el.child(self.open_button(Kind::Invite, "Invite someone", cx))
-                    }),
-            )
-            .children(self.form(
-                Kind::Invite,
-                "They find their identity under Join. An invitation works once, for seven days.",
-                cx,
-            ))
-            .children(self.invitation.clone().map(|code| {
-                entry()
-                    .child(value("New invitation, ready to send"))
-                    .child(self.copy("copy-new", "Copy invitation", code.to_string(), cx))
+            .children(self.form(Kind::Invite, cx))
+            .children(invites.into_iter().enumerate().map(|(index, invite)| {
+                self.invite_row(state, invite, cx)
+                    .when(index == 0, |row| row.layout_probe("pending-invitation"))
             }))
-            .children(
-                invites
-                    .into_iter()
-                    .map(|invite| self.invite_row(state, invite, cx)),
-            )
-            .children(
-                members
-                    .into_iter()
-                    .map(|member| self.member(state, member, cx)),
-            )
+            .children(members.into_iter().map(|member| {
+                let may_manage = admin && (member.id != *me || may_demote);
+                self.member(state, member, may_manage, cx)
+            }))
     }
 
-    fn member(&self, state: &State, member: &Member, cx: &Context<Self>) -> Div {
+    fn member(
+        &self,
+        state: &State,
+        member: &Member,
+        may_manage: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let session = self.session.read(cx);
         let mine = member.id == session.me().member_id;
         let (role, other, change) = match member.role {
             Role::Admin => ("Admin", Role::Member, "Make member"),
             Role::Member => ("Member", Role::Admin, "Make admin"),
         };
-        let set_role = Command::SetMemberRole {
-            member_id: member.id.clone(),
-            role: other,
-        };
-        let remove = Command::RevokeMember {
-            member_id: member.id.clone(),
-        };
-        let may_set = session.check(state, set_role.clone()).is_ok();
-        let may_remove = !mine && session.check(state, remove.clone()).is_ok();
-        let keys = state
-            .identities
-            .values()
-            .filter(|i| i.member_id == member.id && i.revoked_at.is_none());
-        let mut keys: Vec<_> = keys.filter(|_| !mine).collect();
-        keys.sort_by_key(|i| (i.kind == ActorKind::Agent, i.created_at));
+        let id: SharedString = format!("member-{}", member.id).into();
         let name = session.whom(state, &Target::member(&member.id));
-        let who = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(Face::Person(member.id.clone()).profile(session, &name, MEDIUM))
-            .child(
-                one_line("name", name)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color::TEXT),
-            );
-        let head = line(who)
-            .id(SharedString::from(member.id.clone()))
-            .child(
-                value(format!("{role} since {}", time::short(member.joined_at)))
-                    .text_color(color::MUTED),
-            )
-            .when(may_set, |el| {
-                el.child(
-                    Button::new(SharedString::from(format!("role-{}", member.id)), change)
-                        .quiet()
-                        .text()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let command = set_role.clone();
-                            this.session.update(cx, |session, cx| {
-                                session.act(command, Some(Notice::info("Saved.")), cx)
-                            });
-                        })),
-                )
+        let row = person(session, Face::Person(member.id.clone()), &name)
+            .id(id.clone())
+            .when(mine, |el| el.layout_probe("my-member-row"));
+        let managing = may_manage && self.managing.as_ref() == Some(&id);
+        row.when(!managing, |el| el.child(secondary(role, may_manage)))
+            .when(managing, |el| {
+                let set_role = Command::SetMemberRole {
+                    member_id: member.id.clone(),
+                    role: other,
+                };
+                el.child(Button::new("role", change).text().on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.collapse(window, cx);
+                        this.session.update(cx, |session, cx| {
+                            session.act(set_role.clone(), Some(Notice::info("Role changed.")), cx)
+                        });
+                    },
+                )))
+                .when(!mine, |el| {
+                    let remove = Command::RevokeMember {
+                        member_id: member.id.clone(),
+                    };
+                    el.child(self.revoke(
+                        remove,
+                        format!("{} no longer has access.", member.name),
+                        "Remove",
+                        cx,
+                    ))
+                })
             })
-            .when(may_remove, |el| {
-                let done = format!("{} no longer has access.", member.name);
-                el.child(self.revoke(remove, done, "Remove", cx))
-            });
-        div()
-            .child(head)
-            .children(keys.into_iter().map(|key| self.key(state, key, cx)))
+            .when(may_manage, |el| el.child(self.manage(id, &member.name, cx)))
     }
 
-    fn invite_row(&self, state: &State, invite: &Invite, cx: &Context<Self>) -> Div {
+    fn agents(&self, state: &State, cx: &Context<Self>) -> Div {
+        let session = self.session.read(cx);
+        let me = &session.me().member_id;
+        let mut agents: Vec<_> = state
+            .identities
+            .values()
+            .filter(|key| {
+                key.kind == ActorKind::Agent
+                    && key.revoked_at.is_none()
+                    && state
+                        .members
+                        .get(&key.member_id)
+                        .is_some_and(|m| m.revoked_at.is_none())
+            })
+            .collect();
+        agents.sort_by_cached_key(|key| {
+            (
+                key.member_id != *me,
+                key.label.to_lowercase(),
+                &key.public.id,
+            )
+        });
+        div()
+            .children(self.form(Kind::Agent, cx))
+            .when(agents.is_empty() && !self.editing(Kind::Agent), |el| {
+                el.child(
+                    setting_row()
+                        .text_color(color::MUTED)
+                        .child("No agents yet"),
+                )
+            })
+            .children(agents.into_iter().enumerate().map(|(index, key)| {
+                self.agent(state, key, cx)
+                    .when(index == 0, |row| row.layout_probe("first-agent-row"))
+            }))
+    }
+
+    fn agent(&self, state: &State, key: &Identity, cx: &Context<Self>) -> Stateful<Div> {
+        let session = self.session.read(cx);
+        let id: SharedString = format!("agent-{}", key.public.id).into();
+        let mine = key.member_id == session.me().member_id;
+        let expired = key.expires_at.is_some_and(|at| at <= session.now());
+        let may_manage = session.me().is_human() && (mine || is_admin(session, state));
+        let managing = may_manage && self.managing.as_ref() == Some(&id);
+        let owner = if mine {
+            "You".to_owned()
+        } else {
+            state.members[&key.member_id].name.clone()
+        };
+        let owner_label = if expired {
+            format!("Expired · {owner}")
+        } else if mine {
+            "For you".to_owned()
+        } else {
+            format!("For {owner}")
+        };
+        person(session, Face::Agent(key.public.id.clone()), &key.label)
+            .id(id.clone())
+            .when(!managing, |el| el.child(secondary(owner_label, may_manage)))
+            .when(managing, |el| {
+                let command = Command::RevokeIdentity {
+                    identity_id: key.public.id.clone(),
+                };
+                el.child(secondary(agent_access(key, expired), true))
+                    .child(self.revoke(
+                        command,
+                        format!("{} no longer has access.", key.label),
+                        "Revoke",
+                        cx,
+                    ))
+            })
+            .when(may_manage, |el| {
+                el.child(self.manage(id, &format!("{} ({owner})", key.label), cx))
+            })
+    }
+
+    fn invite_row(&self, state: &State, invite: &Invite, cx: &Context<Self>) -> Stateful<Div> {
         let session = self.session.read(cx);
         let invitation = &invite.signed.invitation;
-        let command = Command::RevokeInvite {
-            invite_id: invitation.id.clone(),
-        };
-        let may = session.check(state, command.clone()).is_ok();
         let short: String = invitation.recipient_id.chars().take(12).collect();
         let role = if invitation.role == Role::Admin {
             "Admin"
@@ -853,29 +886,38 @@ impl Settings {
             "Member"
         };
         let usable = signer_may_invite(state, invite, session.now());
+        let id: SharedString = format!("invite-{}", invitation.id).into();
+        let managing = self.managing.as_ref() == Some(&id);
         let (tint, fact) = if usable {
             (
                 color::MUTED,
-                format!("{role}, until {}", time::short(invitation.expires_at)),
+                format!(
+                    "{role} invitation · Expires {}",
+                    time::short(invitation.expires_at)
+                ),
             )
         } else {
-            (color::ACTION, "No longer valid. Invite them again".into())
+            (color::ACTION, "Invalid invitation · Invite again".into())
         };
-        entry()
-            .child(div().child(format!("{short}…")))
-            .child(
-                one_line(SharedString::from(format!("fact-{}", invitation.id)), fact)
-                    .flex_1()
-                    .type_label()
-                    .text_color(if usable { color::FAINT } else { tint }),
-            )
-            .when(usable, |el| {
-                let id = SharedString::from(format!("copy-{}", invitation.id));
-                el.child(self.copy(id, "Copy", encode_invitation(&invite.signed), cx))
+        setting_row()
+            .id(id.clone())
+            .child(one_line("recipient", format!("{short}…")).flex_none())
+            .child(one_line("expires", fact).flex_1().text_color(tint))
+            .when(usable && !managing, |el| {
+                el.child(self.copy(
+                    "copy",
+                    "Copy invitation",
+                    encode_invitation(&invite.signed),
+                    cx,
+                ))
             })
-            .when(may, |el| {
-                el.child(self.revoke(command, "The invitation is revoked.".into(), "Revoke", cx))
+            .when(managing, |el| {
+                let command = Command::RevokeInvite {
+                    invite_id: invitation.id.clone(),
+                };
+                el.child(self.revoke(command, "Invitation revoked.".into(), "Revoke", cx))
             })
+            .child(self.manage(id, &format!("invitation for {short}"), cx))
     }
 
     fn workspace(&self, state: &State, cx: &Context<Self>) -> Div {
@@ -900,51 +942,18 @@ impl Settings {
             )
         });
         let server = session.endpoint().map(|e| e.authority().to_owned());
-        let current = session.profile().map(|p| p.id.clone());
-        let others = session.profiles().iter().map(|profile| {
-            let on = Some(&profile.id) == current.as_ref();
-            let (open, forget) = (profile.clone(), profile.id.clone());
-            entry()
-                .child(one_line(
-                    SharedString::from(format!("name-{}", profile.id)),
-                    profile.name.clone(),
-                ))
-                .child(
-                    div()
-                        .flex_grow(1.)
-                        .flex_shrink_0()
-                        .type_label()
-                        .text_color(color::FAINT)
-                        .when(on, |el| el.child("Open now")),
-                )
-                .when(!on, |el| {
-                    el.child(
-                        Button::new(SharedString::from(format!("open-{}", profile.id)), "Open")
-                            .quiet()
-                            .text()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.session
-                                    .update(cx, |session, cx| session.open(open.clone(), cx));
-                            })),
-                    )
-                })
-                .child(self.risky(
-                    format!("forget-{}", profile.id),
-                    "Forget",
-                    "Forget on this Mac",
-                    move |session, cx| session.forget(&forget, cx),
-                    cx,
-                ))
-        });
         div()
             .child(
-                line("Name")
-                    .child(value(workspace.name.clone()))
-                    .when(may, |el| {
-                        el.child(self.open_button(Kind::WorkspaceName, "Rename", cx))
-                    }),
+                self.editable(
+                    Kind::WorkspaceName,
+                    line("Name")
+                        .child(value(workspace.name.clone()))
+                        .when(may, |el| {
+                            el.child(self.open_button(Kind::WorkspaceName, "Rename", cx))
+                        }),
+                    cx,
+                ),
             )
-            .children(self.form(Kind::WorkspaceName, "It changes for everyone.", cx))
             .child(
                 line("ID")
                     .child(value(workspace.id.clone()))
@@ -962,42 +971,11 @@ impl Settings {
                 };
                 why.into()
             }))))
-            .child(
-                line("On this Mac")
-                    .child(
-                        value("Forgetting a workspace keeps your membership")
-                            .text_color(color::MUTED),
-                    )
-                    .child(
-                        Button::new("onboard", "Create or join")
-                            .quiet()
-                            .text()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, |session, cx| session.onboard(cx));
-                            })),
-                    ),
-            )
-            .children(others)
     }
 
     fn app(&self, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
-        let reduced = session.reduced_motion();
-        let motion = |label: &'static str, choice: Option<bool>| {
-            text_tab(label, label, reduced == choice)
-                .role(gpui::Role::RadioButton)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.session
-                        .update(cx, |session, cx| session.set_reduced_motion(choice, cx));
-                }))
-        };
         div()
-            .child(
-                line("Motion")
-                    .child(motion("Same as macOS", None))
-                    .child(motion("Reduced", Some(true)))
-                    .child(motion("Full", Some(false))),
-            )
             .child(
                 line("Menu bar").child(
                     checkbox(
@@ -1021,6 +999,24 @@ impl Settings {
     }
 }
 
+fn server(session: &Session) -> Option<Endpoint> {
+    // The demo runs offline. Its invitations and prompts must never lead to a real service.
+    #[cfg(feature = "demo")]
+    if session.demo().is_some() {
+        return Endpoint::parse("wss://demo.invalid").ok();
+    }
+    session.endpoint().cloned()
+}
+
+fn is_admin(session: &Session, state: &State) -> bool {
+    let me = session.me();
+    me.is_human()
+        && state
+            .members
+            .get(&me.member_id)
+            .is_some_and(|member| member.role == Role::Admin && member.revoked_at.is_none())
+}
+
 /// A pending invitation dies with the key that signed it. See docs/contract.md.
 fn signer_may_invite(state: &State, invite: &Invite, now: Millis) -> bool {
     authorize(state, &invite.signed.invitation.inviter.id, now)
@@ -1035,6 +1031,10 @@ const CHECKBOX_INSET: Pixels = px(-5.);
 /// Use the same hairline between settings and the entries below them.
 fn setting_row() -> Div {
     div()
+        .w_full()
+        .min_w_0()
+        .h(px(44.))
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(6.))
@@ -1043,7 +1043,7 @@ fn setting_row() -> Div {
 }
 /// One setting: its name, then its value and what can be done with it.
 fn line(label: impl IntoElement) -> Div {
-    setting_row().min_h(px(44.)).child(
+    setting_row().child(
         div()
             .w(px(LABEL - 6.))
             .flex_none()
@@ -1057,9 +1057,48 @@ fn value(text: impl Into<SharedString>) -> Stateful<Div> {
     one_line(text.clone(), text).flex_1()
 }
 
-/// One of several things below a setting: a device, an invitation, a workspace.
-fn entry() -> Div {
-    setting_row().min_h(px(38.)).pl(px(LABEL))
+fn person(session: &Session, face: Face, name: &str) -> Div {
+    setting_row()
+        .child(face.profile(session, name, MEDIUM).mr(px(4.)))
+        .child(
+            one_line("name", name.to_owned())
+                .flex_1()
+                .font_weight(FontWeight::MEDIUM),
+        )
+}
+
+fn secondary(label: impl Into<SharedString>, has_actions: bool) -> Stateful<Div> {
+    one_line("secondary", label)
+        .max_w(gpui::relative(0.42))
+        .text_color(color::MUTED)
+        .when(!has_actions, |el| el.mr(px(34.)))
+}
+
+// Keep the normal row focused on who owns the agent. Show the grant when inspecting it.
+fn agent_access(key: &Identity, expired: bool) -> String {
+    if expired {
+        return "Expired".into();
+    }
+    let mut access = if key.capabilities == Capability::all() {
+        "All agent permissions".to_owned()
+    } else if key.capabilities.is_empty() {
+        "Read only".to_owned()
+    } else {
+        key.capabilities
+            .iter()
+            .map(|c| match c {
+                Capability::Create => "Create",
+                Capability::Work => "Work",
+                Capability::Review => "Review",
+                Capability::Discuss => "Discuss",
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(at) = key.expires_at {
+        access.push_str(&format!(" · until {}", time::short(at)));
+    }
+    access
 }
 
 impl Focusable for Settings {
@@ -1076,23 +1115,14 @@ impl Render for Settings {
             let rows = match section {
                 Section::Account => self.account(&state, cx),
                 Section::Members => self.members(&state, cx),
-                Section::Keys => self.keys(&state, cx),
+                Section::Agents => self.agents(&state, cx),
                 Section::Workspace => self.workspace(&state, cx),
                 Section::Preferences => self.app(cx),
             };
             column(px(40.))
                 .id(("section", section as usize))
                 .pt(px(28.))
-                .child(
-                    div()
-                        .layout_probe(title)
-                        .id("heading")
-                        .role(gpui::Role::Heading)
-                        .aria_label(title)
-                        .type_title()
-                        .mb(px(10.))
-                        .child(title),
-                )
+                .child(self.heading(section, title, &state, cx))
                 .child(rows)
         });
         div()
@@ -1101,6 +1131,18 @@ impl Render for Settings {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .on_action(cx.listener(|this, _: &crate::keys::Back, window, cx| {
+                if this.managing.is_some() {
+                    this.collapse(window, cx);
+                } else if let Some(form) = &this.form {
+                    if form.sending.is_none() {
+                        this.form = None;
+                        this.collapse(window, cx);
+                    }
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Up, _, cx| this.scroll_by(px(44.), cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.scroll_by(px(-44.), cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
@@ -1126,6 +1168,6 @@ impl Render for Settings {
                 ),
             )
             .children(sections)
-            .child(div().h(px(64.)))
+            .child(div().h(px(88.)))
     }
 }

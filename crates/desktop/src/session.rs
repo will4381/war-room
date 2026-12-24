@@ -33,7 +33,6 @@ use war_core::{
     State, Target, Task as WorkTask, TaskStatus,
 };
 use war_identity::{IdentityStore, PrivateIdentity, StoreError};
-use war_motion::MotionPreference;
 use war_protocol::{PresenceEntry, PresenceStatus, PresenceUpdate, Query, QueryResult, Welcome};
 use war_ui::Presence;
 
@@ -447,9 +446,6 @@ impl Session {
     pub fn tls(&self) -> Option<TlsReport> {
         self.link.as_ref().and_then(Link::tls)
     }
-    pub fn reduced_motion(&self) -> Option<bool> {
-        self.config.preferences.reduced_motion
-    }
     pub fn notice(&self) -> Option<&Notice> {
         self.notice.as_ref()
     }
@@ -635,7 +631,6 @@ impl Session {
     /// Opens the selected workspace, or asks for one.
     pub fn start(&mut self, cx: &mut Context<Self>) {
         self.load();
-        apply_motion(self.reduced_motion(), cx);
         if let Phase::Stuck(_) = self.phase
             && self.config.profiles.is_empty()
         {
@@ -1374,16 +1369,6 @@ impl Session {
         write_edits(store, &self.waiting).ok();
     }
 
-    pub fn set_reduced_motion(&mut self, reduced: Option<bool>, cx: &mut Context<Self>) {
-        self.config.preferences.reduced_motion = reduced;
-        apply_motion(reduced, cx);
-        self.edit_config(
-            move |config| config.preferences.reduced_motion = reduced,
-            cx,
-        );
-        cx.notify();
-    }
-
     /// Applies one change to the shared file, which the CLI may have changed since it was read. Changes arrive there
     /// in the order of the calls.
     fn edit_config(
@@ -1496,15 +1481,6 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
     writeln!(file, "{text}")?;
     file.sync_all()?;
     std::fs::rename(&temporary, path)
-}
-
-fn apply_motion(reduced: Option<bool>, cx: &mut App) {
-    let preference = match reduced {
-        None => MotionPreference::System,
-        Some(true) => MotionPreference::Reduced,
-        Some(false) => MotionPreference::Full,
-    };
-    war_motion::set_preference(preference, cx);
 }
 
 // ---------------------------------------------------------------- words

@@ -1,7 +1,7 @@
 # war CLI
 
-Names, exit codes and the JSON envelope are stable; `data` fields follow [contract.md](contract.md). Every command
-connects directly to the Worker. No desktop app or daemon is needed, and the crate has no graphical dependencies.
+Names, exit codes and the JSON envelope are stable; `data` fields follow [contract.md](contract.md). Commands that need the server
+connect directly to the Worker. No desktop app or daemon is needed, and the crate has no graphical dependencies.
 
 ## Global options
 
@@ -68,6 +68,8 @@ war join INVITATION|- --as MY_NAME [--file PATH] [--device NAME]
 war member list | rename WHO NAME | role WHO member|admin | revoke WHO
 war member revoke-key FINGERPRINT | replace-key FINGERPRINT PUBLIC
 
+war agent prompt [--agent-profile NAME]
+war agent guide
 war agent create NAME [--can create,work,review,discuss] [--expires 30d]
 war agent delegate PUBLIC --name NAME [--can …] [--expires …]
 war agent update AGENT [--name NAME] [--can …] [--expires …|--no-expiry]
@@ -121,6 +123,24 @@ selecting it.
 - A machine that has only an agent's key has no `default` profile. Pass `--profile`, also to `war workspace add`.
 - `war join` connects only to the configured server. If the invitation names another one, the command stops, and
   you must repeat it with a matching `--endpoint`.
+
+### Give an agent access
+
+Select the workspace first, then run `war agent prompt`. On macOS, `war agent prompt | pbcopy` copies the
+same instructions as **Settings → Agents → Copy agent prompt**. Paste them into the agent's chat.
+Each prompt proposes a new profile. Use `--agent-profile scout` to reuse a known agent profile.
+`--profile` still selects your own workspace entry. The prompt generator reads local configuration only.
+It grants no access and prints no credentials or workspace content.
+
+The agent returns its public identity. Confirm that it came from the intended agent, then choose **Add agent**
+or run `war agent delegate PUBLIC --name scout --can work,discuss --expires 30d` as yourself. The desktop
+grants all four agent capabilities until revoked. Use the CLI for a narrower grant or an expiry.
+Tell the agent to continue. Its `status` and `inbox` commands include the workspace ID, origin and profile,
+so there is no need to run `workspace add` or change the human user's selection.
+
+With `--json`, the prompt is in `data.prompt`, alongside `profile`, `endpoint` and `workspace_id`.
+For agents, `status` also reports `data.me.capabilities` and `data.me.expires_at` (Unix milliseconds or
+`null`). `war agent guide` prints the bundled skill offline, or returns it in `data.guide` with `--json`.
 
 ### Passphrases
 

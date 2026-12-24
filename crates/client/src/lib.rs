@@ -1,6 +1,7 @@
 //! Direct, post-quantum-encrypted War Room connections for the CLI and the desktop app.
 //! See `docs/client.md`.
 
+mod agent;
 mod client;
 mod config;
 mod error;
@@ -10,6 +11,7 @@ mod session;
 mod tests;
 mod transport;
 
+pub use agent::AgentPrompt;
 pub use client::{Ack, Client, ConnectOptions, Mode, Start, Status, Update, Updates};
 pub use config::{Config, ConfigStore, DEFAULT_ENDPOINT, Preferences, Profile};
 pub use error::Error;

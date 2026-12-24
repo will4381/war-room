@@ -559,7 +559,7 @@ fn screens() -> Vec<(&'static str, Scene, Deed)> {
             desk.write("sparse");
         }),
         ("add-agent", Scene::Tasks, |desk| {
-            desk.choose("cmd-k", "Add an agent")
+            desk.choose("cmd-k", "Add agent")
         }),
         ("members", Scene::Inbox, |desk| {
             desk.choose("cmd-k", "Members")
@@ -568,7 +568,7 @@ fn screens() -> Vec<(&'static str, Scene, Deed)> {
             desk.choose("cmd-k", "Invite someone")
         }),
         ("agents", Scene::Inbox, |desk| {
-            desk.choose("cmd-k", "Agents and devices")
+            desk.choose("cmd-k", "Agents")
         }),
         ("workspace", Scene::Inbox, |desk| {
             desk.choose("cmd-k", "Workspace")
@@ -888,13 +888,7 @@ fn every_place_has_a_word_and_a_key() {
         desk.keys(key);
         assert_eq!(desk.chosen("Tab"), [view]);
     }
-    let pages = [
-        "Members",
-        "Agents and devices",
-        "Workspace",
-        "Preferences",
-        "Account",
-    ];
+    let pages = ["Members", "Agents", "Workspace", "Preferences", "Account"];
     for page in pages {
         desk.choose("cmd-k", page);
         assert!(desk.has("Heading", page));
@@ -1147,7 +1141,7 @@ fn settings_scroll_and_shortcuts_leave_hidden_work_alone() {
     desk.keys("cmd-,");
     let account = desk.bounds("Account");
     desk.keys("cmd-down");
-    assert!(desk.bounds("Agents and devices").bottom() < px(SIZES[2].1));
+    assert!(desk.bounds("Agents").bottom() < px(SIZES[2].1));
     desk.keys("cmd-up");
     assert_eq!(desk.bounds("Account"), account);
     desk.keys("x c shift-c cmd-k");
@@ -1271,6 +1265,121 @@ fn clearing_a_search_keeps_the_selected_task_in_view() {
     }
 }
 
+/// One 44 pt row per member, invitation or agent. The optimized probe excludes the 1 pt rule.
+fn one_setting_row(bounds: Bounds<Pixels>) {
+    assert!(
+        (px(43.)..=px(44.)).contains(&bounds.size.height),
+        "{bounds:?}"
+    );
+}
+
+#[test]
+fn settings_keep_management_in_the_same_row_and_hide_device_details() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    desk.choose("cmd-k", "Members");
+    let row = desk.bounds("my-member-row");
+    let agent = desk.bounds("first-agent-row");
+    one_setting_row(row);
+    one_setting_row(agent);
+    assert_eq!(row.left(), agent.left());
+    assert_eq!(row.right(), agent.right());
+    assert!(row.bottom() < desk.bounds("Agents").top());
+    assert!(agent.top() > desk.bounds("Agents").bottom());
+    let buttons = desk.labels("Button");
+    for unwanted in [
+        "Remove",
+        "Revoke",
+        "Make member",
+        "Make admin",
+        "Add a device",
+    ] {
+        assert!(!buttons.iter().any(|b| b == unwanted), "{buttons:?}");
+    }
+    assert!(desk.says("scout") && desk.says("atlas"));
+    for label in [
+        "On this Mac",
+        "Motion",
+        "Devices",
+        "Alex’s Studio",
+        "Will’s MacBook Pro",
+    ] {
+        assert!(!desk.says(label));
+    }
+    assert!(desk.labels("RadioButton").is_empty());
+    desk.press("Manage Alex");
+    assert!(desk.has("Button", "Make member"));
+    assert!(desk.has("Button", "Remove"));
+    assert_eq!(row, desk.bounds("my-member-row"));
+    assert_eq!(agent, desk.bounds("first-agent-row"));
+    desk.keep("manage-member-760");
+    desk.press("Remove");
+    assert!(desk.has("Button", "Remove for good"));
+    desk.keys("escape");
+    assert!(!desk.has("Button", "Remove for good"));
+    assert!(desk.has("Button", "Manage Alex"));
+
+    desk.choose("cmd-k", "Account");
+    desk.press("Save recovery file");
+    one_setting_row(desk.bounds("settings-form"));
+    desk.keep("recovery-760");
+    desk.keys("escape");
+    assert!(desk.has("Button", "Save recovery file"));
+    desk.press("Rename");
+    one_setting_row(desk.bounds("settings-form"));
+    desk.keys("escape");
+    assert!(desk.has("Heading", "Settings"));
+}
+
+#[test]
+fn copy_prompt_and_authorize_the_agents_public_identity() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    let before = desk.act(|session, _| session.state().seq);
+    desk.choose("cmd-k", "Copy agent prompt");
+    let first = desk.clipboard();
+    assert!(first.contains("--workspace=demo-workspace-research"));
+    assert!(!first.contains("warid1.ed25519."));
+    desk.choose("cmd-k", "Agents");
+    desk.press("Copy agent prompt");
+    let again = desk.clipboard();
+    assert_ne!(first, again);
+    assert!(again.contains("--endpoint='wss://demo.invalid'"));
+    assert!(again.contains("init --agent"));
+    assert_eq!(before, desk.act(|session, _| session.state().seq));
+
+    desk.press("Add agent");
+    assert_eq!(desk.focused(), "Public identity");
+    one_setting_row(desk.bounds("settings-form"));
+    let agent = PrivateIdentity::ephemeral(ActorKind::Agent).unwrap();
+    desk.paste(encode_identity(agent.public()));
+    desk.keys("enter");
+    assert_eq!(desk.focused(), "Agent name");
+    desk.write("Relay");
+    desk.keys("enter");
+    desk.act(|session, _| {
+        let state = session.state();
+        let key = &state.identities[&agent.public().id];
+        assert_eq!(key.label, "Relay");
+        assert_eq!(key.member_id, session.me().member_id);
+        assert_eq!(key.kind, ActorKind::Agent);
+        assert_eq!(state.seq, before + 1);
+    });
+    desk.press("Manage Relay (You)");
+    assert!(desk.has("Button", "Revoke"));
+    assert!(desk.says("All agent permissions"));
+    assert!(!desk.says("Agent authorized. Ask it to check its connection."));
+    desk.keep("manage-agent-760");
+    desk.press("Revoke");
+    desk.press("Revoke for good");
+    desk.act(|session, _| {
+        assert!(
+            session.state().identities[&agent.public().id]
+                .revoked_at
+                .is_some()
+        );
+    });
+    assert!(!desk.says("Relay"));
+}
+
 /// The invitation is for one key. Everyone else reads who can make one.
 #[test]
 fn an_admin_invites_and_a_member_learns_who_can() {
@@ -1290,8 +1399,17 @@ fn an_admin_invites_and_a_member_learns_who_can() {
     desk.keys("cmd-a");
     desk.paste(encode_identity(guest.public()));
     desk.keys("enter");
-    assert!(desk.has("Status", "Invitation created. Copy it, and send it."));
+    assert!(desk.has("Status", "Invitation ready to copy."));
     assert!(!desk.act(|session, _| session.has_unsent()));
+    one_setting_row(desk.bounds("pending-invitation"));
+    assert_eq!(
+        desk.labels("Button")
+            .iter()
+            .filter(|label| label.as_str() == "Copy invitation")
+            .count(),
+        1
+    );
+    desk.keep("pending-invitation-1180");
     desk.press("Copy invitation");
     let invitation = decode_invitation(&desk.clipboard()).unwrap().invitation;
     assert_eq!(
@@ -1300,12 +1418,13 @@ fn an_admin_invites_and_a_member_learns_who_can() {
     );
 
     // Alex stays an admin, so Will does not have to.
+    desk.press("Manage Will");
     desk.press("Make member");
-    assert!(!desk.has("Button", "Invite someone"));
+    assert!(!desk.has("Button", "Invite"));
     desk.keys("escape");
     desk.choose("cmd-k", "Invite someone");
     assert!(desk.has("Heading", "Members"));
-    assert!(desk.says("Only an admin can invite people"));
+    assert!(desk.has("Status", "Only an admin can invite people."));
     assert!(!desk.has("Button", "Create invitation"));
 }
 

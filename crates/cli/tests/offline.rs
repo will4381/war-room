@@ -124,3 +124,42 @@ fn the_cli_has_no_graphical_dependency() {
         );
     }
 }
+
+#[test]
+fn agent_handoff_works_without_a_key_or_live_server() {
+    let workspace = "only-this-workspace";
+    let args = [
+        "--workspace",
+        workspace,
+        "--endpoint",
+        "https://example.test:4455",
+        "--profile",
+        "private-owner",
+        "agent",
+        "prompt",
+        "--agent-profile",
+        "audit",
+    ];
+    let plain = war(&args);
+    assert!(plain.status.success(), "{plain:?}");
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("--endpoint='wss://example.test:4455'"));
+    assert!(!text.contains("private-owner"));
+    let raw = war(&[&args[..], &["--json"]].concat());
+    let output: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    assert_eq!(output["data"]["prompt"], text);
+    assert_eq!(output["data"]["profile"], "audit");
+    assert_eq!(output["data"]["workspace_id"], workspace);
+    for bad in ["private-owner", "default", "bad;name"] {
+        let mut changed = args;
+        *changed.last_mut().unwrap() = bad;
+        assert_eq!(war(&changed).status.code(), Some(2));
+    }
+    let guide = war(&["agent", "guide"]);
+    assert!(guide.status.success());
+    assert_eq!(
+        guide.stdout,
+        include_bytes!("../../../skills/war-room/SKILL.md")
+    );
+    assert_eq!(war(&["agent", "prompt"]).status.code(), Some(8));
+}

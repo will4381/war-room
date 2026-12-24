@@ -176,6 +176,7 @@ pub struct IconButton {
     icon: Icon,
     label: SharedString,
     selected: bool,
+    plain: bool,
     disabled: bool,
     on_click: Option<OnClick>,
 }
@@ -187,6 +188,7 @@ impl IconButton {
             icon,
             label: label.into(),
             selected: false,
+            plain: false,
             disabled: false,
             on_click: None,
         }
@@ -195,6 +197,14 @@ impl IconButton {
     /// Held down, such as while its menu is open.
     pub fn selected(self, selected: bool) -> Self {
         Self { selected, ..self }
+    }
+
+    /// Match the text actions on a Settings row. Keep the hit area, focus and hover.
+    pub fn plain(self) -> Self {
+        Self {
+            plain: true,
+            ..self
+        }
     }
 
     pub fn disabled(self, disabled: bool) -> Self {
@@ -227,13 +237,21 @@ impl RenderOnce for IconButton {
             .group("control")
             .size(px(28.))
             .justify_center()
-            .bg(if self.selected {
-                color::CONTROL_SELECTED
-            } else {
-                color::CONTROL
+            .when(self.selected || !self.plain, |el| {
+                el.bg(if self.selected {
+                    color::CONTROL_SELECTED
+                } else {
+                    color::CONTROL
+                })
             })
             .when(live && !self.selected, |el| {
-                el.hover(|s| s.bg(color::CONTROL_HOVER))
+                el.hover(|s| {
+                    s.bg(if self.plain {
+                        color::HOVER
+                    } else {
+                        color::CONTROL_HOVER
+                    })
+                })
             })
             .when(live, |el| el.active(|s| s.opacity(0.8)))
             .when(!live, |el| el.opacity(0.4))

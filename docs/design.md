@@ -161,7 +161,8 @@ The window's top navigation uses `text_tab`. The selected view sits on `TEXT` at
 transparent until hover or focus. The workspace name follows the same rule. Search has a subtle fill.
 All fields and secondary buttons use the same opaque `CONTROL` fill. Fields have no border,
 including during focus. The caret shows where typing will go. In Settings, use `Button::text()`
-for inline actions and a thin divider between rows. Motion choices use `text_tab`.
+for inline actions and `IconButton::plain()` for the **…** that opens them. Each item, including
+an active form, uses one 44 pt row. Draw a thin divider between rows. Desktop motion follows macOS.
 
 Read, Copy and the document menu stay filled. The menu opens below **…** at the right edge of the
 document header. `primary` is the light action. Other filled buttons use `TEXT` by default, `MUTED`

@@ -455,6 +455,14 @@ pub enum CapabilityArg {
 
 #[derive(Subcommand)]
 pub enum AgentCmd {
+    /// Print instructions to paste into an agent. Does not create keys or grant access
+    Prompt {
+        /// Agent's own profile, independent of your --profile [default: a fresh name]
+        #[arg(long, value_name = "NAME")]
+        agent_profile: Option<String>,
+    },
+    /// Print the bundled agent instructions, including task, review and retry examples
+    Guide,
     /// Create an agent key in its own keychain profile and delegate access to it
     Create {
         /// Profile name, also the agent's name in the workspace

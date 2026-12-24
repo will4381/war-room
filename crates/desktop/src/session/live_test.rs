@@ -401,13 +401,45 @@ struct Agent<'a> {
 impl<'a> Agent<'a> {
     fn of(owner: &mut Desktop, place: &'a Place, label: &'static str) -> Self {
         let key = key(ActorKind::Agent);
-        let authorize = Command::AuthorizeAgent {
-            identity: key.public().clone(),
-            label: label.into(),
-            capabilities: Capability::all(),
-            expires_at: None,
-        };
-        owner.commits("authorize an agent", &new_id(), authorize);
+        // Use the same handoff as an installed desktop. Only the agent ever holds its key.
+        let mut hands = owner.hands();
+        hands.simulate_keystrokes("cmd-k");
+        hands.simulate_input("Copy agent prompt");
+        hands.simulate_keystrokes("enter");
+        let prompt = owner
+            .app
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap();
+        assert!(prompt.contains(&format!(
+            "--workspace={} --endpoint='{}'",
+            place.workspace, place.endpoint
+        )));
+        assert!(!prompt.contains(KEY));
+        hands.simulate_keystrokes("cmd-k");
+        hands.simulate_input("Add agent");
+        hands.simulate_keystrokes("enter");
+        hands.simulate_input(&war_identity::encode_identity(key.public()));
+        hands.simulate_keystrokes("enter");
+        hands.simulate_input(label);
+        hands.simulate_keystrokes("enter");
+        until(&mut owner.app, "the desktop authorizes the agent", |app| {
+            owner.session.read_with(app, |session, _| {
+                let state = session.state();
+                let added = state.identities.get(&key.public().id);
+                if added.is_some_and(|a| {
+                    a.kind == ActorKind::Agent
+                        && a.label == label
+                        && a.member_id == session.me().member_id
+                        && a.capabilities == Capability::all()
+                }) && !session.has_unsent()
+                {
+                    Ok(())
+                } else {
+                    Err(format!("waiting for {label}"))
+                }
+            })
+        });
+        owner.hands().simulate_keystrokes("escape");
         let options = ConnectOptions::new(place.endpoint.clone(), &*place.workspace, key);
         let client = place.runtime.block_on(Client::connect(options));
         let client = client.unwrap_or_else(|e| panic!("{label} could not connect: {e:?}"));

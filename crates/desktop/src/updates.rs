@@ -209,8 +209,16 @@ pub fn controls(cx: &App) -> Vec<AnyElement> {
         failed: false,
         button: None,
     });
-    let text = words(&line).flex_1().ml(px(6.));
-    let text = text.when(!line.failed, |el| el.text_color(color::MUTED));
+    // The Settings row stays one line. Hover reveals a long failure in full,
+    // and the separate update notice can still show the entire message.
+    let text = one_line("update-text", line.text.clone())
+        .flex_1()
+        .ml(px(6.))
+        .text_color(if line.failed {
+            color::ACTION
+        } else {
+            color::MUTED
+        });
     let check = || button("Check for updates", |this, _, cx| this.check(true, cx)).quiet();
     vec![
         text.into_any_element(),

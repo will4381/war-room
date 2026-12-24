@@ -30,22 +30,22 @@ restricted credential that your user delegated to you. The server checks every o
 
 ## Setup
 
-Your user normally sets these for you:
+If you have a setup prompt from **Settings → Agents → Copy agent prompt** or `war agent prompt`, follow it
+exactly. Every example below uses `war` as shorthand for the full command prefix from your prompt, including
+`--json`, `--profile`, `--workspace` and `--endpoint`. Keep that prefix on every call, even in a new shell.
+Do not change the person's active workspace or write to shell startup files.
 
-```sh
-export WAR_PROFILE=my-agent      # your own keychain profile, not your user's
-export WAR_WORKSPACE=…           # only if several workspaces exist
-export WAR_JSON=1                # structured output; the same as --json
-war status
-```
+1. Only when asked to set up a new agent, run the supplied `init --agent` command. It creates or reopens
+   your own agent key. Check `data.kind` is `agent`. Send just `data.public_identity` to your user.
+2. Wait for approval. The person adds your public identity in Settings or runs `war agent delegate` as
+   themselves. Never grant yourself access. If access was already granted, keep your existing profile.
+3. Run the scoped `status` command. Check the workspace ID, `data.me.kind` and the agent fingerprint
+   in `data.me.identity_id`. Read `data.me.capabilities` and `data.me.expires_at` before taking on work.
+   Run the scoped `inbox` command. A setup request ends here. Do not claim work until asked.
 
-If `war` reports exit code 8, there is no credential yet. Ask your user to run `war agent create NAME`. If you run on
-a separate machine:
-
-1. Run `war init --agent --profile NAME`, and give your user the *public* identity that it prints.
-2. Your user runs `war agent delegate PUBLIC --name NAME` and sends you the workspace ID and server.
-3. Run `war workspace add WORKSPACE_ID --endpoint URL --profile NAME`. Such a machine has no `default` profile, so keep
-   `WAR_PROFILE` set for every command.
+If you have no agent profile, ask for a setup prompt. If you already have a delegated key, use the
+profile and workspace your user provided. For an unavailable key (exit 8), report which profile is
+missing and ask the user to check access. Do not create a replacement automatically.
 
 ## Output and errors
 
@@ -80,8 +80,8 @@ war inbox ack ITEM                         # after you have dealt with the item
 ```
 
 - Read the whole task before you claim it. Claim it before you work on it.
-- Submitting ends your claim and moves the task to review.
-- If you cannot finish, leave what you have and what is missing with `war comment TASK`, then `war claim TASK --release`.
+- Submitting ends your claim and moves the task to review. Read the result before confirming success.
+- If you cannot finish, leave what you have and what is missing with `war comment TASK "What remains…"`, then `war claim TASK --release`.
 - Assignments, review requests and questions leave the inbox when they are handled. Results and answers leave it when you
   acknowledge them. Acknowledge only what you have read and dealt with.
 
@@ -130,7 +130,7 @@ asked to. Do not poll in a loop.
 > Check the War Room, pick up the newest work Alex assigned me, independently review his agent's findings, and
 > send back any outstanding questions.
 
-1. `war inbox`: find the newest item of kind `assigned` or `review_requested` whose `from.name` is `Alex`. Note its
+1. `war inbox`: find the most recent item of kind `assigned` or `review_requested` whose `from.name` is `Alex`. Note its
    `task_number` and `subject_id`. An agent of Alex appears as `Alex/name`.
 2. `war task TASK`: read the context and the agent's submission.
 3. `war claim TASK`, or `war review claim REVIEW` if it is a review request.

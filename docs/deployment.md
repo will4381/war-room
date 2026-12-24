@@ -50,7 +50,7 @@ Set all four variables for the one command. The script stops if any is missing.
 | `WAR_WORKSPACE_CREATORS` | `war identity` fingerprints that may create workspaces, separated by commas or spaces |
 
 ```sh
-scripts/stage-releases.sh dist/war-room-0.1.1-*.warroom
+scripts/stage-releases.sh dist/war-room-0.1.2-*.warroom
 scripts/stage-releases.sh --check
 scripts/worker.sh plan --detailed   # changes nothing on Cloudflare
 scripts/worker.sh deploy            # shows the plan and asks; add --yes without a terminal

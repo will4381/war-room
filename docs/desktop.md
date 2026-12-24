@@ -45,6 +45,7 @@ Drag an empty part of the bar to move the window.
 
 **The workspace button** is always there, also for a single workspace. It lists the workspaces of this Mac, including
 those that the CLI added since, and **Create or join another workspace**, **Invite someone** and **Settings**.
+**Forget this workspace…** asks before dropping the local entry and its drafts. Your key and membership remain.
 
 ## Lists and documents
 
@@ -95,13 +96,23 @@ See [distribution](distribution.md) for private and local updates.
 | To do this | Go to |
 | --- | --- |
 | Invite somebody, change a role, remove somebody | Settings, **Members** |
-| Set up an agent, add or revoke a device | Settings, **Agents and devices** |
+| Copy setup instructions, add an agent or revoke access | Settings, **Agents** |
 | Rename yourself, copy your identity, save a recovery file | Settings, **Account** |
-| Rename the workspace, see its server and connection, forget it on this Mac | Settings, **Workspace** |
-| Reduce motion, show or hide the menu bar item | Settings, **Preferences** |
+| Rename the workspace, see its server and connection | Settings, **Workspace** |
+| Check for updates or change the menu bar item | Settings, **Preferences** |
 
 Settings is one scrolling page. Use ⌘K to jump to a section by name. The arrow keys,
-Page Up, Page Down, Home and End scroll the page. Escape or a view tab returns to the workspace.
+Page Up, Page Down, Home and End scroll the page. Each member, agent and pending invitation has one
+row. **…** reveals its actions in place, including the permissions and expiry for an agent.
+Escape closes these actions or a form, then returns to the workspace.
+War Room follows macOS Reduce Motion. Manage individual device keys with the [CLI](cli.md).
+
+To connect an agent, choose **Copy agent prompt** in **Agents**, the File menu or ⌘K. Paste the prompt
+into the agent’s chat. Check that the returned public identity came from the agent you intend to authorize.
+Choose **Add agent**, paste that identity, enter a name and choose **Authorize**. Tell the agent to
+continue so it can check the workspace and read its inbox. Copy a fresh prompt for each new agent.
+The desktop grants all four agent capabilities until you revoke access. To restrict capabilities or set
+an expiry, use [war agent delegate](cli.md#give-an-agent-access).
 
 An invitation is made for one identity and works once. If it names a server that this Mac does not normally use, nothing
 is sent there before you confirm that you trust it. A pending invitation whose signing key was replaced is marked and

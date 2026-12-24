@@ -52,9 +52,6 @@ pub struct Preferences {
     /// Used by profiles that do not set their own endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Endpoint>,
-    /// `None` follows the system setting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reduced_motion: Option<bool>,
     /// Application-specific values, and keys written by newer versions. Never put a secret here.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -248,7 +245,11 @@ mod tests {
     fn concurrent_updates_are_not_lost_and_unknown_keys_survive() {
         let store = store();
         store.update(|_| Ok(())).unwrap();
-        fs::write(store.path(), r#"{"future":1,"preferences":{"pane":320}}"#).unwrap();
+        fs::write(
+            store.path(),
+            r#"{"future":1,"preferences":{"pane":320,"reduced_motion":true}}"#,
+        )
+        .unwrap();
         std::thread::scope(|s| {
             for i in 0..8 {
                 let store = &store;
@@ -262,6 +263,8 @@ mod tests {
         assert_eq!(config.profiles.len(), 8);
         assert_eq!(config.extra["future"], 1);
         assert_eq!(config.preferences.extra["pane"], 320);
+        // Older desktops can still read their preference. System settings now control motion.
+        assert_eq!(config.preferences.extra["reduced_motion"], true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

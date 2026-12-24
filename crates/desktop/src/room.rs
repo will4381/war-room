@@ -867,7 +867,8 @@ impl Room {
             item.detail(if on { "Filter, on" } else { "Filter" })
         }));
         items.push(action("Invite someone", Invite));
-        items.push(action("Add an agent", AddAgent));
+        items.push(action("Copy agent prompt", CopyAgentPrompt));
+        items.push(action("Add agent", AddAgent));
         items.push(action("Settings", ShowSettings).key("⌘,"));
         items.extend(Section::ALL.map(|(page, label)| {
             let this = this.clone();
@@ -974,6 +975,28 @@ impl Room {
         }));
         items.push(action("Invite someone", Invite));
         items.push(action("Settings", ShowSettings).key("⌘,"));
+        if let Some(id) = current {
+            items.push(Item::new("Forget this workspace…", move |window, cx| {
+                let session = Session::global(cx);
+                let id = id.clone();
+                let answer = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "Forget this workspace?",
+                    Some("This removes the local shortcut and discards drafts for this workspace. Your key and membership stay intact."),
+                    &["Cancel", "Forget workspace"],
+                    cx,
+                );
+                cx.spawn(async move |cx| {
+                    if answer.await == Ok(1) {
+                        session.update(cx, |session, cx| {
+                            if session.profile().is_some_and(|p| p.id == id) {
+                                session.forget(&id, cx);
+                            }
+                        });
+                    }
+                }).detach();
+            }));
+        }
         self.open_palette(
             "Switch workspace, or change this one",
             items,
@@ -2056,6 +2079,9 @@ impl Render for Room {
                 drop(this.show_settings(window, cx))
             }))
             .on_action(cx.listener(|this, _: &Invite, window, cx| this.invite(window, cx)))
+            .on_action(cx.listener(|this, _: &CopyAgentPrompt, _, cx| {
+                Settings::copy_agent_prompt(&this.session, cx);
+            }))
             .on_action(cx.listener(|this, _: &AddAgent, window, cx| {
                 this.show_settings(window, cx)
                     .update(cx, |settings, cx| settings.add_agent(window, cx));

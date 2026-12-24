@@ -55,16 +55,17 @@ Files: [multiplayer.rs](../tests/multiplayer.rs), [cli.rs](../tests/cli.rs), [ha
 | `a_backup_restores_people_and_work…` | Export, restore into a new workspace, old keys still work |
 | `changes_reach_everybody_quickly` | 100 commands, 300 arrivals: prints p50, p95 and maximum |
 | `two_people_and_an_agent_finish_a_task_from_the_command_line` | The real `war`: exit codes, JSON envelope, files and pipes, retries, `watch` without a gap |
+| `copied_agent_prompt_sets_up_a_separate_profile_without_switching` | Run the emitted commands in a clean agent environment and alongside the owner. Check denial, approval, scoped permissions, revocation and the active workspace |
 | `a_release_is_private_and_leaves_the_workspace_unchanged` | Agent refusal, path validation, latest version, full release download and cleanup without changing workspace history |
 
 Every client also checks that its event sequence has no gap, repeat or swap, and that its derived inbox equals the server's.
 
 ## Results
 
-All 18 cases passed on December 24, 2026 with the compiled Rust Worker in local Alchemy on Apple silicon
-and the signed 0.1.1 releases staged. For 100 commands, the median acknowledgement took 1.4 ms
-and the 95th percentile took 2.5 ms. Across 300 deliveries to the other participants, the median
-was 1.5 ms and the 95th percentile was 2.6 ms. These measurements cover loopback only.
+All 19 cases passed on December 24, 2026 with the compiled Rust Worker in local Alchemy on Apple silicon
+and the signed 0.1.2 releases staged. For 100 commands, the median acknowledgement took 1.7 ms
+and the 95th percentile took 3.0 ms. Across 300 deliveries to the other participants, the median
+was 1.9 ms and the 95th percentile was 3.2 ms. These measurements cover loopback only.
 
 Run `scripts/test-live.sh idle_sockets` against a fresh development instance. During the two
 16-second idle periods, the real runtime hibernated both connections. On each wake the constructor

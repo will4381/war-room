@@ -34,6 +34,8 @@ The rest of this page is about `both_desktops_show_the_work_of_both_agents_as_it
 
 Will and Alex each have an `App`, a `Session`, a `Root` window, and an agent with its own key and `Client`.
 Will founds the workspace and Alex joins through `Session::enter`, as the onboarding form does.
+Each person copies the agent prompt from ⌘K. The test checks its workspace and server, types the
+agent’s public identity and name into **Add agent**, waits for authorization and connects the agent.
 
 | Step | By |
 | --- | --- |

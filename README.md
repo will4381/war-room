@@ -108,7 +108,14 @@ war join 'warinvite1.…' --as Ben --endpoint wss://war-room.on-lucra-inc.worker
 
 ### 4. Each person authorizes an agent
 
-An agent gets its own key, its own profile and only the capabilities you name.
+Open **Settings → Agents → Copy agent prompt** or run `war agent prompt`. Paste the result into your
+agent's chat. It creates a separate key on its machine and sends back a public identity. Confirm that you
+received it from the right agent. Choose **Add agent**, paste the identity, give it a name and authorize it.
+Tell the agent to continue. It verifies its permissions and checks the inbox without changing your workspace.
+The CLI includes the full [agent guide](skills/war-room/SKILL.md) under `war agent guide`.
+
+The desktop grants all agent capabilities until you revoke access. For a narrower grant or expiry, use
+`war agent delegate` below. For a local agent, you can also create its key and grant access in one step.
 
 ```sh
 war agent create ana-agent --can review,discuss --expires 30d         # Ana
@@ -177,7 +184,7 @@ Click the workspace name in the top bar or press **⇧⌘O** to switch, create o
 
 Choose **+** beside the search field in Tasks or Projects. **⌘N** and **⇧⌘N** open the same editors from elsewhere. Start with the title, press **Tab** to move between fields and **⌘↩** to create. Unsent drafts stay in memory in their own workspace and disappear when you quit.
 
-Round portraits show who is connected. People and agents appear in color while online and sleep in grayscale when offline. Use **Settings → Preferences** to reduce motion.
+Round portraits show who is connected. People and agents appear in color while online and sleep in grayscale when offline. War Room follows **Reduce motion** in macOS System Settings.
 
 Use **Space** to read the selected task in the full window and **[** or **]** to move between revisions.
 **⇧⌘C** copies Markdown. Open **…** beside Copy for task details and available claims. **C** claims work
@@ -222,7 +229,7 @@ The suite accepts only loopback addresses and never opens your real Keychain. [A
 The Worker is Rust, compiled with `worker-build`. [Alchemy 2](infra/alchemy.run.ts) is used only to declare and deploy the Cloudflare resources. Set `WAR_EXPECTED_ACCOUNT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `WAR_WORKSPACE_CREATORS` in the process environment. The script stops if one is missing or the two account IDs differ.
 
 ```sh
-scripts/stage-releases.sh dist/war-room-0.1.1-*.warroom  # include each platform you serve
+scripts/stage-releases.sh dist/war-room-0.1.2-*.warroom  # include each platform you serve
 scripts/worker.sh plan
 scripts/worker.sh deploy
 ```

@@ -164,7 +164,7 @@ store.update(|config| {                                    // lock, read, change
 ```
 
 - `Profile { id, name, workspace_id, identity, endpoint }`. `id` is unique and stable. `identity` is the **name** of a Keychain entry.
-- `Preferences { endpoint, reduced_motion, extra }`. `extra` is for application-specific values.
+- `Preferences { endpoint, extra }`. `extra` preserves application-specific values, including older motion preferences.
 - Never store a private key, passphrase or recovery code here.
 - `Config::endpoint(profile)` uses, in order: `WAR_ENDPOINT`, the profile, the preferences, `DEFAULT_ENDPOINT`. A `--endpoint` argument goes
   before all of them: `Endpoint::parse(text)?`.
