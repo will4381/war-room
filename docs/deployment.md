@@ -50,14 +50,18 @@ Set all four variables for the one command. The script stops if any is missing.
 | `WAR_WORKSPACE_CREATORS` | `war identity` fingerprints that may create workspaces, separated by commas or spaces |
 
 ```sh
-scripts/stage-releases.sh dist/war-room-0.1.3-*.warroom
-scripts/stage-releases.sh --check
+gh auth status                     # private release read access
 scripts/worker.sh plan --detailed   # changes nothing on Cloudflare
 scripts/worker.sh deploy            # shows the plan and asks; add --yes without a terminal
 ```
 
-- Staging replaces the whole feed. Include one signed bundle and adjacent signature per supported target.
-  Both plan and deploy reassemble and verify all staged bytes. Restart local dev after changing staged assets.
+- Production plan and deploy automatically fetch the highest stable numeric version from the private
+  [GitHub releases](https://github.com/will4381/war-room/releases). Both stop if GitHub cannot be reached,
+  verification fails, or the version would go backwards. Set `WAR_RELEASE_TAG=vX.Y.Z` to require a particular
+  latest version. See the [signing Mac instructions](distribution.md#release-from-a-tag) for publishing.
+- For local dev only, run `scripts/stage-releases.sh dist/war-room-0.1.4-*.warroom` to stage signed bundles
+  and their adjacent signatures, or `scripts/github-release.sh pull` for the real release. Restart dev to
+  pick up changed files. `scripts/stage-releases.sh --check` reassembles and verifies all staged bytes.
 - Check that the plan touches only the War Room Worker and preserves the workspace class, creator list
   and bindings `WORKSPACES`, `WAR_WORKSPACE_CREATORS` and `ASSETS`. Keep `runWorkerFirst: true`
   so direct HTTP requests never expose bundles. The Rust Worker reads assets inside authenticated queries.

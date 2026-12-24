@@ -51,9 +51,11 @@ production() {
   done
   [[ $WAR_EXPECTED_ACCOUNT_ID == "$CLOUDFLARE_ACCOUNT_ID" ]] || die "CLOUDFLARE_ACCOUNT_ID is not WAR_EXPECTED_ACCOUNT_ID"
   unset CLOUDFLARE_API_BASE_URL CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL ALCHEMY_DIR
-  # A deploy replaces every release that the Worker serves, so an empty or damaged feed stops here.
-  # npm, cargo and build scripts run third-party code: only Alchemy gets the token.
-  (unset CLOUDFLARE_API_TOKEN; scripts/stage-releases.sh --check; build)
+  # Each deploy replaces all assets. Fetch the complete signed release, including on a fresh checkout.
+  # A failed download or verification must stop deployment even if an old feed is still staged.
+  (unset CLOUDFLARE_API_TOKEN; scripts/github-release.sh pull ${WAR_RELEASE_TAG:+"$WAR_RELEASE_TAG"})
+  unset GH_TOKEN GITHUB_TOKEN
+  (unset CLOUDFLARE_API_TOKEN; build; scripts/stage-releases.sh --check)
   alchemy "$@" --stage prod
 }
 

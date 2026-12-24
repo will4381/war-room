@@ -166,7 +166,7 @@ The [README](../README.md#desktop-keys) lists the letters for work on a task. Th
 
 - Sockets and signing run on Tokio threads, and the Keychain is read in the background. The UI thread only gets
   results.
-- Nothing polls. The UI wakes for an event of the server, for a claim that lapses, and for input. Times are absolute, so
+- Workspace events arrive over the socket. An installed app also checks for updates hourly. Times are absolute, so
   they need no redraw. Only the portraits of connected people and agents move on their own, while they are on screen.
 - The desktop checks claims with `war_core::decide` and restricts renewal and release to your own claims.
 - The splash is the white mark on black with a small loader. Words and buttons appear only if something is wrong.

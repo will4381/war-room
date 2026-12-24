@@ -1,0 +1,56 @@
+#!/bin/bash
+# Build from the checked-out commit on the Apple Silicon signing Mac.
+set -euo pipefail
+unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY GH_TOKEN GITHUB_TOKEN
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+die() { echo "build-release: $*" >&2; exit 1; }
+[[ $# == 1 || ( $# == 2 && $2 == --local ) ]] || die "usage: $0 NEW_DIRECTORY [--local]"
+[[ $(uname -sm) == 'Darwin arm64' ]] || die "use the Apple Silicon signing Mac"
+[[ ${2-} == --local || -n ${WAR_NOTARY_PROFILE-} ]] || die "set WAR_NOTARY_PROFILE or specify --local for a private build pending notarization"
+[[ ! -e $1 ]] || die "$1 already exists"
+git diff --quiet HEAD -- || die "commit your changes before building a release"
+commit=$(git rev-parse HEAD)
+identity=${WAR_SIGNING_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"' '$2 ~ /^Developer ID Application: / {print $2}')}
+[[ -n $identity && $identity != *$'\n'* && $identity != - ]] || die "set WAR_SIGNING_IDENTITY to one Developer ID Application identity"
+scripts/sign-keychain.sh public | grep -Fxf - packaging/allowed_signers >/dev/null || die "unrecognized release key"
+
+mkdir -p target "$1"
+out=$(cd "$1" && pwd)
+work=$(mktemp -d "$root/target/release-build.XXXXXXXX")
+trap 'rm -rf "${work:?}"' EXIT
+mkdir "$work/source" "$work/linux"
+# No git credentials, Cloudflare state, Keychain or Mac binaries in the build containers.
+git archive "$commit" Cargo.toml Cargo.lock rust-toolchain.toml .cargo crates packaging scripts skills tests |
+  tar -xf - -C "$work/source"
+rust=$(awk -F'"' '/^channel = / { print $2 }' rust-toolchain.toml)
+mounts=(-v "$work/source:/war:ro" -v "$work/linux:/out" -w /war)
+docker run --rm --platform linux/arm64 --cpus 3 --memory 4g "${mounts[@]}" \
+  -e RUSTUP_TOOLCHAIN="$rust" -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
+  -e CARGO_PROFILE_RELEASE_STRIP=symbols -e RUSTFLAGS=--remap-path-prefix=/root=/build \
+  -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+  "rust:$rust-slim-trixie" bash -euc '
+    apt-get update -qq
+    apt-get install -yqq --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross >/dev/null
+    rustup target add x86_64-unknown-linux-gnu
+    for arch in aarch64 x86_64; do
+      cargo build --release --locked -p war-cli --target "$arch-unknown-linux-gnu"
+      install -Dm755 "/target/$arch-unknown-linux-gnu/release/war" "/out/linux-$arch/war"
+    done
+    scripts/package.sh /out/linux-aarch64 /out
+  '
+docker run --rm --platform linux/amd64 --network none "${mounts[@]}" amd64/debian:trixie-slim \
+  bash scripts/package.sh /out/linux-x86_64 /out
+cp "$work/linux"/*.warroom "$out/"
+
+cargo build --release --locked -p war-cli -p war-desktop
+scripts/package-app.sh target/release "$out" "$identity"
+if [[ ${2-} != --local ]]; then
+  scripts/notarize.sh "$out/War Room.app" "$WAR_NOTARY_PROFILE"
+fi
+scripts/package.sh "$out/War Room.app" "$out"
+[[ $(git rev-parse HEAD) == "$commit" ]] || die "HEAD changed during the build"
+git diff --quiet HEAD -- || die "source changed during the build"
+scripts/sign-keychain.sh sign "${@:2}" "$out"/*.warroom
+chmod 644 "$out"/*.warroom.sig
+echo "Signed bundles for $commit in $out"

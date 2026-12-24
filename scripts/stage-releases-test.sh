@@ -33,8 +33,9 @@ refuses() { # REASON COMMAND...
   echo "ok: refuses: $reason"
 }
 
-# An empty feed, as scripts/worker.sh dev makes it, must never reach production. Without cargo in PATH, a missing
-# check fails too, and builds nothing.
+# A failed GitHub pull blocks deployment, even with a valid old feed. No network or build tools here.
+printf '%s\n' '#!/bin/bash' '[[ $1 == pull && -z ${CLOUDFLARE_API_TOKEN-} ]] || exit 1' \
+  'echo "release pull failed" >&2; exit 1' >"$root/scripts/github-release.sh"
 account=00000000000000000000000000000000
 plan() {
   env -i PATH=/usr/bin:/bin HOME="$work" WAR_EXPECTED_ACCOUNT_ID=$account CLOUDFLARE_ACCOUNT_ID=$account \
@@ -42,13 +43,14 @@ plan() {
 }
 refuses "no release is staged" stage --check
 mkdir -p "$feed"
-refuses "no release is staged" plan
+refuses "release pull failed" plan
 refuses "usage" stage
 
 mac=$(bundle good 1.2.3 macos-aarch64)
 linux=$(bundle good 1.2.4 linux-x86_64)
 echo unrelated >"$work/good/notes.txt"
 stage "$mac" "$linux" >/dev/null
+refuses "release pull failed" plan
 stage --check >/dev/null
 latest=$feed/releases/macos-aarch64/latest.json
 chunks=$feed/releases/macos-aarch64/1.2.3
@@ -96,7 +98,7 @@ echo >>"$chunks/2.b64"
 refuses "missing, changed" stage --check
 rm "$chunks/1.b64"
 refuses "is damaged" stage --check
-refuses "is damaged" plan
+refuses "release pull failed" plan
 
 # Staging again replaces everything.
 stage "$arm" >/dev/null

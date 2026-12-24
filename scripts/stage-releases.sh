@@ -2,6 +2,7 @@
 # Stages signed release bundles in target/worker-releases, which the Worker serves to authenticated members.
 #
 #   scripts/stage-releases.sh BUNDLE...    replace the staged feed with exactly these bundles, one for each target
+#   scripts/stage-releases.sh --verify BUNDLE...   perform all bundle checks without replacing the staged feed
 #   scripts/stage-releases.sh --check      verify the staged feed; scripts/worker.sh plan and deploy do this first
 #
 # BUNDLE is war-room-VERSION-TARGET.warroom with its .sig next to it. Nothing is uploaded before a deploy.
@@ -84,8 +85,9 @@ check() {
 }
 
 case ${1-} in
+  --verify) shift; (($#)) || die "missing bundles"; stage "$work/new" "$@" ;;
   --check) [[ $# == 1 ]] || die "--check takes no arguments"; check ;;
-  '' | -*) die "usage: scripts/stage-releases.sh BUNDLE... | --check" ;;
+  '' | -*) die "usage: scripts/stage-releases.sh [--verify] BUNDLE... | --check" ;;
   *)
     stage "$work/new" "$@"
     # Interrupted here, the feed is missing or incomplete, and --check stops the deploy.

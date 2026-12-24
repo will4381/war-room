@@ -41,7 +41,7 @@ The installer needs no administrator rights. The command goes to `~/.local/bin/w
 
 ### Upgrade
 
-War Room checks the private feed when you connect. To check now, use **War Room → Check for Updates…**
+War Room checks for signed [GitHub Releases](https://github.com/will4381/war-room/releases) through your private workspace when you connect and hourly while open. You can update without a GitHub account. To check now, use **War Room → Check for Updates…**
 or **Settings → Preferences**. A verified update appears in the window. Choose **Install** and keep
 working. **Relaunch** switches to the new version when you're ready. Send your drafts first.
 
@@ -217,6 +217,7 @@ See [desktop navigation](docs/desktop.md) for more shortcuts.
 cargo test --locked -p war-core -p war-protocol -p war-identity -p war-client -p war-cli -p war-worker
 cargo test --locked --workspace      # includes GPUI on macOS
 scripts/package-test.sh      # packaging and installation, with throwaway keys
+scripts/github-release-test.sh  # simulate tagged releases without GitHub credentials
 ```
 
 The live acceptance suite drives two people and their agents against a real local Worker. It needs Node 22.19 or newer. Leave `WAR_WORKSPACE_CREATORS` unset, because every test creates a workspace.
@@ -230,12 +231,19 @@ The suite accepts only loopback addresses and never opens your real Keychain. [A
 
 ## Operate
 
+### Publish an update
+
+On the signing Mac, push the matching CLI and desktop versions to main, then run
+`scripts/release.sh vX.Y.Z` with the [release prerequisites](docs/distribution.md#release-from-a-tag).
+It builds, signs and tags the release, waits for GitHub Actions to verify and publish the draft, then
+refreshes the authenticated feed through Alchemy.
+
 ### Deploy the Worker
 
 The Worker is Rust, compiled with `worker-build`. [Alchemy 2](infra/alchemy.run.ts) is used only to declare and deploy the Cloudflare resources. Set `WAR_EXPECTED_ACCOUNT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `WAR_WORKSPACE_CREATORS` in the process environment. The script stops if one is missing or the two account IDs differ.
 
 ```sh
-scripts/stage-releases.sh dist/war-room-0.1.3-*.warroom  # include each platform you serve
+gh auth status   # this checkout needs read access to private releases
 scripts/worker.sh plan
 scripts/worker.sh deploy
 ```

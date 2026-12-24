@@ -1,0 +1,30 @@
+name: Signed release
+run-name: Verify and publish ${{ github.ref_name }}
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: war-room-releases
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'will4381/war-room' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out trusted release checks and signing keys
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Verify and publish the signed draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/github-release.sh publish "$GITHUB_REF_NAME"

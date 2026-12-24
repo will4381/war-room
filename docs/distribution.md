@@ -1,7 +1,9 @@
 # Distribution and updates
 
 War Room ships as signed bundles. The initial installer reads local files.
-Later builds can also come from the private feed over a signed-in workspace connection.
+Stable builds come from [private GitHub Releases](https://github.com/will4381/war-room/releases).
+The release command mirrors them through the existing authenticated workspace connection.
+Only the publisher needs GitHub access. The app and CLI never handle GitHub credentials.
 The same pinned release key verifies both sources.
 
 ## What people do
@@ -18,7 +20,7 @@ war update --online                 # fetch, verify and install a newer version
 ```
 
 In the installed Mac app, choose **Check for Updates…** or open **Settings → Preferences**.
-The app checks on launch, on connection, and when you return to its window after at least a minute.
+The app checks on launch, on connection, once an hour while open, and when you return after at least a minute.
 It checks local builds first. Automatic checks of Downloads start after the first manual check.
 A person signed into the workspace can also fetch the latest build over the existing protected socket.
 The server refuses agents. No public download URL is required.
@@ -32,7 +34,7 @@ until then. A CLI update also takes effect in the desktop on the next launch.
 - `install.sh --local` accepts a locally built macOS app pending notarization. It verifies the release and code
   signatures and refuses quarantined downloads. Use a notarized release for other Macs.
 - `--skills ~/.claude/skills` links the War Room skill for agents. `--prefix` and `--apps` change the locations.
-- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`. The 0.1.3 Linux builds require glibc 2.39 or newer.
+- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`. The 0.1.4 Linux builds require glibc 2.39 or newer.
 - If macOS blocks `war update`, allow the terminal in System Settings > Privacy & Security > App Management.
 
 ## Files
@@ -86,7 +88,40 @@ offline, for example from `ssh-keygen -t ed25519 -f KEY` with a passphrase. `scr
 To replace a key, add the new line, publish a release signed with the old key, and remove the old line in the release after
 that. If a key was stolen, everyone must get a new `install.sh` and bundle through a trusted channel.
 
-## Release
+## Release from a tag
+
+On the signing Mac, use the existing Alchemy deployment checkout. You need Docker with x86_64 emulation,
+the pinned Rust toolchain, Developer ID, the existing release key, `gh` signed in to the private repo with
+permission to push tags and run Actions, and the four [production variables](deployment.md#production).
+If more than one signing identity is available, set `WAR_SIGNING_IDENTITY` to its full name.
+
+1. Set the CLI and desktop package versions to the same new X.Y.Z, update `Cargo.lock`, test and push the
+   commit to `main`. Start from a clean checkout. To write custom release notes, set `WAR_RELEASE_NOTES`
+   to a Markdown file outside the checkout.
+2. Run **one** of these commands with the matching version. Keep the command running through deployment.
+
+```sh
+WAR_NOTARY_PROFILE=war-room scripts/release.sh v0.1.4    # notarize with a saved Apple profile
+scripts/release.sh v0.1.4 --local                       # private build pending notarization
+```
+
+The Mac builds the app and both Linux CLIs, signs them, uploads the installer and six bundle files to
+a draft and pushes the tag. [GitHub Actions](../.github/workflows/release.yml) checks the tag against
+the tip of main and both versions, downloads the exact seven files, checks digests, pinned signatures,
+signed metadata and the installer, then publishes. It uses only the job token. A stable tag pushed
+without signed assets creates a draft. Run the same release command on the signing Mac to finish.
+Previews, branch pushes and malformed tags never publish.
+
+The command waits for publication, pulls the highest stable version from GitHub, checks the Alchemy
+plan and deploys only a Worker update with unchanged bindings. An interrupted upload can be retried
+with the same command. Keep the cached files under `target/github-releases/` until it succeeds.
+If the release is already published, run `scripts/release.sh v0.1.4 --sync` to resume delivery.
+Use a new version for any corrected build. Never replace a published asset or move a tag.
+
+Verify the published version with `war update --online --check` from a signed-in human profile.
+The offline rehearsal is `scripts/github-release-test.sh`. It uses a fake GitHub API and temporary keys.
+
+## Build individual packages
 
 Set identical versions in `crates/cli/Cargo.toml` and `crates/desktop/Cargo.toml`, update `Cargo.lock` and commit. The public key must be in `packaging/allowed_signers` before the
 build, because `war` contains it. Run this on a Mac:
