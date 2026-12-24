@@ -328,7 +328,7 @@ fn inspect(path: &Path) -> Result<()> {
 }
 
 const NOT_INSTALLED: &str =
-    "this `war` was not installed by install.sh, so it cannot replace itself";
+    "this `war` is outside a War Room installation and cannot replace itself";
 
 /// The bundle that contains `exe`.
 #[cfg(target_os = "macos")]
@@ -398,7 +398,7 @@ fn install_dir(exe: &Path) -> Result<&Path> {
     exe.parent().ok_or_else(|| NOT_INSTALLED.into())
 }
 
-/// `PREFIX/bin/war` → `PREFIX/share/war-room/skills/war-room/SKILL.md`. It exists only if install.sh put it there.
+/// `PREFIX/bin/war` → `PREFIX/share/war-room/skills/war-room/SKILL.md`. Both files ship in the Linux download.
 #[cfg(not(target_os = "macos"))]
 fn skill_of(exe: &Path) -> Result<PathBuf> {
     let prefix = exe.ancestors().nth(2).filter(|p| p.join("bin/war") == exe);

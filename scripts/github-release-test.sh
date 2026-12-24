@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 cd "$work"
 mkdir -p scripts packaging bin assets crates/cli crates/desktop
-cp "$repo/scripts/"{github-release,stage-releases,install}.sh scripts/
+cp "$repo/scripts/"{github-release,stage-releases}.sh scripts/
 export PATH="$work/bin:$PATH" FIXTURE="$work"
 unset GH_TOKEN GITHUB_TOKEN
 ssh-keygen -q -t ed25519 -N '' -f key
@@ -49,15 +49,34 @@ run publish v1.10.0-rc.1
 run publish v1.10.0
 grep -q -- '--draft' calls
 run ready v1.10.0
-awk '/^@SIGNERS@$/ {getline <"packaging/allowed_signers"} 1' scripts/install.sh >assets/install.sh
-for target in macos-aarch64 linux-aarch64 linux-x86_64; do
-  f=assets/war-room-1.10.0-$target.warroom
+# Stub only native unpacking. The release signatures, manifests and feed are real.
+cat >scripts/downloads.sh <<'UNPACK'
+#!/bin/bash
+set -euo pipefail
+[[ $1 == unpack && $2 == 1.10.0 ]]
+mkdir "$4"
+while read -r target name; do
+  out=$4/war-room-$2-$target.warroom
+  cp "$3/$name" "$out"
+  cp "$FIXTURE/$target.sig" "$out.sig"
+done <"$FIXTURE/platforms"
+UNPACK
+chmod +x scripts/downloads.sh
+cat >platforms <<'PLATFORMS'
+macos-aarch64 War-Room-macOS.dmg
+linux-aarch64 war-linux-arm64.tar.gz
+linux-x86_64 war-linux-x86_64.tar.gz
+PLATFORMS
+while read -r target name; do
+  f=assets/$name
   printf '{"version":"1.10.0","target":"%s"}\n' "$target" >release.json
   tar -czf "$f" release.json
   ssh-keygen -q -Y sign -f key -n war-room-release "$f"
-done
+  mv "$f.sig" "$target.sig"
+done <platforms
 run prepare v1.10.0 assets
-[[ $(grep -c 'release upload' calls) == 7 && ! -e target/worker-releases ]]
+for asset in assets/*; do grep -qF "$asset" calls; done
+[[ $(grep -c 'release upload' calls) == 3 && ! -e target/worker-releases ]]
 jq -n --arg head "$head" '[
   {id:17, tag_name:"v1.10.0", draft:true, prerelease:false, target_commitish:$head, assets:[]},
   {tag_name:"v1.9.0", draft:false, prerelease:false, published_at:"now"},
@@ -72,7 +91,7 @@ for path in assets/*; do
 done
 refuses 'latest stable is v1.9.0' pull v1.10.0
 run prepare v1.10.0 assets
-[[ $(grep -c 'release upload' calls) == 7 ]]
+[[ $(grep -c 'release upload' calls) == 3 ]]
 run publish v1.10.0
 [[ -e published ]]
 change '.[0] += {draft:false, published_at:"now"}'
@@ -83,7 +102,7 @@ cp -R "$feed" before
 change '.[0].draft=true'
 refuses 'refusing to roll' pull
 change '.[0].draft=false'
-file=assets/war-room-1.10.0-linux-x86_64.warroom
+file=assets/war-linux-x86_64.tar.gz
 echo changed >>"$file"
 refuses 'GitHub digest' pull
 hash=$(shasum -a 256 <"$file" | cut -d' ' -f1)
@@ -91,7 +110,7 @@ change "(.[0].assets[] | select(.name==\"${file##*/}\")).digest=\"sha256:$hash\"
 refuses 'is damaged' pull
 change '.[0].assets[0].size=999999999'
 refuses 'too large' pull
-change '.[0].assets[0].name="../install.sh"'
+change '.[0].assets[0].name="../War-Room-macOS.dmg"'
 refuses 'expected exactly' pull
 change '.[0].assets |= .[1:]'
 refuses 'expected exactly' pull

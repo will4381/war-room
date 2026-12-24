@@ -16,7 +16,8 @@ concurrency:
 jobs:
   publish:
     if: github.repository == 'will4381/war-room' && github.ref_type == 'tag' && !github.event.deleted
-    runs-on: ubuntu-24.04
+    # Verify both Apple signatures and mount the disk image read-only before publishing.
+    runs-on: macos-26
     timeout-minutes: 10
     steps:
       - name: Check out trusted release checks and signing keys

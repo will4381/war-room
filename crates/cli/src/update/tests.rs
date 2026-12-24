@@ -412,7 +412,7 @@ fn refuses_to_replace_a_development_build() {
     assert!(
         f.run(false)
             .unwrap_err()
-            .contains("not installed by install.sh")
+            .contains("outside a War Room installation")
     );
     assert_eq!(version_of(&f.exe).unwrap(), "0.1.0");
 }

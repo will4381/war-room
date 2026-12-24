@@ -41,16 +41,23 @@ docker run --rm --platform linux/arm64 --cpus 3 --memory 4g "${mounts[@]}" \
   '
 docker run --rm --platform linux/amd64 --network none "${mounts[@]}" amd64/debian:trixie-slim \
   bash scripts/package.sh /out/linux-x86_64 /out
-cp "$work/linux"/*.warroom "$out/"
+# Both Linux package runs above start the built CLI in its native environment.
+# Use only the verified binaries for the downloads.
+version=$(awk -F'"' '/^version = / {print $2; exit}' crates/cli/Cargo.toml)
+for arch in aarch64 x86_64; do
+  [[ -s $work/linux/war-room-$version-linux-$arch.warroom ]] || die "wrong Linux release version"
+done
 
 cargo build --release --locked -p war-cli -p war-desktop
 scripts/package-app.sh target/release "$out" "$identity"
 if [[ ${2-} != --local ]]; then
   scripts/notarize.sh "$out/War Room.app" "$WAR_NOTARY_PROFILE"
 fi
-scripts/package.sh "$out/War Room.app" "$out"
+# Run the signers and test-feature checks on the Mac binary as well.
+scripts/package.sh "$out/War Room.app" "$work/mac-check"
 [[ $(git rev-parse HEAD) == "$commit" ]] || die "HEAD changed during the build"
 git diff --quiet HEAD -- || die "source changed during the build"
-scripts/sign-keychain.sh sign "${@:2}" "$out"/*.warroom
-chmod 644 "$out"/*.warroom.sig
-echo "Signed bundles for $commit in $out"
+scripts/downloads.sh build "$version" "$out" "$work/linux" "$identity" "${@:2}"
+scripts/downloads.sh unpack "$version" "$out" "$work/check"
+scripts/stage-releases.sh --verify "$work/check/"*.warroom
+echo "Verified downloads for $commit in $out"

@@ -65,37 +65,39 @@ if [[ $command == publish ]]; then
   [[ $head == "$(gh api "$api/commits/$tag" --jq .sha)" ]] || die "tag does not point to the checked commit"
   if [[ -z $id ]]; then
     gh release create "$tag" --repo "$repo" --draft --target "$head" --title "War Room $tag" \
-      --notes "Waiting for the signed War Room bundles."
+      --notes "Waiting for the signed War Room downloads."
     echo "::notice::Draft created. Finish on the signing Mac with scripts/release.sh $tag."
     exit 0
   fi
 fi
 
-names=(install.sh)
-bundles=()
-for target in macos-aarch64 linux-aarch64 linux-x86_64; do
-  file=war-room-${tag#v}-$target.warroom
-  names+=("$file" "$file.sig")
-  bundles+=("$file")
-done
-# Never use a remote filename as a path or execute the downloaded installer.
-verify_installer() {
-  grep -v -e '^#' -e '^[[:space:]]*$' packaging/allowed_signers >"$work/signers"
-  awk -v signers="$work/signers" '/^@SIGNERS@$/ {while ((getline line < signers) > 0) print line; next} 1' \
-    scripts/install.sh | cmp - "$1/install.sh" || die "installer does not match the pinned keys and source"
+names=(War-Room-macOS.dmg war-linux-arm64.tar.gz war-linux-x86_64.tar.gz)
+unpack() {
+  scripts/downloads.sh unpack "${tag#v}" "$1" "$work/updates"
 }
 if [[ $command == prepare ]]; then
   directory=$(cd "$3" && pwd)
-  verify_installer "$directory"
-  (cd "$directory"; "$root/scripts/stage-releases.sh" --verify "${bundles[@]}")
+  unpack "$directory"
+  scripts/stage-releases.sh --verify "$work/updates/"*.warroom
   notes="$work/notes"
-  if [[ -z ${WAR_RELEASE_NOTES-} ]]; then
-    printf 'Signed War Room builds for Apple Silicon and Linux (arm64 and x86_64).\n\nExisting users can select **Check for Updates** in War Room or run \x60war update --online\x60.\n' >"$notes"
-  else
-    cat "$WAR_RELEASE_NOTES" >"$notes"
+  url="https://github.com/$repo/releases/download/$tag"
+  cat >"$notes" <<EOF
+**[Download for Mac · Apple Silicon]($url/War-Room-macOS.dmg)**
+
+Open the disk image and drag War Room to Applications. The app includes the CLI and agent guide.
+
+**Linux CLI** · [x86_64]($url/war-linux-x86_64.tar.gz) · [ARM64]($url/war-linux-arm64.tar.gz)
+
+Extract the archive into \`~/.local\`.
+
+Already installed? Choose **Check for Updates** in War Room or run \`war update --online\`.
+EOF
+  if [[ -n ${WAR_RELEASE_NOTES-} ]]; then
+    printf '\n' >>"$notes"
+    cat "$WAR_RELEASE_NOTES" >>"$notes"
   fi
   if [[ ${WAR_PENDING_NOTARY-} == 1 ]]; then
-    printf '\nThe macOS build is Developer ID signed. Apple notarization is pending.\n' >>"$notes"
+    printf '\nApple notarization is pending. macOS may block first launch on another Mac despite the Developer ID signature.\n' >>"$notes"
   fi
   if [[ -z $id ]]; then
     gh release create "$tag" --repo "$repo" --draft --target "$head" --title "War Room $tag" --notes-file "$notes"
@@ -116,14 +118,10 @@ fi
 
 [[ $id =~ ^[0-9]+$ ]] || die "missing release"
 jq -e --args '([.assets[].name] | sort) == ($ARGS.positional | sort)' "${names[@]}" \
-  <"$work/release" >/dev/null || die "expected exactly the installer and three signed bundles"
+  <"$work/release" >/dev/null || die "expected exactly one Mac disk image and two Linux archives"
 mkdir "$work/assets"
 for name in "${names[@]}"; do
-  case "$name" in
-    install.sh) limit=65536 ;;
-    *.sig) limit=4096 ;;
-    *) limit=67108864 ;;
-  esac
+  limit=67108864
   asset=$(jq -er --arg n "$name" --argjson limit "$limit" '.assets[] |
     select(.name == $n and .state == "uploaded" and (.size > 0 and .size <= $limit)) |
     .id | numbers' "$work/release") || die "$name is incomplete or too large"
@@ -132,8 +130,8 @@ for name in "${names[@]}"; do
   jq -e --arg n "$name" --arg hash "sha256:$hash" 'any(.assets[]; .name == $n and .digest == $hash)' \
     "$work/release" >/dev/null || die "$name does not match its GitHub digest"
 done
-verify_installer "$work/assets"
-(cd "$work/assets"; "$root/scripts/stage-releases.sh" "${bundles[@]}")
+unpack "$work/assets"
+scripts/stage-releases.sh "$work/updates/"*.warroom
 scripts/stage-releases.sh --check
 if [[ $command == publish ]]; then
   # Reject an edited draft or moved reference during verification.

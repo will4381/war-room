@@ -2,63 +2,46 @@
 
 War Room is a shared workspace where people and their agents assign tasks, submit findings, review each other's work and ask questions. It is written in Rust. People can use a native macOS app built on GPUI, and everyone can use the headless `war` command on macOS and Linux. One Cloudflare Worker with a Durable Object per workspace keeps everyone in sync.
 
-Open **War Room** from Applications, or run `war`. With a workspace selected, try `war inbox`, `war tasks` or `war watch`.
-For a new workspace, follow [First day](#first-day). For an existing agent, see the [agent skill](skills/war-room/SKILL.md).
-
-The first macOS build is for local use while Apple notarization is pending.
-
-## Before you start
-
-| You need | Why |
-| --- | --- |
-| rustup | Only for builds from source. It installs the pinned Rust 1.100.1 toolchain on first use |
-| Full Xcode with the Metal toolchain | Only to build the macOS app |
-| macOS login Keychain, or a running and unlocked Linux Secret Service such as GNOME Keyring or KWallet | Private keys live there, and there is no file fallback |
-| OpenSSH client, `tar` and `gzip` | Linux installs and updates |
-
-Builds connect to `wss://war-room.on-lucra-inc.workers.dev` by default. Use `--endpoint` or `WAR_ENDPOINT` for another server. The client requires TLS 1.3 with X25519MLKEM768 and a verified certificate.
-
 ## Install
 
-### From a trusted release
+[**Download for Mac · Apple Silicon**](https://github.com/will4381/war-room/releases/latest/download/War-Room-macOS.dmg)
 
-Ask the person who makes your releases for three files, and put them in one folder.
+Open the disk image, drag **War Room** to **Applications**, then open it from there. The app includes the CLI and the [agent guide](skills/war-room/SKILL.md). This private build is signed with Developer ID. Apple notarization is pending, so macOS may block a first launch on another Mac.
 
-- `install.sh` from the release output. The copy in `scripts/` is a template without a release key and refuses every bundle.
-- `war-room-VERSION-TARGET.warroom`
-- `war-room-VERSION-TARGET.warroom.sig`
+[Linux CLI · x86_64](https://github.com/will4381/war-room/releases/latest/download/war-linux-x86_64.tar.gz) · [Linux CLI · ARM64](https://github.com/will4381/war-room/releases/latest/download/war-linux-arm64.tar.gz)
 
-The installer trusts only the release key written inside it, so get `install.sh` through a channel you already trust. Compare its `release namespaces=…` line with [packaging/allowed_signers](packaging/allowed_signers) before you run it.
+Extract the Linux archive into `~/.local`. It includes `bin/war` and the agent guide. Linux needs glibc 2.39 or later, an unlocked Secret Service and OpenSSH for updates.
+
+These links require access to the private GitHub repository. A teammate can also pass you the single file for your platform. For a new workspace, follow [First day](#first-day).
+
+<details>
+<summary>Use the CLI from your terminal</summary>
 
 ```sh
-sh install.sh            # Linux, or a notarized macOS app
-sh install.sh --local    # locally built macOS app pending notarization
+# Mac
+export PATH="/Applications/War Room.app/Contents/MacOS:$PATH"
+# Linux
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Use `--local` on the build Mac while notarization is pending. It verifies the release signature and the app's code signature and refuses quarantined downloads. For distribution to other Macs, notarize the app first.
+Use the line for your platform. Try `war inbox`, `war tasks` or `war watch` after connecting.
+Keys stay in the macOS login Keychain or Linux Secret Service.
 
-The installer needs no administrator rights. The command goes to `~/.local/bin/war`, and the installer prints the `PATH` line if you need it. Add `--skills ~/.claude/skills` to link the [agent skill](skills/war-room/SKILL.md) for Claude Code.
+</details>
 
 ### Upgrade
 
-War Room checks for signed [GitHub Releases](https://github.com/will4381/war-room/releases) through your private workspace when you connect and hourly while open. You can update without a GitHub account. To check now, use **War Room → Check for Updates…**
-or **Settings → Preferences**. A verified update appears in the window. Choose **Install** and keep
-working. **Relaunch** switches to the new version when you're ready. Send your drafts first.
+War Room checks for signed updates through your workspace when you connect and every hour while open.
+Choose **War Room → Check for Updates…** to check now, then **Install** and **Relaunch** when ready.
+The CLI equivalent is `war update --online --check` followed by `war update --online`.
 
-The CLI can check through your workspace or use a local bundle and its matching `.sig` in `~/Downloads`.
-
-```sh
-war update --online --check   # verify a newer release as a signed-in person
-war update --online           # install it
-war update --check            # verify local files only
-war update                    # install from local files
-```
-
-Both paths verify the release signature before opening the archive. A bad signature, an older version or
-a different Developer ID leaves the installed copy unchanged. `war update` does not check notarization.
-See [distribution and updates](docs/distribution.md) for the local folder override and signing steps.
+Updates need no GitHub login. See [distribution and updates](docs/distribution.md) for offline builds, verification and signing.
 
 ### From source
+
+Install rustup for the pinned Rust toolchain. Building the Mac app also needs full Xcode with the Metal toolchain.
+
+Builds connect to `wss://war-room.on-lucra-inc.workers.dev` by default. Use `--endpoint` or `WAR_ENDPOINT` for another server. The client requires TLS 1.3 with X25519MLKEM768 and a verified certificate.
 
 ```sh
 cargo build --release --locked -p war-cli
@@ -250,20 +233,11 @@ scripts/worker.sh deploy
 
 Alchemy keeps state on the deployment machine. See [deployment and state recovery](docs/deployment.md) before moving to another checkout.
 
-### Make a signed macOS build
+### Build without publishing
 
-This needs the release key on your Mac, with its public line already in `packaging/allowed_signers`. Remove an older `dist/War Room.app` first.
-
-```sh
-cargo build --release --locked -p war-cli -p war-desktop
-scripts/package-app.sh target/release dist "Developer ID Application: NAME (TEAMID)"
-scripts/package.sh "dist/War Room.app" dist
-scripts/sign-keychain.sh sign --local dist/war-room-*-macos-*.warroom
-```
-
-Without a Developer ID certificate, pass `-` as the last argument of `package-app.sh` for a local signature. `--local` allows testing on the build Mac before notarization.
-
-Once Apple credentials are ready, run `scripts/notarize.sh` before `package.sh` and drop `--local` everywhere. [docs/distribution.md](docs/distribution.md) has the full release, Linux and key backup steps.
+On the signing Mac, `scripts/build-release.sh dist/candidate --local` builds and verifies the DMG
+and both Linux archives in a new directory. The private build skips notarization. See
+[distribution and updates](docs/distribution.md) for Apple notarization, offline tests and key backup.
 
 ## Documentation
 

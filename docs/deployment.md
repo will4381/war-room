@@ -55,13 +55,13 @@ scripts/worker.sh plan --detailed   # changes nothing on Cloudflare
 scripts/worker.sh deploy            # shows the plan and asks; add --yes without a terminal
 ```
 
-- Production plan and deploy automatically fetch the highest stable numeric version from the private
+- Production plan and deploy run on macOS to verify the Developer ID disk image. They automatically fetch the highest stable numeric version from the private
   [GitHub releases](https://github.com/will4381/war-room/releases). Both stop if GitHub cannot be reached,
   verification fails, or the version would go backwards. Set `WAR_RELEASE_TAG=vX.Y.Z` to require a particular
   latest version. See the [signing Mac instructions](distribution.md#release-from-a-tag) for publishing.
-- For local dev only, run `scripts/stage-releases.sh dist/war-room-0.1.4-*.warroom` to stage signed bundles
-  and their adjacent signatures, or `scripts/github-release.sh pull` for the real release. Restart dev to
-  pick up changed files. `scripts/stage-releases.sh --check` reassembles and verifies all staged bytes.
+- For local dev on a Mac, run `scripts/github-release.sh pull` to stage the real release. To use local
+  offline test bundles, run `scripts/stage-releases.sh PATH/TO/*.warroom` with signatures beside them.
+  Restart dev to pick up changed files. `scripts/stage-releases.sh --check` reassembles and verifies all staged bytes.
 - Check that the plan touches only the War Room Worker and preserves the workspace class, creator list
   and bindings `WORKSPACES`, `WAR_WORKSPACE_CREATORS` and `ASSETS`. Keep `runWorkerFirst: true`
   so direct HTTP requests never expose bundles. The Rust Worker reads assets inside authenticated queries.
