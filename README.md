@@ -12,7 +12,7 @@ Open the disk image, drag **War Room** to **Applications**, then open it from th
 
 Extract the Linux archive into `~/.local`. It includes `bin/war` and the agent guide. Linux needs glibc 2.39 or later, an unlocked Secret Service and OpenSSH for updates.
 
-These links require access to the private GitHub repository. A teammate can also pass you the single file for your platform. For a new workspace, follow [First day](#first-day).
+Downloads are public. Joining a workspace requires an invitation, and in-app updates use your signed-in workspace connection. For a new workspace, follow [First day](#first-day).
 
 <details>
 <summary>Use the CLI from your terminal</summary>
@@ -227,7 +227,7 @@ refreshes the authenticated feed through Alchemy.
 The Worker is Rust, compiled with `worker-build`. [Alchemy 2](infra/alchemy.run.ts) is used only to declare and deploy the Cloudflare resources. Set `WAR_EXPECTED_ACCOUNT_ID`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `WAR_WORKSPACE_CREATORS` in the process environment. The script stops if one is missing or the two account IDs differ.
 
 ```sh
-gh auth status   # this checkout needs read access to private releases
+gh auth status   # the deployment script checks the release through the GitHub API
 scripts/worker.sh plan
 scripts/worker.sh deploy
 ```

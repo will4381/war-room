@@ -1,6 +1,6 @@
 # Distribution and updates
 
-Choose one [platform download](../README.md#install) from [private GitHub Releases](https://github.com/will4381/war-room/releases).
+Choose one [platform download](../README.md#install) from [GitHub Releases](https://github.com/will4381/war-room/releases).
 The Mac disk image contains the app, its CLI and agent guide. Open it and drag War Room to Applications.
 For Linux, extract the archive into a writable prefix. For example, on an x86_64 machine, run
 
@@ -10,9 +10,9 @@ tar -xzf ~/Downloads/war-linux-x86_64.tar.gz -C "$HOME/.local"
 "$HOME/.local/bin/war" --version
 ```
 
-Use `war-linux-arm64.tar.gz` on ARM64. An initial download requires repository access or a trusted
-copy of the same file. For subsequent updates only the publisher needs GitHub access. War Room uses
-the authenticated workspace connection and never handles GitHub credentials.
+Use `war-linux-arm64.tar.gz` on ARM64. Anyone can download the installers. War Room checks for updates
+through the authenticated workspace connection and never handles GitHub credentials. Only signed-in
+human members can read the Worker's update feed.
 
 ## Updates
 
@@ -97,7 +97,7 @@ that. If a key was stolen, obtain a fresh platform download with the replacement
 ## Release from a tag
 
 On the signing Mac, use the existing Alchemy deployment checkout. You need `uvx` for the pinned Finder layout tool, Docker with x86_64 emulation,
-the pinned Rust toolchain, Developer ID, the existing release key, `gh` signed in to the private repo with
+the pinned Rust toolchain, Developer ID, the existing release key, `gh` signed in with
 permission to push tags and run Actions, and the four [production variables](deployment.md#production).
 If more than one signing identity is available, set `WAR_SIGNING_IDENTITY` to its full name.
 
@@ -196,7 +196,7 @@ The bundle identifier in `packaging/Info.plist`, `io.github.will4381.war-room`, 
 
 ```sh
 cargo test -p war-pack              # download round-trips
-scripts/github-release-test.sh      # private release API fixture
+scripts/github-release-test.sh      # offline release API fixture
 cargo test -p war-cli update        # updater
 cargo test -p war-cli --features insecure-loopback --test online
 cargo test -p war-desktop --features demo updates::

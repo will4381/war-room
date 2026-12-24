@@ -20,7 +20,7 @@ cat >bin/gh <<'MOCK'
 set -euo pipefail
 cd "$FIXTURE"
 case "$*" in
-  "api repos/will4381/war-room") echo '{"private":true,"full_name":"will4381/war-room","default_branch":"main"}' ;;
+  "api repos/will4381/war-room") cat repo.json ;;
   "api repos/will4381/war-room/commits/"*) git rev-parse HEAD ;;
   "api --paginate "*) cat list ;;
   *"/releases/assets/"*) cat "assets/$(jq -r --arg id "${!#}" '.[0].assets[] | select(.id == ($id | split("/") | last | tonumber)) | .name' list)" ;;
@@ -41,6 +41,12 @@ refuses() {
 }
 change() { jq "$1" list >new && mv new list; }
 echo '[]' >list
+echo '{"id":1509478137,"full_name":"will4381/war-room","default_branch":"main","private":false,"fork":false,"archived":false}' >original.json
+for change in '.id=42' '.full_name="other/war-room"' '.default_branch="other"' '.fork=true' '.archived=true'; do
+  jq "$change" original.json >repo.json
+  refuses 'expected the original' ready v1.10.0
+done
+cp original.json repo.json
 refuses 'expected vX.Y.Z' ready v01.10.0
 refuses 'does not match' ready v1.9.0
 refuses 'no published stable' pull

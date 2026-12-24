@@ -83,9 +83,10 @@ An event carries only the records it changed. If one brings a task that the clie
 being reopened, its submissions, reviews and questions are missing too, and so are their inbox items: `query task`, follow
 `older`, and `State::put` the reply.
 
-## Private releases
+## Authenticated update feed
 
-Only a signed-in human member can query releases. These reads do not advance the workspace sequence.
+Anyone can download the installers from GitHub. Only a signed-in human member can query releases
+through the Worker. These reads do not advance the workspace sequence.
 
 | Query | Result |
 | --- | --- |

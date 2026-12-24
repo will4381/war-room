@@ -50,12 +50,12 @@ Set all four variables for the one command. The script stops if any is missing.
 | `WAR_WORKSPACE_CREATORS` | `war identity` fingerprints that may create workspaces, separated by commas or spaces |
 
 ```sh
-gh auth status                     # private release read access
+gh auth status                     # GitHub API access on the deployment Mac
 scripts/worker.sh plan --detailed   # changes nothing on Cloudflare
 scripts/worker.sh deploy            # shows the plan and asks; add --yes without a terminal
 ```
 
-- Production plan and deploy run on macOS to verify the Developer ID signatures and stapled Apple tickets on the disk image and app. They automatically fetch the highest stable numeric version from the private
+- Production plan and deploy run on macOS to verify the Developer ID signatures and stapled Apple tickets on the disk image and app. They automatically fetch the highest stable numeric version from the public
   [GitHub releases](https://github.com/will4381/war-room/releases). Both stop if GitHub cannot be reached,
   verification fails, or the version would go backwards. Set `WAR_RELEASE_TAG=vX.Y.Z` to require a particular
   latest version. See the [signing Mac instructions](distribution.md#release-from-a-tag) for publishing.

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.repository == 'will4381/war-room' && github.ref_type == 'tag' && !github.event.deleted
+    if: github.repository_id == '1509478137' && github.repository == 'will4381/war-room' && github.ref_type == 'tag' && !github.event.deleted
     # Verify both Apple signatures and mount the disk image read-only before publishing.
     runs-on: macos-26
     timeout-minutes: 10

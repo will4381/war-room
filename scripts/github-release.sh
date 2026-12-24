@@ -22,8 +22,12 @@ if [[ $# -ge 2 && ! $tag =~ $stable ]]; then
   [[ $command != publish ]] || { echo "Skipping non-stable tag"; exit 0; }
   die "expected vX.Y.Z"
 fi
-gh api "$api" | jq -e --arg repo "$repo" '.private and .full_name == $repo and .default_branch == "main"' >/dev/null ||
-  die "expected the private $repo repository on GitHub"
+# The download is public. Pin the repository itself so a fork, transfer or
+# different repository created at the old URL cannot become the release source.
+gh api "$api" | jq -e --arg repo "$repo" '
+  .id == 1509478137 and .full_name == $repo and .default_branch == "main" and
+  .fork == false and .archived == false' >/dev/null ||
+  die "expected the original $repo repository on GitHub"
 gh api --paginate "$api/releases?per_page=100" | jq -s 'add // []' >"$work/list"
 # GitHub's Latest pointer can be moved independently of version order.
 latest=$(jq -r --arg stable "$stable" '
