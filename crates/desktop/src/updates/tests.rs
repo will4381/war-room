@@ -217,6 +217,24 @@ fn only_a_question_opens_downloads(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_open_window_discovers_a_new_release_without_a_reconnect(cx: &mut TestAppContext) {
+    let mac = Mac::new();
+    let (_network, session) = session(cx);
+    let updates = updates(mac.places(), &session, cx);
+    check(&updates, true, cx);
+    mac.bundle("99.0.0", "good");
+    cx.executor().advance_clock(INTERVAL - PAUSE);
+    assert!(mac.log().is_empty());
+    cx.executor().advance_clock(PAUSE);
+    assert_eq!(says(&updates, cx), "War Room 99.0.0 is available");
+    assert!(updates.read_with(cx, |updates, _| updates.shown));
+    assert_eq!(mac.log().len(), 1);
+    cx.executor().advance_clock(INTERVAL);
+    assert_eq!(says(&updates, cx), "War Room 99.0.0 is available");
+    assert_eq!(mac.log().len(), 1);
+}
+
+#[gpui::test]
 fn a_build_that_was_not_installed_never_looks_by_itself(cx: &mut TestAppContext) {
     let mac = Mac::new();
     let (_network, session) = session(cx);

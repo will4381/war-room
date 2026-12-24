@@ -3,7 +3,7 @@
 //! A bundle comes from the workspace server, or lies on this Mac. Neither is trusted: the installed `war update` decides
 //! about each one, and checks it again before it replaces the app. The app that runs goes on until it is relaunched.
 //!
-//! Nothing here polls. A check follows a new connection, a return to the window, or somebody who asks.
+//! Check on connection, foregrounding and request. An open app also checks once an hour.
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +42,7 @@ use crate::{
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// The least time between two checks that only follow a return to the window.
 const PAUSE: Duration = Duration::from_secs(60);
+const INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long the bar says that there is nothing to do.
 const PASSING: Duration = Duration::from_secs(6);
 const MAX_CHARS: usize = 160;
@@ -147,12 +148,7 @@ pub fn ask(cx: &mut App) {
 /// Somebody returned to the window, perhaps from building or copying a bundle.
 pub fn came_back(cx: &mut App) {
     if let Some(updates) = global(cx) {
-        updates.update(cx, |this, cx| {
-            let now = cx.background_executor().now();
-            if this.checked.is_some_and(|at| now - at >= PAUSE) {
-                this.check(false, cx);
-            }
-        });
+        updates.update(cx, |this, cx| this.check_if_due(cx));
     }
 }
 
@@ -284,6 +280,20 @@ impl Updates {
             cx.observe(&this.session, |this, _, cx| this.session_changed(cx))
                 .detach();
             this.session_changed(cx);
+            // A release can arrive while the same window and connection stay open.
+            // A weak handle lets a closed app and its pending download go away.
+            cx.spawn(async move |updates, cx| {
+                loop {
+                    cx.background_executor().timer(INTERVAL).await;
+                    if updates
+                        .update(cx, |this, cx| this.check_if_due(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         this
     }
@@ -340,7 +350,17 @@ impl Updates {
 
     // ------------------------------------------------------------ checking
 
-    /// A server is asked once per connection. A new release on it also ends every connection.
+    fn check_if_due(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.checked.is_some_and(|at| now - at >= PAUSE)
+            && self.checking.is_none()
+            && !matches!(self.step, Step::Installing(_) | Step::Installed(_))
+        {
+            self.check(false, cx);
+        }
+    }
+
+    /// Check right away after signing in or reconnecting.
     fn session_changed(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let connection = session.connection();
