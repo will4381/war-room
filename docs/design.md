@@ -44,7 +44,9 @@ Then `use war_ui::*;` for components and `use war_motion::*;` for motion.
 | `WORKING` | `#3f8ae6` | in progress, links |
 | `REVIEW` | `#e9d73c` | waiting for review |
 
-Color carries state only. Neutral text is the default. There is no red: failure is `ACTION`.
+Text stays neutral. Use `ACTION` for failures. Each connected person or agent has a consistent portrait color.
+Disconnected portraits keep their shape and sleep in grayscale.
+Keep decorative color confined to the moment a transition or an operation takes place.
 Rows are flat on `BG`. Separate them with a `separator()` or space, never with a card.
 Selection and hover are a soft fill with rounded corners (`RADIUS`, 6px), not a line or a frame.
 
@@ -89,7 +91,7 @@ icon(Icon::Check, color::SUCCESS).size(px(12.))    // it is a GPUI Svg: style it
 GPUI SVGs do not inherit text color, so color is an argument. `Icon::ALL` lists every icon. To add one, see
 [Assets](#assets).
 
-Icons are the filled variant: solid shapes with their details cut out, so the background shows through. Glyphs with no
+Search always uses the open lens from `dist/svg/line/search.svg`. The other icons use the fill variant. Glyphs with no
 body to fill, such as arrows, chevrons, `Check`, `Cross`, `Plus` and `Link`, stay strokes, as in the source.
 
 ## Mark
@@ -105,11 +107,13 @@ bigger box rather than cropping. Do not add a container, border, wordmark or gra
 
 ## Status marks
 
-People are round. Work is square. Each state also has its own shape, so color is never the only signal.
+People and agents both have circular [portraits](avatars.md). Use a member ID for a person across all their devices
+and the agent key ID for an agent. Pair the portrait with a name and give its control an accessible status.
+The face itself shows presence. Each task state has its own shape.
 
 ```rust
 status(("task", id), Status::Working)   // Idle, Queued, Working, Review, Blocked, Failed, Done
-presence(Presence::Online)              // Active, Online, Away, Offline
+avatar::portrait(id, agent, Some(Presence::Online), 24.)
 loader(px(10.), color::MUTED)           // four cells, no text
 transmission(px(48.), Flow::Out)        // Out, In, Idle
 meter(0.4, px(64.), color::WORKING)     // dotted progress, 0..=1
@@ -120,7 +124,8 @@ meter(0.4, px(64.), color::WORKING)     // dotted progress, 0..=1
 
 `loader` and `transmission` loop on the GPU: the view is not re-rendered, and presents are capped at 30 fps or less. That
 still costs CPU for as long as they are on screen, so use them only while something is loading or moving, and render
-`Flow::Idle` otherwise. `presence` never moves: `Active` is a dot with a halo.
+`Flow::Idle` otherwise. The [orb and beam](orb-beam.md) signal ongoing work and the [wave](wave.md) carries a tab change
+across the window. Changing tabs alone should never start a loading indicator.
 
 ## Controls
 
@@ -222,7 +227,7 @@ Avoid `Animation::repeat()`: it re-renders the view every frame.
 | `assets/AppIcon.icns` | app icon, for `CFBundleIconFile`. The tile sits at 824 of 1024, the macOS icon grid |
 | `assets/MenuIcon.png`, `MenuIcon@2x.png` | 18 pt menu bar image. Set `isTemplate = false` |
 | `assets/fonts/` | Relative Grotesque, Relative Mono and their licenses |
-| `assets/icons/` | 97 static filled icons |
+| `assets/icons/` | 96 Relative Design fill icons and the outline search icon |
 
 The menu bar uses the same white mark on black in both system appearances. To regenerate the two sizes on macOS, run
 
@@ -254,7 +259,12 @@ the animated path, and a test keeps the two equal.
   fixed weights cut from the variable fonts, because GPUI loads only the default weight of a variable font on macOS.
   Relative Grotesque's own Regular, Medium and SemiBold sit at 460, 560 and 660 on its weight axis, and are registered
   as 400, 500 and 600. The static faces retain the original named instances and the bundled licenses.
-- **Icons:** Relative Design, `dist/svg/fill`, with the same file names. That repository is private and marked
+- [Open Bot Avatar](https://github.com/DominikScholz/open-bot-avatar) provides the portrait shapes. The app includes
+  Dominik Scholz's MIT notice from `assets/avatars/LICENSE-open-bot-avatar.txt`.
+- The native effects adapt [Distortion Waves](https://libraries.dev/waves) 0.1.0,
+  [Thinking Orb](https://libraries.dev/orbs.html) 0.3.2, and [Border Beam](https://libraries.dev/beam.html) 1.4.1.
+  The packages share Jakub Antalik's MIT notice in `assets/effects/LICENSE-libraries-dev.txt`, included in the app.
+- Relative Design supplies the icons from `dist/svg/fill`, except for `dist/svg/line/search.svg`. That repository is private and marked
   `UNLICENSED`, so clear the icons before publishing this one. The CSS animation is removed and pen widths are written
   out as numbers. The shapes are unchanged.
 

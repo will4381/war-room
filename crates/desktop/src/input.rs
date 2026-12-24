@@ -277,16 +277,17 @@ impl Input {
         self
     }
 
+    /// A soft-wrapped document that follows the height of its parent as the window resizes.
+    pub fn fill_height(mut self) -> Self {
+        self.multiline = true;
+        self.fill_height = true;
+        self
+    }
+
     /// For secrets: shown as bullets, never copied, and kept out of undo history, the input method
     /// and the accessibility tree. Single line only.
     pub fn masked(mut self) -> Self {
         self.masked = true;
-        self
-    }
-
-    /// Takes the parent's height instead of counting rows.
-    pub fn fill_height(mut self) -> Self {
-        self.fill_height = true;
         self
     }
 

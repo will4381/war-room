@@ -13,6 +13,9 @@ mac=false
 # A copy of the repository's packaging files, so that fixture keys and assets never touch the real ones.
 root="$work/root"
 mkdir -p "$HOME" "$root/assets/fonts" "$root/skills/war-room" "$work/bin"
+mkdir -p "$root/assets/avatars" "$root/assets/effects"
+echo "Open Bot Avatar" >"$root/assets/avatars/LICENSE-open-bot-avatar.txt"
+echo "Libraries.dev" >"$root/assets/effects/LICENSE-libraries-dev.txt"
 cp -R "$repo/scripts" "$repo/packaging" "$root/"
 # Exercise unsigned and test-signed builds independently of the real release key.
 : >"$root/packaging/allowed_signers"
@@ -71,6 +74,9 @@ if $mac; then
   [ -f "$source/Contents/Resources/skills/war-room/SKILL.md" ]
   for font in Grotesque Mono; do
     cmp "$root/assets/fonts/OFL-Relative$font.txt" "$source/Contents/Resources/OFL-Relative$font.txt"
+  done
+  for license in "$root"/assets/*/LICENSE-*.txt; do
+    cmp "$license" "$source/Contents/Resources/${license##*/}"
   done
   refuses "must be the full name" "$root/scripts/package-app.sh" "$work/bin" "$work/app 0" "Apple Development: x"
   refuses "no Developer ID signature" "$root/scripts/notarize.sh" "$source" none

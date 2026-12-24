@@ -3,46 +3,51 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, DismissEvent, Div, DragMoveEvent, Empty, Entity, FocusHandle, Focusable,
-    Hsla, Pixels, ScrollStrategy, SharedString, StyleRefinement, Task, UniformListScrollHandle, Window, div,
-    prelude::*, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, DismissEvent, Div, DragMoveEvent, Empty, Entity,
+    FocusHandle, Focusable, Hsla, Pixels, ScrollStrategy, SharedString, Stateful, StyleRefinement,
+    Task, UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
 };
 use war_client::Status;
-use war_core::{Activity, ActorKind, Command, Event, Id, Priority, Role, TaskStatus};
+use war_core::{Activity, Command, Event, Id, Priority, Role, TaskStatus};
 use war_motion::{AnimationExt, settle};
 use war_protocol::{PresenceStatus, Query, QueryResult};
 use war_ui::{
-    Button, Flow, Icon, IconButton, Presence, RADIUS, Type, color, icon, loader, mark, mark_reveal, separator,
-    separator_vertical, tab, tooltip, transmission,
+    Button, Flow, Icon, IconButton, RADIUS, Type, color, field, icon, keycap, mark, mark_reveal,
+    orb::{Orb, OrbSize, orb},
+    separator, separator_vertical, tab, tooltip, transmission,
 };
 
 use crate::{
     app::drag_area,
-    compose::{ComposeEvent, Composer, Purpose},
+    compose::{ComposeEvent, Composer, PAGE_FOOT, Purpose},
     detail::{Detail, Subject},
     input::{Input, InputEvent},
     keys::*,
+    layout_probe::LayoutProbe,
     lists::{self, Filter, Row, Scene, View},
-    look::{GLYPH, QUIET_INSET, avatar, column, hint, margin},
+    look::{GLYPH, QUIET_INSET, column, hint, margin, nav, one_line},
     palette::{self, Item, Palette},
+    portraits::{Face, SMALL},
     session::{Notice, Person, Session, SessionEvent, status_word},
-    settings::Settings,
+    settings::{Page, Settings},
     time,
     verbs::{Case, Choice, Do, Offer, TABLE, Verb, Writing},
+    wave::Wave,
 };
 
 const LIST_MIN: f32 = 300.;
 const DETAIL_MIN: f32 = 400.;
 /// The height of every line of tools: the filter of a list, the head of a document.
 pub const BAR: Pixels = px(48.);
-/// Room for the window's own buttons.
-const TRAFFIC_LIGHTS: f32 = 80.;
+/// Room for the window's own buttons, which end at 76 px, and a clear space after them.
+const TRAFFIC_LIGHTS: f32 = 100.;
 const PEOPLE_SHOWN: usize = 5;
 
 struct Pane {
     rows: Vec<Row>,
     filter: Filter,
-    input: Entity<Input>,
+    /// Types the text of the filter. Activity has none: the search for everything covers it.
+    input: Option<Entity<Input>>,
     /// The key of the selected row, and where it was last seen.
     selected: Option<String>,
     index: usize,
@@ -54,7 +59,9 @@ impl Pane {
     fn closest(&self, index: usize) -> Option<usize> {
         let selectable = |ix: &usize| self.rows[*ix].key().is_some();
         let start = index.min(self.rows.len());
-        (start..self.rows.len()).find(selectable).or_else(|| (0..start).rev().find(selectable))
+        (start..self.rows.len())
+            .find(selectable)
+            .or_else(|| (0..start).rev().find(selectable))
     }
 }
 
@@ -68,6 +75,8 @@ pub struct Room {
     panes: [Pane; 4],
     /// Things in the inbox that nobody has set aside.
     waiting: usize,
+    /// Nothing in the list on screen has a document to show beside it.
+    solo: bool,
     detail: Entity<Detail>,
     /// Arrow keys scroll the detail instead of moving the selection.
     in_detail: bool,
@@ -80,6 +89,8 @@ pub struct Room {
     earlier: Vec<Activity>,
     more: bool,
     loading_earlier: Option<Task<()>>,
+    /// Carries one view into the next.
+    wave: Wave,
 }
 
 impl Focusable for Room {
@@ -90,11 +101,13 @@ impl Focusable for Room {
 
 impl Room {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe_in(&session, window, |this, _, _, cx| this.sync(cx)).detach();
+        cx.observe_in(&session, window, |this, _, _, cx| this.sync(cx))
+            .detach();
         cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
             SessionEvent::Live(event) => {
                 let activity = &event.activity;
-                this.live.extend([activity.subject_id.clone(), activity.seq.to_string()]);
+                this.live
+                    .extend([activity.subject_id.clone(), activity.seq.to_string()]);
                 this.live.extend(activity.task_id.clone());
             }
             SessionEvent::Reset => (this.earlier, this.more) = (vec![], true),
@@ -102,10 +115,18 @@ impl Room {
         })
         .detach();
 
-        let placeholders = ["Filter the inbox", "Filter projects", "Filter tasks", "Filter activity"];
+        let placeholders = [
+            Some("Filter the inbox"),
+            Some("Filter projects"),
+            Some("Filter tasks"),
+            None,
+        ];
         let panes = placeholders.map(|placeholder| {
-            let input = cx.new(|cx| Input::new(placeholder, window, cx));
-            cx.subscribe_in(&input, window, Self::on_filter).detach();
+            let input = placeholder.map(|placeholder| {
+                let input = cx.new(|cx| Input::new(placeholder, window, cx));
+                cx.subscribe_in(&input, window, Self::on_filter).detach();
+                input
+            });
             Pane {
                 rows: vec![],
                 filter: Filter::default(),
@@ -122,6 +143,7 @@ impl Room {
             view: View::Inbox,
             panes,
             waiting: 0,
+            solo: false,
             detail,
             in_detail: false,
             composer: None,
@@ -131,6 +153,7 @@ impl Room {
             earlier: vec![],
             more: true,
             loading_earlier: None,
+            wave: Wave::default(),
         };
         this.sync(cx);
         window.focus(&this.focus, cx);
@@ -162,12 +185,17 @@ impl Room {
         let rows = lists::rows(view, session, &state, &pane.filter, &self.earlier, more);
         let inbox = war_core::inbox(&state, session.me(), session.now(), false);
         self.waiting = inbox.iter().filter(|item| !item.acked).count();
+        self.solo = view == View::Activity && rows.iter().all(|row| row.key().is_none());
 
         let pane = self.pane();
         pane.rows = rows;
         let kept = |row: &Row| row.key().is_some() && row.key() == pane.selected;
         let same = pane.rows.get(pane.index).is_some_and(kept);
-        let found = if same { Some(pane.index) } else { pane.rows.iter().position(kept) };
+        let found = if same {
+            Some(pane.index)
+        } else {
+            pane.rows.iter().position(kept)
+        };
         if let Some(index) = found.or_else(|| pane.closest(pane.index)) {
             pane.index = index;
             pane.selected = pane.rows[index].key();
@@ -187,33 +215,50 @@ impl Room {
 
     fn show_selected(&mut self, cx: &mut Context<Self>) {
         let pane = &self.panes[self.view as usize];
-        let row = pane.rows.get(pane.index).filter(|_| pane.selected.is_some());
+        let row = pane
+            .rows
+            .get(pane.index)
+            .filter(|_| pane.selected.is_some());
         let (subject, about) = match row {
-            Some(Row::Inbox(item)) => (Subject::Task(item.task_id.clone()), Some(item.subject_id.clone())),
+            Some(Row::Inbox(item)) => (
+                Subject::Task(item.task_id.clone()),
+                Some(item.subject_id.clone()),
+            ),
             Some(Row::Task(id)) => (Subject::Task(id.clone()), None),
             Some(Row::Project(id)) => (Subject::Project(id.clone()), None),
             Some(Row::Event(event)) => match (&event.task_id, &event.project_id) {
                 (Some(task), _) => (Subject::Task(task.clone()), Some(event.subject_id.clone())),
-                (None, _) if self.session.read(cx).state().projects.contains_key(&event.subject_id) => {
+                (None, _)
+                    if self
+                        .session
+                        .read(cx)
+                        .state()
+                        .projects
+                        .contains_key(&event.subject_id) =>
+                {
                     (Subject::Project(event.subject_id.clone()), None)
                 }
                 _ => (Subject::Nothing, None),
             },
             _ => (Subject::Nothing, None),
         };
-        self.detail.update(cx, |detail, cx| detail.show(subject, about, cx));
+        self.detail
+            .update(cx, |detail, cx| detail.show(subject, about, cx));
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         let pane = self.pane();
-        let Some(index) = pane.closest(index) else { return };
+        let Some(index) = pane.closest(index) else {
+            let end = index.min(pane.rows.len().saturating_sub(1));
+            pane.scroll.scroll_to_item(end, ScrollStrategy::Nearest);
+            return cx.notify();
+        };
+        // The heading of a group belongs to its first row.
+        let heading = index < pane.index && index > 0 && pane.rows[index - 1].key().is_none();
+        pane.scroll
+            .scroll_to_item(index - usize::from(heading), ScrollStrategy::Nearest);
         pane.index = index;
         pane.selected = pane.rows[index].key();
-        // The heading of a group belongs to its first row.
-        if index > 0 && pane.rows[index - 1].key().is_none() {
-            pane.scroll.scroll_to_item(index - 1, ScrollStrategy::Nearest);
-        }
-        pane.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         self.in_detail = false;
         self.close_composer(cx);
         self.detail.update(cx, |detail, cx| detail.stop_reading(cx));
@@ -222,18 +267,31 @@ impl Room {
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let row = self.view.row_height();
         let pane = self.pane();
         let mut rest = by.unsigned_abs();
         let mut index = pane.index;
         let mut next = index;
         // Headings do not count.
         while rest > 0 {
-            let Some(moved) = next.checked_add_signed(by.signum()).filter(|ix| *ix < pane.rows.len()) else { break };
+            let Some(moved) = next
+                .checked_add_signed(by.signum())
+                .filter(|ix| *ix < pane.rows.len())
+            else {
+                break;
+            };
             next = moved;
             if pane.rows[next].key().is_some() {
                 index = next;
                 rest -= 1;
             }
+        }
+        // Rows that cannot be selected still scroll into view.
+        if index == pane.index {
+            let scroll = pane.scroll.0.borrow().base_handle.clone();
+            let y = scroll.offset().y - px(row * by as f32);
+            scroll.set_offset(point(px(0.), y.max(-scroll.max_offset().y).min(px(0.))));
+            return cx.notify();
         }
         self.select(index, cx);
     }
@@ -244,6 +302,10 @@ impl Room {
     }
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() && self.view != view {
+            self.wave
+                .start(self.view as usize, view as usize, window, cx);
+        }
         self.settings = None;
         self.in_detail = false;
         self.close_composer(cx);
@@ -269,7 +331,9 @@ impl Room {
         self.go(self.view, window, cx);
         if index.is_none() {
             let state = self.session.read(cx).state();
-            let Some(task) = state.tasks.get(&id) else { return };
+            let Some(task) = state.tasks.get(&id) else {
+                return;
+            };
             let keep = self.view == View::Projects;
             let filter = Filter {
                 project_id: task.project_id.clone().filter(|_| keep),
@@ -291,8 +355,17 @@ impl Room {
         }
         let session = self.session.read(cx);
         let state = session.state();
-        let before_seq = self.earlier.last().or(state.activity.front()).map(|a| a.seq);
-        let query = Query::Activity { before_seq, task_id: None, project_id: None, limit: None };
+        let before_seq = self
+            .earlier
+            .last()
+            .or(state.activity.front())
+            .map(|a| a.seq);
+        let query = Query::Activity {
+            before_seq,
+            task_id: None,
+            project_id: None,
+            limit: None,
+        };
         let answer = session.query(query, cx);
         self.loading_earlier = Some(cx.spawn(async move |this, cx| {
             let answer = answer.await;
@@ -314,7 +387,13 @@ impl Room {
 
     // ------------------------------------------------------------ filters
 
-    fn on_filter(&mut self, input: &Entity<Input>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_filter(
+        &mut self,
+        input: &Entity<Input>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             InputEvent::Changed => {
                 let text = input.read(cx).text().to_owned();
@@ -329,25 +408,55 @@ impl Room {
                 if input.read(cx).text().is_empty() {
                     window.focus(&self.focus, cx);
                 } else {
-                    let filter = Filter { text: String::new(), ..self.pane().filter.clone() };
-                    self.pane().filter = filter;
-                    input.update(cx, |input, cx| input.set_text("", cx));
-                    self.sync(cx);
+                    self.clear_search(cx);
                 }
             }
         }
     }
 
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.pane().filter.text.clear();
+        if let Some(input) = self.pane().input.clone() {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.refresh_filtered_rows(cx);
+    }
+
+    // Clearing a search can put thousands of rows above the current document. Reveal it
+    // only in response to a filter change, so live events never pull the list around.
+    fn refresh_filtered_rows(&mut self, cx: &mut Context<Self>) {
+        self.sync(cx);
+        let pane = self.pane();
+        if pane.selected.is_some() {
+            pane.scroll
+                .scroll_to_item(pane.index, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Shows everything in this list again.
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane().filter = Filter::default();
+        self.clear_search(cx);
+        window.focus(&self.focus, cx);
+    }
+
     /// Filters the task list. The other lists only have text.
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         let pane = &mut self.panes[View::Tasks as usize];
-        pane.input.update(cx, |input, cx| input.set_text(filter.text.clone(), cx));
+        if let Some(input) = &pane.input {
+            input.update(cx, |input, cx| input.set_text(filter.text.clone(), cx));
+        }
         (pane.filter, pane.index, pane.selected) = (filter, 0, None);
         pane.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.sync(cx);
     }
 
-    fn edit_filter(&mut self, edit: impl FnOnce(&mut Filter), window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_filter(
+        &mut self,
+        edit: impl FnOnce(&mut Filter),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut filter = self.panes[View::Tasks as usize].filter.clone();
         edit(&mut filter);
         self.go(View::Tasks, window, cx);
@@ -360,42 +469,96 @@ impl Room {
         let (state, me) = (session.state(), session.me().member_id.clone());
         let filter = &self.panes[View::Tasks as usize].filter;
         let mine = filter.member_id.as_ref() == Some(&me);
-        let mut facets: Vec<(SharedString, &str, bool, Edit)> = vec![
-            ("Mine".into(), "", mine, {
-                let me = me.clone();
-                Box::new(move |f| f.member_id = (!mine).then(|| me.clone()))
-            }),
-            ("Blocked".into(), "", filter.blocked, Box::new(|f| f.blocked ^= true)),
-            ("High priority or urgent".into(), "", filter.min_priority.is_some(), {
-                Box::new(|f| f.min_priority = f.min_priority.is_none().then_some(Priority::High))
-            }),
-            ("Also finished tasks".into(), "", filter.closed, Box::new(|f| f.closed ^= true)),
+        let mut facets: Vec<(SharedString, &str, bool, Edit, Option<Face>)> = vec![
+            (
+                "My tasks".into(),
+                "",
+                mine,
+                {
+                    let me = me.clone();
+                    Box::new(move |f| f.member_id = (!mine).then(|| me.clone()))
+                },
+                None,
+            ),
+            (
+                "Blocked".into(),
+                "",
+                filter.blocked,
+                Box::new(|f| f.blocked ^= true),
+                None,
+            ),
+            (
+                "High priority or urgent".into(),
+                "",
+                filter.min_priority.is_some(),
+                {
+                    Box::new(|f| {
+                        f.min_priority = f.min_priority.is_none().then_some(Priority::High)
+                    })
+                },
+                None,
+            ),
+            (
+                "Show finished".into(),
+                "",
+                filter.closed,
+                Box::new(|f| f.closed ^= true),
+                None,
+            ),
         ];
-        for status in [TaskStatus::Open, TaskStatus::InProgress, TaskStatus::InReview, TaskStatus::Done] {
+        for status in [
+            TaskStatus::Open,
+            TaskStatus::InProgress,
+            TaskStatus::InReview,
+            TaskStatus::Done,
+        ] {
             let on = filter.status == Some(status);
             let edit: Edit = Box::new(move |f| f.status = (!on).then_some(status));
-            facets.push((status_word(status).into(), "Status", on, edit));
+            facets.push((status_word(status).into(), "Status", on, edit, None));
         }
-        let mut projects: Vec<_> = state.projects.values().filter(|p| p.archived_at.is_none()).collect();
+        let mut projects: Vec<_> = state
+            .projects
+            .values()
+            .filter(|p| p.archived_at.is_none())
+            .collect();
         projects.sort_by_cached_key(|p| p.name.to_lowercase());
         for project in projects {
-            let (on, id) = (filter.project_id.as_ref() == Some(&project.id), project.id.clone());
+            let (on, id) = (
+                filter.project_id.as_ref() == Some(&project.id),
+                project.id.clone(),
+            );
             let edit: Edit = Box::new(move |f| f.project_id = (!on).then(|| id.clone()));
-            facets.push((project.name.clone().into(), "Project", on, edit));
+            facets.push((project.name.clone().into(), "Project", on, edit, None));
         }
-        for member in state.members.values().filter(|m| m.revoked_at.is_none() && m.id != me) {
-            let (on, id) = (filter.member_id.as_ref() == Some(&member.id), member.id.clone());
+        for member in state
+            .members
+            .values()
+            .filter(|m| m.revoked_at.is_none() && m.id != me)
+        {
+            let (on, id) = (
+                filter.member_id.as_ref() == Some(&member.id),
+                member.id.clone(),
+            );
             let edit: Edit = Box::new(move |f| f.member_id = (!on).then(|| id.clone()));
-            facets.push((member.name.clone().into(), "Person", on, edit));
+            facets.push((
+                member.name.clone().into(),
+                "Person",
+                on,
+                edit,
+                Some(Face::Person(member.id.clone())),
+            ));
         }
         let this = cx.weak_entity();
-        let items = facets.into_iter().map(|(label, detail, on, edit)| {
+        let items = facets.into_iter().map(|(label, detail, on, edit, face)| {
             let this = this.clone();
-            Item::new(label, move |window, cx| {
-                this.update(cx, |this, cx| this.edit_filter(&edit, window, cx)).ok();
-            })
-            .detail(detail)
-            .checked(on)
+            let item = Item::new(label, move |window, cx| {
+                this.update(cx, |this, cx| this.edit_filter(&edit, window, cx))
+                    .ok();
+            });
+            Item {
+                face,
+                ..item.detail(detail).checked(on)
+            }
         });
         self.open_palette("Show only", items.collect(), false, window, cx);
     }
@@ -404,33 +567,56 @@ impl Room {
 
     /// Does something to the task on screen, or says why that is not possible.
     fn run(&mut self, verb: Verb, window: &mut Window, cx: &mut Context<Self>) {
-        let busy = self.settings.is_some() || self.composer.as_ref().is_some_and(|c| c.read(cx).purpose().is_form());
+        let busy = self.settings.is_some()
+            || self
+                .composer
+                .as_ref()
+                .is_some_and(|c| c.read(cx).purpose().is_form());
         let detail = self.detail.read(cx);
         let session = self.session.read(cx);
         let state = session.state();
-        let Some(task) = detail.task_id().and_then(|id| state.tasks.get(id)).filter(|_| !busy) else {
+        let Some(task) = detail
+            .task_id()
+            .and_then(|id| state.tasks.get(id))
+            .filter(|_| !busy)
+        else {
             // A project has no verbs of its own, but it can be edited.
-            if let (Verb::Edit, Subject::Project(id), false) = (verb, detail.subject().clone(), busy) {
+            if let (Verb::Edit, Subject::Project(id), false) =
+                (verb, detail.subject().clone(), busy)
+            {
                 self.compose(Purpose::EditProject(id), window, cx);
             }
             return;
         };
-        let case = Case { session, state: &state, task, about: detail.about() };
+        let case = Case {
+            session,
+            state: &state,
+            task,
+            about: detail.about(),
+        };
         let label = case.label(verb);
         let task_id = task.id.clone();
         match case.offer(verb) {
             Err(why) => {
                 let notice = Notice::error(format!("{label}: {why}"));
-                self.session.update(cx, |session, cx| session.set_notice(Some(notice), cx));
+                self.session
+                    .update(cx, |session, cx| session.set_notice(Some(notice), cx));
             }
             Ok(Offer::Now(command)) => {
                 let done = done(verb, &command, session.now()).map(|text| match verb {
                     Verb::Complete => Notice::info(text).action("Reopen", move |session, cx| {
-                        session.act(Command::ReopenTask { task_id: task_id.clone() }, None, cx);
+                        session.act(
+                            Command::ReopenTask {
+                                task_id: task_id.clone(),
+                            },
+                            None,
+                            cx,
+                        );
                     }),
                     _ => Notice::info(text),
                 });
-                self.session.update(cx, |session, cx| session.act(command, done, cx));
+                self.session
+                    .update(cx, |session, cx| session.act(command, done, cx));
                 window.focus(&self.focus, cx);
             }
             Ok(Offer::Write(writing)) => self.compose(Purpose::On(task_id, writing), window, cx),
@@ -444,7 +630,9 @@ impl Room {
     fn choices(&self, choice: Choice, task_id: &Id, cx: &App) -> (&'static str, Vec<Item>) {
         let session = self.session.read(cx);
         let state = session.state();
-        let Some(task) = state.tasks.get(task_id) else { return ("", vec![]) };
+        let Some(task) = state.tasks.get(task_id) else {
+            return ("", vec![]);
+        };
         let act = |command: Command, cx: &mut App| {
             Session::global(cx).update(cx, |session, cx| session.act(command, None, cx));
         };
@@ -452,23 +640,52 @@ impl Room {
         match choice {
             Choice::Assignee => {
                 let run = move |assignee, _: &mut Window, cx: &mut App| {
-                    act(Command::AssignTask { task_id: task_id.clone(), assignee }, cx);
+                    act(
+                        Command::AssignTask {
+                            task_id: task_id.clone(),
+                            assignee,
+                        },
+                        cx,
+                    );
                 };
                 let chosen = [task.assignee.clone()];
-                ("Who should do it?", palette::people(session, &state, Some("Nobody"), &chosen, run))
+                (
+                    "Who should do it?",
+                    palette::people(session, &state, Some("Nobody"), &chosen, run),
+                )
             }
             Choice::Project => {
                 let run = move |project_id, _: &mut Window, cx: &mut App| {
-                    act(Command::MoveTask { task_id: task_id.clone(), project_id }, cx);
+                    act(
+                        Command::MoveTask {
+                            task_id: task_id.clone(),
+                            project_id,
+                        },
+                        cx,
+                    );
                 };
-                ("Which project?", palette::projects(&state, Some("No project"), task.project_id.as_ref(), run))
+                (
+                    "Which project?",
+                    palette::projects(&state, Some("No project"), task.project_id.as_ref(), run),
+                )
             }
             Choice::Priority => {
                 let run = move |priority, _: &mut Window, cx: &mut App| {
                     let (title, body, priority) = (None, None, Some(priority));
-                    act(Command::UpdateTask { task_id: task_id.clone(), title, body, priority }, cx);
+                    act(
+                        Command::UpdateTask {
+                            task_id: task_id.clone(),
+                            title,
+                            body,
+                            priority,
+                        },
+                        cx,
+                    );
                 };
-                ("How urgent is it?", palette::priorities(Some(task.priority), run))
+                (
+                    "How urgent is it?",
+                    palette::priorities(Some(task.priority), run),
+                )
             }
         }
     }
@@ -476,25 +693,33 @@ impl Room {
     // ------------------------------------------------------------ writing
 
     fn compose(&mut self, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = None;
-        if let Some(open) = self.composer.as_ref().filter(|c| *c.read(cx).purpose() == purpose) {
+        if let Some(open) = self
+            .composer
+            .as_ref()
+            .filter(|c| *c.read(cx).purpose() == purpose)
+        {
             return window.focus(&open.focus_handle(cx), cx);
         }
         if let Purpose::On(_, Writing::Review(id) | Writing::Answer(id)) = &purpose {
-            self.detail.update(cx, |detail, cx| detail.turn_to(id.clone(), cx));
+            self.detail
+                .update(cx, |detail, cx| detail.turn_to(id.clone(), cx));
         }
         let composer = cx.new(|cx| Composer::new(purpose, self.session.clone(), window, cx));
-        cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
-            ComposeEvent::Close => {
-                this.close_composer(cx);
-                this.sync(cx);
-                window.focus(&this.focus, cx);
-            }
-            ComposeEvent::Done(event) => this.composed(event, window, cx),
-            ComposeEvent::Pick(question, items) => {
-                this.open_palette(*question, items.clone(), false, window, cx);
-            }
-        })
+        cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event, window, cx| match event {
+                ComposeEvent::Close => {
+                    this.close_composer(cx);
+                    this.sync(cx);
+                    window.focus(&this.focus, cx);
+                }
+                ComposeEvent::Done(event) => this.composed(event, window, cx),
+                ComposeEvent::Pick(question, items) => {
+                    this.open_palette(*question, items.clone(), false, window, cx);
+                }
+            },
+        )
         .detach();
         window.focus(&composer.focus_handle(cx), cx);
         self.composer = Some(composer);
@@ -505,12 +730,16 @@ impl Room {
         if let Some(composer) = self.composer.take()
             && composer.read(cx).has_draft(cx)
         {
-            self.session.update(cx, |session, cx| session.set_notice(Some(Notice::info("Draft kept.")), cx));
+            self.session.update(cx, |session, cx| {
+                session.set_notice(Some(Notice::info("Draft kept.")), cx)
+            });
         }
     }
 
     fn composed(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composer) = self.composer.take() else { return };
+        let Some(composer) = self.composer.take() else {
+            return;
+        };
         let id = event.op_id.clone();
         let text = match composer.read(cx).purpose() {
             Purpose::NewTask { .. } => {
@@ -519,7 +748,11 @@ impl Room {
             }
             Purpose::NewProject => {
                 self.go(View::Projects, window, cx);
-                let created = self.pane().rows.iter().position(|row| matches!(row, Row::Project(p) if *p == id));
+                let created = self
+                    .pane()
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, Row::Project(p) if *p == id));
                 if let Some(index) = created {
                     self.select(index, cx);
                 }
@@ -542,9 +775,12 @@ impl Room {
         if self.view == View::Inbox
             && let Some(task_id) = event.activity.task_id.clone()
         {
-            notice = notice.action("Show", move |_, cx| cx.emit(SessionEvent::Show(task_id.clone())));
+            notice = notice.action("Show", move |_, cx| {
+                cx.emit(SessionEvent::Show(task_id.clone()))
+            });
         }
-        self.session.update(cx, |session, cx| session.set_notice(Some(notice), cx));
+        self.session
+            .update(cx, |session, cx| session.set_notice(Some(notice), cx));
         self.sync(cx);
         window.focus(&self.focus, cx);
     }
@@ -591,19 +827,49 @@ impl Room {
         let detail = self.detail.read(cx);
         let mut items = Vec::new();
         if let Some(task) = detail.task_id().and_then(|id| state.tasks.get(id)) {
-            let case = Case { session, state: &state, task, about: detail.about() };
-            items.extend(TABLE.iter().filter(|(verb, ..)| case.offer(*verb).is_ok()).map(|(verb, ..)| {
-                let verb = *verb;
-                action(case.label(verb), Do(verb)).key(verb.cap())
-            }));
+            let case = Case {
+                session,
+                state: &state,
+                task,
+                about: detail.about(),
+            };
+            items.extend(
+                TABLE
+                    .iter()
+                    .filter(|(verb, ..)| case.offer(*verb).is_ok())
+                    .map(|(verb, ..)| {
+                        let verb = *verb;
+                        action(case.label(verb), Do(verb)).key(verb.cap())
+                    }),
+            );
             items.push(action("Read", Read).key("space"));
             items.push(action("Copy as Markdown", CopyMarkdown).key("⇧⌘C"));
+        }
+        let pane = &self.panes[self.view as usize];
+        if let Some(Row::Inbox(item)) = pane.rows.get(pane.index)
+            && !item.acked
+        {
+            items.push(action("Mark as read", Clear).key("X"));
         }
         items.push(action("New task", NewTask).key("N"));
         items.push(action("New project", NewProject).key("⇧N"));
         items.extend(View::ALL.map(|view| action(view.label(), Go(view)).key(view.key())));
         items.push(action("Filter tasks", Facets).key("F"));
+        items.push(action("Invite someone", Invite));
+        items.push(action("Add an agent", AddAgent));
         items.push(action("Settings", ShowSettings).key("⌘,"));
+        let this = cx.weak_entity();
+        items.extend(Page::ALL.map(|(page, label)| {
+            let this = this.clone();
+            let turn = move |window: &mut Window, cx: &mut App| {
+                let turn = |this: &mut Self, cx: &mut Context<Self>| {
+                    this.show_settings(window, cx)
+                        .update(cx, |settings, cx| settings.turn_to(page, cx));
+                };
+                this.update(cx, turn).ok();
+            };
+            Item::new(label, turn).detail("Settings")
+        }));
         items.push(action("Switch workspace", Workspaces).key("⇧⌘O"));
         if !session.is_online() {
             items.push(action("Reconnect", Reconnect).key("⌘R"));
@@ -611,11 +877,12 @@ impl Room {
         #[cfg(feature = "demo")]
         if session.demo().is_some() {
             use crate::demo::Server;
-            let steps: [(&str, fn(&Server)); 3] =
-                [("Demo: next event", Server::next_move), ("Demo: go offline", Server::go_offline), (
-                    "Demo: reconnect",
-                    Server::reconnect,
-                )];
+            type DemoStep = (&'static str, fn(&Server));
+            let steps: [DemoStep; 3] = [
+                ("Demo: next event", Server::next_move),
+                ("Demo: go offline", Server::go_offline),
+                ("Demo: reconnect", Server::reconnect),
+            ];
             items.extend(steps.map(|(label, step)| {
                 Item::new(label, move |_, cx| {
                     if let Some(server) = Session::global(cx).read(cx).demo() {
@@ -629,7 +896,16 @@ impl Room {
             let this = this.clone();
             move |project_id, window, cx| {
                 this.update(cx, |this, cx| {
-                    this.edit_filter(|f| *f = Filter { project_id, ..Filter::default() }, window, cx);
+                    this.edit_filter(
+                        |f| {
+                            *f = Filter {
+                                project_id,
+                                ..Filter::default()
+                            }
+                        },
+                        window,
+                        cx,
+                    );
                 })
                 .ok();
             }
@@ -639,15 +915,27 @@ impl Room {
         tasks.sort_by_key(|t| (t.status.is_closed(), std::cmp::Reverse(t.updated_at)));
         items.extend(tasks.into_iter().map(|task| {
             let (this, id) = (this.clone(), task.id.clone());
-            Item::new(format!("{} #{}", task.title, task.number), move |window, cx| {
-                this.update(cx, |this, cx| this.show_task(id.clone(), window, cx)).ok();
-            })
+            Item::new(
+                format!("{} #{}", task.title, task.number),
+                move |window, cx| {
+                    this.update(cx, |this, cx| this.show_task(id.clone(), window, cx))
+                        .ok();
+                },
+            )
             .detail(status_word(task.status_at(session.now())))
         }));
-        self.open_palette("Find a command, a task or any text", items, true, window, cx);
+        self.open_palette(
+            "Find a command, a task or any text",
+            items,
+            true,
+            window,
+            cx,
+        );
     }
 
     fn show_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session
+            .update(cx, |session, cx| session.refresh_profiles(cx));
         let session = self.session.read(cx);
         let current = session.profile().map(|p| p.id.clone());
         let mut items: Vec<_> = session
@@ -656,10 +944,15 @@ impl Room {
             .cloned()
             .map(|profile| {
                 let on = Some(&profile.id) == current.as_ref();
-                let host = profile.endpoint.as_ref().map(|e| e.host().to_owned()).unwrap_or_default();
+                let host = profile
+                    .endpoint
+                    .as_ref()
+                    .map(|e| e.host().to_owned())
+                    .unwrap_or_default();
                 Item::new(profile.name.clone(), move |_, cx| {
                     if !on {
-                        Session::global(cx).update(cx, |session, cx| session.open(profile.clone(), cx));
+                        Session::global(cx)
+                            .update(cx, |session, cx| session.open(profile.clone(), cx));
                     }
                 })
                 .detail(host)
@@ -669,12 +962,15 @@ impl Room {
         items.push(Item::new("Create or join another workspace", |_, cx| {
             Session::global(cx).update(cx, |session, cx| session.onboard(cx));
         }));
-        let this = cx.weak_entity();
-        items.push(Item::new("Invite someone", move |window, cx| {
-            this.update(cx, |this, cx| this.invite(window, cx)).ok();
-        }));
+        items.push(action("Invite someone", Invite));
         items.push(action("Settings", ShowSettings).key("⌘,"));
-        self.open_palette("Switch workspace, or change this one", items, false, window, cx);
+        self.open_palette(
+            "Switch workspace, or change this one",
+            items,
+            false,
+            window,
+            cx,
+        );
     }
 
     // ------------------------------------------------------------ steps in and out
@@ -686,7 +982,16 @@ impl Room {
         }
         let pane = self.pane();
         if let Some(Row::Project(id)) = pane.rows.get(pane.index).cloned() {
-            return self.edit_filter(|f| *f = Filter { project_id: Some(id), ..Filter::default() }, window, cx);
+            return self.edit_filter(
+                |f| {
+                    *f = Filter {
+                        project_id: Some(id),
+                        ..Filter::default()
+                    }
+                },
+                window,
+                cx,
+            );
         }
         self.in_detail = pane.selected.is_some();
         cx.notify();
@@ -702,9 +1007,7 @@ impl Room {
         } else if self.in_detail {
             self.in_detail = false;
         } else if self.pane().filter != Filter::default() {
-            let input = self.pane().input.clone();
-            input.update(cx, |input, cx| input.set_text("", cx));
-            self.pane().filter = Filter::default();
+            return self.clear_filter(window, cx);
         }
         self.sync(cx);
         window.focus(&self.focus, cx);
@@ -716,7 +1019,8 @@ impl Room {
         if pressed && window.last_input_was_keyboard() || self.settings.is_some() {
             return cx.propagate();
         }
-        self.detail.update(cx, |detail, cx| detail.toggle_reading(cx));
+        self.detail
+            .update(cx, |detail, cx| detail.toggle_reading(cx));
         if self.composer.is_none() {
             window.focus(&self.focus, cx);
         }
@@ -733,20 +1037,28 @@ impl Room {
         if let Some(Row::Inbox(item)) = pane.rows.get(pane.index)
             && !item.acked
         {
-            let command = Command::AckInbox { item_ids: vec![item.id.clone()] };
-            self.session.update(cx, |session, cx| session.act(command, None, cx));
+            let command = Command::AckInbox {
+                item_ids: vec![item.id.clone()],
+            };
+            self.session
+                .update(cx, |session, cx| session.act(command, None, cx));
         }
     }
 
     fn resize(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) {
         let most = f32::from(window.viewport_size().width) - DETAIL_MIN;
         let width = width.min(most).max(LIST_MIN);
-        self.session.update(cx, |session, cx| session.edit_prefs(|prefs| prefs.list_width = width, cx));
+        self.session.update(cx, |session, cx| {
+            session.edit_prefs(|prefs| prefs.list_width = width, cx)
+        });
     }
 
     fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Settings> {
         self.close_composer(cx);
-        let settings = cx.new(|cx| Settings::new(self.session.clone(), window, cx));
+        // Open already, it keeps its page and what is typed there.
+        let settings = self.settings.clone();
+        let settings = settings
+            .unwrap_or_else(|| cx.new(|cx| Settings::new(self.session.clone(), window, cx)));
         self.settings = Some(settings.clone());
         window.focus(&self.focus, cx);
         cx.notify();
@@ -754,40 +1066,61 @@ impl Room {
     }
 
     fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_settings(window, cx).update(cx, |settings, cx| settings.invite(window, cx));
+        self.show_settings(window, cx)
+            .update(cx, |settings, cx| settings.invite(window, cx));
     }
 
     // ------------------------------------------------------------ drawing
 
-    /// The top line: the views, who is here, and what is always at hand. It also moves the window.
+    /// The top line: where to go on the left, and what is always at hand on the right. It also moves the window. What
+    /// makes something new stands in the list that it goes to.
     fn strip(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
         let state = session.state();
-        let left = if window.is_fullscreen() { 10. } else { TRAFFIC_LIGHTS };
-        let wide = window.viewport_size().width > px(960.);
+        let left = if window.is_fullscreen() {
+            16.
+        } else {
+            TRAFFIC_LIGHTS
+        };
+        // In a narrower window people give way first, then the length of the search field, then the name of the workspace.
+        // The words that lead somewhere stay.
+        let width = f32::from(window.viewport_size().width);
+        let (roomy, narrow) = (width >= 1100., width < 820.);
+        let shown = match width {
+            ..880. => 0,
+            ..1100. => 3,
+            _ => PEOPLE_SHOWN,
+        };
+        let tight = |el: Stateful<Div>| if roomy { el } else { el.px(px(8.)) };
 
         let tabs = View::ALL.map(|view| {
             let on = self.settings.is_none() && self.view == view;
             let count = (view == View::Inbox && self.waiting > 0).then_some(self.waiting);
-            tab(view.label(), view.label(), on)
-                .px(px(10.))
+            tight(nav(view.label(), view.label(), on))
                 .when_some(count, |el, n| {
                     el.gap(px(6.))
                         .aria_label(format!("{}, {n} waiting", view.label()))
-                        .child(div().type_label().text_color(color::FAINT).child(n.to_string()))
+                        .child(
+                            div()
+                                .type_label()
+                                .text_color(color::FAINT)
+                                .child(n.to_string()),
+                        )
                 })
+                .child(self.wave.source(view as usize))
                 .tooltip(tooltip(format!("{}  {}", view.label(), view.key())))
+                // Every click on a tab arrives here, also on the open one, and nothing else does.
                 .on_click(cx.listener(move |this, _, window, cx| this.go(view, window, cx)))
         });
 
-        let people = session.people();
-        let hidden = people.len().saturating_sub(PEOPLE_SHOWN);
-        let person = |person: &Person| {
+        let people = if shown == 0 { vec![] } else { session.people() };
+        let hidden = people.len().saturating_sub(shown);
+        let person = |person: &&Person| {
             let name = session.who(&state, &person.actor);
-            let (mark, doing) = match person.status {
-                PresenceStatus::Working => (Presence::Active, "is working"),
-                PresenceStatus::Online => (Presence::Online, "is here"),
-                PresenceStatus::Idle => (Presence::Away, "is away"),
+            let doing = match person.status {
+                PresenceStatus::Working => "is working",
+                PresenceStatus::Online => "is here",
+                PresenceStatus::Idle => "is away",
             };
             let task = person.task_id.as_ref().and_then(|id| state.tasks.get(id));
             let about = match task {
@@ -796,45 +1129,114 @@ impl Room {
             };
             let task_id = person.task_id.clone().filter(|_| task.is_some());
             div()
-                .id(SharedString::from(format!("person-{}", person.actor.principal_id())))
+                .id(SharedString::from(format!(
+                    "person-{}",
+                    person.actor.principal_id()
+                )))
                 .role(gpui::Role::Image)
                 .aria_label(about.clone())
                 .tooltip(tooltip(about))
-                .child(avatar(&name, person.actor.kind == ActorKind::Agent, mark))
+                // Always there, so that the focus moves nothing. It has the shape of the portrait.
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .rounded_full()
+                .child(Face::actor(&person.actor).draw(session, 24.))
                 .when_some(task_id, |el, id| {
-                    el.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| this.show_task(id.clone(), window, cx)))
+                    el.role(gpui::Role::Button)
+                        .tab_stop(true)
+                        .focusable()
+                        .focus_visible(|s| s.border_color(color::ACTION))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_task(id.clone(), window, cx)
+                        }))
                 })
         };
-        let people = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .mr(px(10.))
-            .children(people.iter().take(PEOPLE_SHOWN).map(person))
-            .when(hidden > 0, |el| el.child(div().type_label().text_color(color::FAINT).child(format!("+{hidden}"))));
+        let people = (!people.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .mr(px(8.))
+                .children(people.iter().take(shown).map(person))
+                .when(hidden > 0, |el| {
+                    el.child(
+                        div()
+                            .type_label()
+                            .text_color(color::FAINT)
+                            .child(format!("+{hidden}")),
+                    )
+                })
+        });
 
-        let words = |tint| div().flex().flex_none().items_center().gap(px(7.)).mr(px(6.)).text_color(tint);
         let connection = match session.status() {
             Status::Ready => None,
-            Status::Connecting { .. } => {
-                Some(words(color::MUTED).child(loader(px(10.), color::MUTED)).child("Connecting"))
-            }
-            Status::Offline { .. } | Status::Closed { .. } => Some(
-                words(color::ACTION).child(icon(Icon::WifiOff, color::ACTION).size(GLYPH)).child("Offline").child(hint(
-                    "Try to connect again  ⌘R",
-                    Button::new("reconnect", "Retry").quiet().on_click(dispatch(Reconnect)),
-                )),
+            Status::Connecting { .. } => Some(
+                div()
+                    .id("connecting")
+                    .role(gpui::Role::Status)
+                    .aria_label("Connecting")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(7.))
+                    .mr(px(6.))
+                    .text_color(color::MUTED)
+                    .child(orb("connecting", Orb::Connecting, OrbSize::Inline))
+                    .when(!narrow, |el| el.child("Connecting"))
+                    .into_any_element(),
             ),
+            Status::Offline { .. } | Status::Closed { .. } => {
+                let label = if roomy {
+                    "Offline. Reconnect"
+                } else {
+                    "Offline"
+                };
+                let button = Button::new("reconnect", label)
+                    .danger()
+                    .on_click(dispatch(Reconnect));
+                Some(hint("Try to connect again  ⌘R", button).into_any_element())
+            }
         };
-        let new_task = if wide {
-            let button = Button::new("new-task", "New task").key("N").on_click(dispatch(NewTask));
-            hint("Write a new task  N", button).into_any_element()
-        } else {
-            IconButton::new("new-task", Icon::Plus, "New task  N").on_click(dispatch(NewTask)).into_any_element()
-        };
-        let name = state.workspace.as_ref().map(|w| war_core::snippet(&w.name, 40)).unwrap_or_default();
+
+        // Also for a single workspace, because the next one is created or joined from here.
+        let name = state.workspace.as_ref().map_or("", |w| &w.name).to_owned();
+        let workspace = tab("workspace", "", false)
+            .layout_probe("workspace")
+            .role(gpui::Role::Button)
+            .aria_label(format!("Switch workspace: {name}"))
+            .flex_shrink(1.)
+            .min_w(px(60.))
+            .max_w(px(200.))
+            .tooltip(tooltip(format!("{name}. Switch workspace  ⇧⌘O")))
+            .on_click(dispatch(Workspaces))
+            // Text directly in a flex row is cut without an ellipsis.
+            .child(div().min_w_0().truncate().child(if narrow {
+                "Workspace".to_owned()
+            } else {
+                name
+            }));
+        // It looks like the field that it opens.
+        let search = tab("search", "Search", false)
+            .role(gpui::Role::Button)
+            .aria_label("Search and commands")
+            .justify_between()
+            .gap(px(10.))
+            .pl(px(10.))
+            .bg(color::HOVER)
+            .border_color(color::FRAME)
+            // Shorter by all that it can be before the name of the workspace loses a letter.
+            .when(!narrow, |el| {
+                el.w(px(220.)).flex_shrink(9999.).child(keycap("⌘K"))
+            })
+            .tooltip(tooltip("Find a task, a text or a command  ⌘K"))
+            .on_click(dispatch(Commands));
+        let settings = tight(nav("settings", "Settings", self.settings.is_some()))
+            .layout_probe("settings")
+            .role(gpui::Role::Button)
+            .tooltip(tooltip("You, members, agents and this workspace  ⌘,"))
+            .on_click(dispatch(ShowSettings));
 
         div()
             .flex()
@@ -842,71 +1244,157 @@ impl Room {
             .items_center()
             .h(BAR)
             .child(drag_area().w(px(left)))
-            .child(div().id("views").role(gpui::Role::TabList).flex().flex_none().gap(px(2.)).children(tabs))
-            .child(drag_area().flex_1())
             .child(
                 div()
+                    .id("views")
+                    .layout_probe("views")
+                    .role(gpui::Role::TabList)
+                    .aria_label("Views")
                     .flex()
                     .flex_none()
+                    .gap(px(if roomy { 4. } else { 2. }))
+                    .children(tabs),
+            )
+            .child(drag_area().flex_1().min_w(px(16.)))
+            .child(
+                div()
+                    .layout_probe("tools")
+                    .flex()
+                    .min_w_0()
                     .items_center()
-                    .gap(px(4.))
-                    .pr(px(10.))
+                    .gap(px(if narrow { 2. } else { 8. }))
+                    .pr(px(12.))
                     .children(connection)
-                    .child(people)
-                    .child(
-                        IconButton::new("commands", Icon::Search, "Search and commands  ⌘K").on_click(dispatch(Commands)),
-                    )
-                    .child(new_task)
-                    .child(hint(
-                        "Workspaces and settings  ⇧⌘O",
-                        Button::new("workspace", name).quiet().on_click(dispatch(Workspaces)),
-                    )),
+                    .children(people)
+                    .child(workspace)
+                    .child(search)
+                    .child(settings),
             )
     }
 
+    /// A list, and above it what makes it shorter or adds to it.
     fn list(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = self.view;
-        let me = self.session.read(cx).me().member_id.clone();
+        let session = self.session.read(cx);
+        let me = session.me().member_id.clone();
+        let archived = session
+            .state()
+            .projects
+            .values()
+            .any(|p| p.archived_at.is_some());
+        let roomy = session.prefs.list_width >= 380.;
         let (count, filter) = (self.pane().rows.len(), self.pane().filter.clone());
-        let input = self.pane().input.clone();
-        let searching = input.focus_handle(cx).is_focused(window) || !filter.text.is_empty();
-        let mine = filter.member_id.as_ref() == Some(&me);
-        let glyph = if searching { color::TEXT } else { color::FAINT };
-        let bar = div()
-            .key_context("Filter")
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(BAR)
-            .pl(px(19.))
-            .pr(px(10.))
-            .gap(px(10.))
-            .child(icon(Icon::Search, glyph).size(GLYPH))
-            .child(div().flex_1().min_w_0().child(input))
-            .when(view == View::Tasks, |el| {
-                let toggle = |id: &'static str, on: bool| tab(id, id, on).role(gpui::Role::Button);
-                el.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(toggle("Mine", mine).on_click(cx.listener(move |this, _, window, cx| {
-                            let member_id = (!mine).then(|| me.clone());
-                            this.edit_filter(|f| f.member_id = member_id, window, cx);
-                        })))
-                        .child(toggle("Finished", filter.closed).on_click(cx.listener(|this, _, window, cx| {
-                            this.edit_filter(|f| f.closed ^= true, window, cx);
-                        })))
-                        .child(IconButton::new("facets", Icon::Filter, "Show only…  F").on_click(dispatch(Facets))),
+        let search = self.pane().input.clone().map(|input| {
+            let handle = input.focus_handle(cx);
+            let focused = handle.is_focused(window);
+            let typed = !filter.text.is_empty();
+            field(focused)
+                .id("filter")
+                .flex_1()
+                .when(!focused, |el| el.tooltip(tooltip("Filter this list  ⌘F")))
+                .on_click(move |_, window, cx| window.focus(&handle, cx))
+                .child(
+                    icon(
+                        Icon::Search,
+                        if focused || typed {
+                            color::TEXT
+                        } else {
+                            color::FAINT
+                        },
+                    )
+                    .size(GLYPH),
                 )
-            });
-        let chips = if view == View::Tasks { self.chips(&filter, mine, cx) } else { vec![] };
+                .child(div().flex_1().min_w_0().child(input.clone()))
+                .when(typed, |el| {
+                    let clear = tab("clear-text", "Clear", false)
+                        .role(gpui::Role::Button)
+                        .h(px(20.))
+                        .px(px(6.))
+                        .mr(px(-6.));
+                    el.child(clear.on_click(cx.listener(move |this, _, window, cx| {
+                        this.clear_search(cx);
+                        window.focus(&input.focus_handle(cx), cx);
+                    })))
+                })
+        });
+        let add = |button: Button, about: &'static str, key: &'static str| {
+            hint(about, if roomy { button.key(key) } else { button })
+        };
+        let new = match view {
+            View::Projects => {
+                let button = Button::new("new-project", "New project");
+                let button = button.on_click(dispatch(NewProject));
+                Some(add(button, "Create a project  ⇧N", "⇧N"))
+            }
+            View::Tasks => {
+                let button = Button::new("new-task", "New task").on_click(dispatch(NewTask));
+                Some(add(button, "Write a new task  N", "N"))
+            }
+            View::Inbox | View::Activity => None,
+        };
+
+        let clear = |label| {
+            let button = Button::new("clear", label)
+                .on_click(cx.listener(|this, _, window, cx| this.clear_filter(window, cx)));
+            hint("Show everything in this list", button)
+        };
+        let mut tools: Vec<AnyElement> = vec![];
+        if view == View::Projects && archived {
+            let toggle =
+                switch("Show archived", filter.closed).on_click(cx.listener(|this, _, _, cx| {
+                    this.pane().filter.closed ^= true;
+                    this.refresh_filtered_rows(cx);
+                }));
+            tools.push(toggle.into_any_element());
+        }
+        if view == View::Tasks {
+            let mine = filter.member_id.as_ref() == Some(&me);
+            let my_tasks =
+                switch("My tasks", mine).on_click(cx.listener(move |this, _, window, cx| {
+                    let member_id = (!mine).then(|| me.clone());
+                    this.edit_filter(|f| f.member_id = member_id, window, cx);
+                }));
+            let finished = switch("Show finished", filter.closed).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.edit_filter(|f| f.closed ^= true, window, cx);
+                },
+            ));
+            let add = Button::new("facets", "Add filter")
+                .quiet()
+                .on_click(dispatch(Facets));
+            let add = hint("By status, priority, project or person  F", add);
+            tools.extend([
+                my_tasks.into_any_element(),
+                finished.into_any_element(),
+                add.into_any_element(),
+            ]);
+            tools.extend(self.chips(&filter, mine, cx));
+            // With nothing to list, the button is below, beside the reason.
+            if count > 0
+                && filter
+                    != (Filter {
+                        text: filter.text.clone(),
+                        ..Filter::default()
+                    })
+            {
+                tools.push(clear("Clear filters").into_any_element());
+            }
+        }
+
         let body = if count == 0 {
-            let clear = Button::new("clear", "Clear the filter").on_click(cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus, cx);
-                this.back(window, cx);
-            }));
+            let project = Filter {
+                project_id: filter.project_id.clone(),
+                ..Filter::default()
+            };
+            let (why, label) = match view {
+                View::Projects => ("No project matches.", "Clear filter"),
+                View::Tasks if filter == project => {
+                    ("This project has no open tasks.", "Show all tasks")
+                }
+                View::Tasks => ("No task matches these filters.", "Clear filters"),
+                // Without a filter, Activity never gets here.
+                View::Inbox | View::Activity => ("Nothing in your inbox matches.", "Clear filter"),
+            };
             div()
                 .px(px(19.))
                 .pt(px(8.))
@@ -915,87 +1403,150 @@ impl Room {
                 .items_start()
                 .gap(px(12.))
                 .text_color(color::MUTED)
-                .child("Nothing matches.")
-                .child(hint("Show everything  esc", clear))
+                .child(why)
+                .child(clear(label))
                 .into_any_element()
         } else {
-            let rows = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| this.rows(range, cx));
-            let rows = uniform_list(view.label(), count, rows).track_scroll(&self.pane().scroll).size_full();
-            div().id("list").role(gpui::Role::List).aria_label(view.label()).size_full().child(rows).into_any_element()
+            let rows = cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                this.rows(range, cx)
+            });
+            let rows = uniform_list(view.label(), count, rows)
+                .track_scroll(&self.pane().scroll)
+                .size_full();
+            div()
+                .id("list")
+                .role(gpui::Role::List)
+                .aria_label(view.label())
+                .size_full()
+                .child(rows)
+                .into_any_element()
         };
+        // The field is as wide as the highlight of a row, so that its text starts where theirs does.
+        let line = || div().flex().flex_none().items_center().px(px(8.));
         div()
+            .layout_probe("list")
             .size_full()
             .flex()
             .flex_col()
-            .child(bar)
-            .when(!chips.is_empty(), |el| {
-                el.child(div().flex().flex_none().flex_wrap().gap(px(4.)).pl(px(18.)).pr(px(12.)).pb(px(8.)).children(chips))
+            .map(|el| match search {
+                Some(search) => el.child(
+                    line()
+                        .key_context("Filter")
+                        .h(BAR)
+                        .gap(px(8.))
+                        .child(search)
+                        .children(new),
+                ),
+                // The first line stands level with the head of the document.
+                None => el.pt((BAR - px(view.row_height())) / 2.),
             })
-            .child(div().flex_1().min_h_0().child(body))
+            .when(!tools.is_empty(), |el| {
+                el.child(line().flex_wrap().gap(px(6.)).pb(px(8.)).children(tools))
+            })
+            .child(div().layout_probe("rows").flex_1().min_h_0().child(body))
     }
 
     /// The facets that hold now, each with a way to take it away.
     fn chips(&self, filter: &Filter, mine: bool, cx: &Context<Self>) -> Vec<AnyElement> {
-        let state = self.session.read(cx).state();
-        let mut chips: Vec<(String, fn(&mut Filter))> = vec![];
-        if let Some(project) = filter.project_id.as_ref().and_then(|id| state.projects.get(id)) {
-            chips.push((project.name.clone(), |f| f.project_id = None));
+        let session = self.session.read(cx);
+        let state = session.state();
+        type Chip = (String, Option<Face>, fn(&mut Filter));
+        let mut chips: Vec<Chip> = vec![];
+        if let Some(project) = filter
+            .project_id
+            .as_ref()
+            .and_then(|id| state.projects.get(id))
+        {
+            chips.push((project.name.clone(), None, |f| f.project_id = None));
         }
-        if let Some(member) = filter.member_id.as_ref().filter(|_| !mine).and_then(|id| state.members.get(id)) {
-            chips.push((member.name.clone(), |f| f.member_id = None));
+        if let Some(member) = filter
+            .member_id
+            .as_ref()
+            .filter(|_| !mine)
+            .and_then(|id| state.members.get(id))
+        {
+            chips.push((
+                member.name.clone(),
+                Some(Face::Person(member.id.clone())),
+                |f| f.member_id = None,
+            ));
         }
         if let Some(status) = filter.status {
-            chips.push((status_word(status).into(), |f| f.status = None));
+            chips.push((status_word(status).into(), None, |f| f.status = None));
         }
         if filter.blocked {
-            chips.push(("Blocked".into(), |f| f.blocked = false));
+            chips.push(("Blocked".into(), None, |f| f.blocked = false));
         }
         if filter.min_priority.is_some() {
-            chips.push(("High or urgent".into(), |f| f.min_priority = None));
+            chips.push(("High or urgent".into(), None, |f| f.min_priority = None));
         }
-        let chip = |(index, (label, clear)): (usize, (String, fn(&mut Filter)))| {
-            let remove = IconButton::new(("chip", index), Icon::Cross, format!("Remove the filter {label}"));
+        let chip = |(index, (label, face, clear)): (usize, Chip)| {
+            let remove = IconButton::new(
+                ("chip", index),
+                Icon::Cross,
+                format!("Remove the filter {label}"),
+            );
             div()
+                .id(("filter", index))
+                .max_w_full()
                 .flex()
                 .items_center()
                 .h(px(28.))
                 .pl(px(10.))
                 .rounded(RADIUS)
                 .bg(color::FRAME)
-                .child(label)
-                .child(remove.on_click(cx.listener(move |this, _, window, cx| this.edit_filter(clear, window, cx))))
+                .children(face.map(|face| face.draw(session, SMALL).mr(px(6.))))
+                .child(one_line("label", label))
+                .child(remove.on_click(
+                    cx.listener(move |this, _, window, cx| this.edit_filter(clear, window, cx)),
+                ))
                 .into_any_element()
         };
         chips.into_iter().enumerate().map(chip).collect()
     }
 
     fn rows(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if self.pane().rows.get(range.clone()).is_some_and(|rows| rows.contains(&Row::Earlier)) {
+        if self
+            .pane()
+            .rows
+            .get(range.clone())
+            .is_some_and(|rows| rows.contains(&Row::Earlier))
+        {
             self.load_earlier(cx);
         }
         let active = !self.scrolls_detail(cx);
         let session = self.session.read(cx);
         let state = session.state();
-        let scene = Scene { session, state: &state, now: session.now(), live: &self.live };
+        let scene = Scene {
+            session,
+            state: &state,
+            now: session.now(),
+            live: &self.live,
+        };
         let pane = &self.panes[self.view as usize];
         let rows = range.filter_map(|index| Some((index, pane.rows.get(index)?)));
         rows.map(|(index, item)| {
             let selected = pane.selected.is_some() && index == pane.index;
             let row = scene.row(index, item, selected);
-            let slot = div().w_full().h(px(self.view.row_height())).px(px(8.)).py(px(1.));
+            let slot = div()
+                .w_full()
+                .h(px(self.view.row_height()))
+                .px(px(8.))
+                .py(px(1.));
             if item.key().is_none() {
                 return slot.child(row).into_any_element();
             }
             // The selection fades while the keys belong to the document.
-            slot.child(row.when(selected && !active, |el| el.bg(color::HOVER)).on_click(cx.listener(
-                move |this, event: &ClickEvent, window, cx| {
-                    window.focus(&this.focus, cx);
-                    this.select(index, cx);
-                    if event.click_count() == 2 {
-                        this.open(window, cx);
-                    }
-                },
-            )))
+            slot.child(
+                row.when(selected && !active, |el| el.bg(color::HOVER))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.select(index, cx);
+                        if event.click_count() == 2 {
+                            this.open(window, cx);
+                        }
+                    })),
+            )
             .into_any_element()
         })
         .collect()
@@ -1012,44 +1563,76 @@ impl Room {
         let session = self.session.read(cx);
         let state = session.state();
         let fresh = state.tasks.is_empty();
-        let admin = state.members.get(&session.me().member_id).is_some_and(|m| m.role == Role::Admin);
+        let admin = state
+            .members
+            .get(&session.me().member_id)
+            .is_some_and(|m| m.role == Role::Admin);
         let (title, text) = match self.view {
             View::Inbox | View::Tasks if fresh => (
                 "Start with a task",
-                "Write down what has to be done. People and agents claim it, submit their work, and review each other.",
+                "People and agents claim it, submit work, and review each other.",
             ),
-            View::Inbox => ("Nothing needs you", "Assignments, reviews and questions for you appear here."),
-            View::Tasks => ("Everything is done", "There is no open task. Finished ones are kept, with all their work."),
-            View::Projects => ("No projects yet", "A project keeps the tasks for one goal together."),
-            View::Activity => ("Nothing has happened yet", "Everything that people and agents do appears here."),
+            View::Inbox => (
+                "Nothing needs you",
+                "Assignments, reviews and questions for you appear here.",
+            ),
+            View::Tasks => (
+                "Everything is done",
+                "Finished tasks are kept, with all their work.",
+            ),
+            View::Projects => (
+                "No projects yet",
+                "A project keeps the tasks for one goal together.",
+            ),
+            View::Activity => (
+                "Nothing has happened yet",
+                "Everything that people and agents do appears here.",
+            ),
         };
         let button = |label: &'static str, main: bool| {
             let button = Button::new(label, label);
             if main { button.primary() } else { button }
         };
         let new_task = |main| {
-            let button = button("Create task", main).key("N").on_click(dispatch(NewTask));
+            let button = button("Create task", main)
+                .key("N")
+                .on_click(dispatch(NewTask));
             hint("Write a new task  N", button).into_any_element()
         };
         let buttons = match self.view {
             View::Inbox if !fresh => vec![
                 new_task(false),
-                hint("Tasks  3", button("See all tasks", false).on_click(dispatch(Go(View::Tasks)))).into_any_element(),
+                hint(
+                    "Tasks  3",
+                    button("See all tasks", false).on_click(dispatch(Go(View::Tasks))),
+                )
+                .into_any_element(),
             ],
             View::Tasks if !fresh => {
                 let closed = cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.edit_filter(|f| f.closed = true, window, cx);
                 });
-                vec![new_task(true), button("Show finished tasks", false).on_click(closed).into_any_element()]
+                vec![
+                    new_task(true),
+                    button("Show finished tasks", false)
+                        .on_click(closed)
+                        .into_any_element(),
+                ]
             }
             View::Projects => {
-                let button = button("Create project", true).key("⇧N").on_click(dispatch(NewProject));
+                let button = button("Create project", true)
+                    .key("⇧N")
+                    .on_click(dispatch(NewProject));
                 vec![hint("Create project  ⇧N", button).into_any_element()]
             }
             _ => {
-                let invite = cx.listener(|this, _: &ClickEvent, window, cx| this.invite(window, cx));
+                let invite =
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.invite(window, cx));
                 let invite = button("Invite someone", false).on_click(invite);
-                [new_task(true)].into_iter().chain(admin.then(|| invite.into_any_element())).collect()
+                [new_task(true)]
+                    .into_iter()
+                    .chain(admin.then(|| invite.into_any_element()))
+                    .collect()
             }
         };
         // An empty inbox is an achievement, so the mark is drawn. Anywhere else it is only there.
@@ -1067,7 +1650,13 @@ impl Room {
             .pb(px(72.))
             .child(mark)
             .child(div().type_heading().child(title))
-            .child(div().mt(px(6.)).max_w(px(380.)).text_center().text_color(color::MUTED).child(text))
+            .child(
+                one_line("about", text)
+                    .mt(px(6.))
+                    .max_w_full()
+                    .px(px(24.))
+                    .text_color(color::MUTED),
+            )
             .child(div().mt(px(22.)).flex().gap(px(8.)).children(buttons))
             .into_any_element()
     }
@@ -1076,11 +1665,23 @@ impl Room {
     fn toast(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let session = self.session.read(cx);
         let notice = session.notice()?;
-        let (glyph, tint) =
-            if notice.failed { (Icon::AlertCircle, color::ACTION) } else { (Icon::Check, color::MUTED) };
+        let (glyph, tint) = if notice.failed {
+            (Icon::AlertCircle, color::ACTION)
+        } else {
+            (Icon::Check, color::MUTED)
+        };
+        // An error is never cut.
+        let text = match notice.failed {
+            true => div().id("text").min_w_0().child(notice.text.clone()),
+            false => one_line("text", notice.text.clone()),
+        };
         let toast = div()
             .id("notice")
-            .role(if notice.failed { gpui::Role::Alert } else { gpui::Role::Status })
+            .role(if notice.failed {
+                gpui::Role::Alert
+            } else {
+                gpui::Role::Status
+            })
             .aria_label(notice.text.clone())
             .occlude()
             .absolute()
@@ -1096,21 +1697,37 @@ impl Room {
             .rounded(RADIUS * 1.5)
             .bg(color::FRAME)
             .child(icon(glyph, tint).size(GLYPH))
-            .child(div().flex_1().min_w_0().mr(px(6.)).child(notice.text.clone()))
+            .child(text.flex_1().mr(px(6.)))
             .children(notice.action.as_ref().map(|(label, _)| {
-                Button::new("notice-action", label.clone()).on_click(cx.listener(|this, _, window, cx| {
-                    this.session.update(cx, |session, cx| session.run_notice_action(cx));
-                    window.focus(&this.focus, cx);
-                }))
+                Button::new("notice-action", label.clone()).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.session
+                            .update(cx, |session, cx| session.run_notice_action(cx));
+                        window.focus(&this.focus, cx);
+                    },
+                ))
             }))
-            .child(IconButton::new("dismiss", Icon::Cross, "Dismiss").on_click(cx.listener(|this, _, window, cx| {
-                this.session.update(cx, |session, cx| session.set_notice(None, cx));
-                window.focus(&this.focus, cx);
-            })));
-        Some(toast.with_spring("notice-in", settle(true).from(false), |el, shown| {
-            let shown = shown.0.clamp(0., 1.);
-            el.opacity(shown).bottom(px(8. + 8. * shown))
-        }))
+            .child(
+                IconButton::new("dismiss", Icon::Cross, "Dismiss").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.session
+                            .update(cx, |session, cx| session.set_notice(None, cx));
+                        window.focus(&this.focus, cx);
+                    },
+                )),
+            );
+        // The buttons of a page stay free.
+        let page = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.read(cx).purpose().is_form());
+        let foot = if page { PAGE_FOOT } else { px(0.) };
+        Some(
+            toast.with_spring("notice-in", settle(true).from(false), move |el, shown| {
+                let shown = shown.0.clamp(0., 1.);
+                el.opacity(shown).bottom(foot + px(8. + 8. * shown))
+            }),
+        )
     }
 
     /// What can be done with the document on screen.
@@ -1144,28 +1761,46 @@ impl Room {
                 description: None,
                 archived,
             };
-            let archived = state.projects.get(id).is_some_and(|p| p.archived_at.is_some());
+            let archived = state
+                .projects
+                .get(id)
+                .is_some_and(|p| p.archived_at.is_some());
             let task = Button::new("task", "Add task").on_click(dispatch(NewTask));
-            let mut buttons = vec![hint("Write a task for this project  N", task).into_any_element()];
+            let mut buttons =
+                vec![hint("Write a task for this project  N", task).into_any_element()];
             if session.check(&state, change(None)).is_ok() {
-                let edit = Button::new("edit", "Edit").quiet().on_click(dispatch(Do(Verb::Edit)));
+                let edit = Button::new("edit", "Edit")
+                    .quiet()
+                    .on_click(dispatch(Do(Verb::Edit)));
                 buttons.push(hint("Edit  E", edit).into_any_element());
                 let archive = change(Some(!archived));
                 let label = if archived { "Bring back" } else { "Archive" };
-                let button = Button::new("archive", label).quiet().on_click(cx.listener(move |this, _, _, cx| {
-                    let archive = archive.clone();
-                    this.session.update(cx, |session, cx| session.act(archive, None, cx));
-                }));
+                let button = Button::new("archive", label).quiet().on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let archive = archive.clone();
+                        this.session
+                            .update(cx, |session, cx| session.act(archive, None, cx));
+                    },
+                ));
                 buttons.push(button.into_any_element());
             }
             return Some(row(true, buttons, session.is_sending(id)));
         }
         let task = detail.task_id().and_then(|id| state.tasks.get(id))?;
-        let case = Case { session, state: &state, task, about: detail.about() };
+        let case = Case {
+            session,
+            state: &state,
+            task,
+            about: detail.about(),
+        };
         let primary = case.primary();
         let button = |verb: Verb| {
             let button = Button::new(("verb", verb as usize), case.label(verb));
-            let button = if Some(verb) == primary { button.primary() } else { button.quiet() };
+            let button = if Some(verb) == primary {
+                button.primary()
+            } else {
+                button.quiet()
+            };
             hint(verb.hint(), button.on_click(dispatch(Do(verb)))).into_any_element()
         };
         let mut buttons: Vec<_> = case.bar().into_iter().map(button).collect();
@@ -1174,36 +1809,79 @@ impl Room {
                 .on_click(dispatch(Commands))
                 .into_any_element(),
         );
-        Some(row(primary.is_some(), buttons, session.is_sending(&task.id)))
+        Some(row(
+            primary.is_some(),
+            buttons,
+            session.is_sending(&task.id),
+        ))
     }
 
     /// The right side: what is selected, and below it the text being written or the actions.
     fn detail_pane(&self, window: &Window, cx: &Context<Self>) -> Div {
         let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
-        if let Some(composer) = self.composer.as_ref().filter(|c| c.read(cx).purpose().is_form()) {
-            return pane.child(composer.clone());
-        }
         if *self.detail.read(cx).subject() == Subject::Nothing {
             let faint = Hsla::from(color::TEXT).opacity(0.1);
-            return pane.items_center().justify_center().child(mark(px(200.), faint));
+            return pane
+                .items_center()
+                .justify_center()
+                .child(mark(px(200.), faint));
         }
         pane.child(
-            div().flex_1().min_h_0().w_full().child(self.detail.clone().cached(StyleRefinement::default().size_full())),
+            div().flex_1().min_h_0().w_full().child(
+                self.detail
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            ),
         )
         .child(separator())
-        .map(|el| match &self.composer {
-            Some(composer) => el.child(div().flex_none().max_h(gpui::relative(0.7)).child(composer.clone())),
-            None => el.children(self.actions(window, cx)),
+        .map(|el| {
+            match self
+                .composer
+                .as_ref()
+                .filter(|c| !c.read(cx).purpose().is_form())
+            {
+                Some(composer) => el.child(
+                    div()
+                        .flex_none()
+                        .max_h(gpui::relative(0.7))
+                        .child(composer.clone()),
+                ),
+                None => el.children(self.actions(window, cx)),
+            }
         })
     }
 
     fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(settings) = &self.settings {
-            return div().flex_1().min_h_0().child(settings.clone()).into_any_element();
+            return div()
+                .flex_1()
+                .min_h_0()
+                .child(settings.clone())
+                .into_any_element();
         }
         let empty = self.is_empty();
-        if empty && !self.is_pinned(cx) {
-            return self.nothing(cx);
+        // A document stays while somebody works on it.
+        if empty && (!self.is_pinned(cx) || *self.detail.read(cx).subject() == Subject::Nothing) {
+            // Behind a sheet, the page of an empty view would offer the same thing once more.
+            return if self.composer.is_some() {
+                div().flex_1().into_any_element()
+            } else {
+                self.nothing(cx)
+            };
+        }
+        if self.solo {
+            let list = div()
+                .size_full()
+                .max_w(px(850.))
+                .mx_auto()
+                .child(self.list(window, cx));
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(px(16.))
+                .child(list)
+                .into_any_element();
         }
         let alone = empty || self.detail.read(cx).is_reading();
         let most = (f32::from(window.viewport_size().width) - DETAIL_MIN).max(LIST_MIN);
@@ -1215,8 +1893,16 @@ impl Room {
             .overflow_hidden()
             .flex()
             .justify_end()
-            .child(div().w(width).h_full().flex_none().child(self.list(window, cx)))
-            .with_spring("list", settle(!alone), move |el, open| el.w(width * open.0.clamp(0., 1.)));
+            .child(
+                div()
+                    .w(width)
+                    .h_full()
+                    .flex_none()
+                    .child(self.list(window, cx)),
+            )
+            .with_spring("list", settle(!alone), move |el, open| {
+                el.w(width * open.0.clamp(0., 1.))
+            });
         let handle = div()
             .id("divider")
             .relative()
@@ -1256,9 +1942,15 @@ impl Room {
             .min_h_0()
             .w_full()
             .flex()
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Divider>, window, cx| {
-                this.resize(f32::from(event.event.position.x - event.bounds.left()), window, cx);
-            }))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<Divider>, window, cx| {
+                    this.resize(
+                        f32::from(event.event.position.x - event.bounds.left()),
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .child(list)
             .when(!alone, |el| el.child(handle))
             .child(self.detail_pane(window, cx))
@@ -1266,22 +1958,44 @@ impl Room {
     }
 }
 
+/// Something that a list shows or leaves out: outlined, and filled while it is on.
+fn switch(label: &'static str, on: bool) -> Stateful<Div> {
+    let button = nav(label, label, on)
+        .h(px(28.))
+        .px(px(9.))
+        .role(gpui::Role::Button);
+    let button = button.aria_toggled(if on {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    });
+    button.when(!on, |el| el.border_color(color::FRAME))
+}
+
 /// For `on_click`: does what the key for it does.
-pub fn dispatch(action: impl gpui::Action + Clone) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+pub fn dispatch(
+    action: impl gpui::Action + Clone,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx)
 }
 
 /// The same for the palette.
 fn action(label: impl Into<SharedString>, action: impl gpui::Action + Clone) -> Item {
-    Item::new(label, move |window, cx| window.dispatch_action(Box::new(action.clone()), cx))
+    Item::new(label, move |window, cx| {
+        window.dispatch_action(Box::new(action.clone()), cx)
+    })
 }
 
 /// What a command without a form reports back. Only what the screen does not show anyway.
 fn done(verb: Verb, command: &Command, now: i64) -> Option<String> {
-    let until = |lease: &Option<i64>| time::short(now + lease.unwrap_or(war_core::limits::LEASE_DEFAULT_MS));
+    let until = |lease: &Option<i64>| {
+        time::short(now + lease.unwrap_or(war_core::limits::LEASE_DEFAULT_MS))
+    };
     Some(match command {
         Command::ClaimTask { lease_ms, .. } => format!("Yours until {}.", until(lease_ms)),
-        Command::ClaimReview { lease_ms, .. } => format!("You review it. Others wait until {}.", until(lease_ms)),
+        Command::ClaimReview { lease_ms, .. } => {
+            format!("You review it. Others wait until {}.", until(lease_ms))
+        }
         Command::RenewClaim { lease_ms, .. } => format!("Yours until {}.", until(lease_ms)),
         _ => match verb {
             Verb::Complete => "Completed.".into(),
@@ -1296,6 +2010,12 @@ impl Render for Room {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.body(window, cx);
         let palette = self.palette.as_ref().map(|(palette, _)| palette.clone());
+        // Forms and settings can show secrets, such as invitations. The wave must not remember those.
+        let form = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.read(cx).purpose().is_form());
+        let private = palette.is_some() || form || self.settings.is_some();
         div()
             .key_context("Room")
             .track_focus(&self.focus)
@@ -1305,30 +2025,56 @@ impl Render for Room {
             .flex_col()
             .on_action(cx.listener(|this, action: &Go, window, cx| this.go(action.0, window, cx)))
             .on_action(cx.listener(|this, action: &Do, window, cx| this.run(action.0, window, cx)))
-            .on_action(cx.listener(|this, action: &Choose, window, cx| this.run(action.0, window, cx)))
-            .on_action(cx.listener(|this, _: &Up, _, cx| match this.scrolls_detail(cx) {
-                true => this.detail.update(cx, |detail, cx| detail.scroll(px(-64.), cx)),
-                false => this.step(-1, cx),
+            .on_action(
+                cx.listener(|this, action: &Choose, window, cx| this.run(action.0, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Up, _, cx| {
+                match this.scrolls_detail(cx) {
+                    true => this
+                        .detail
+                        .update(cx, |detail, cx| detail.scroll(px(-64.), cx)),
+                    false => this.step(-1, cx),
+                }
             }))
-            .on_action(cx.listener(|this, _: &Down, _, cx| match this.scrolls_detail(cx) {
-                true => this.detail.update(cx, |detail, cx| detail.scroll(px(64.), cx)),
-                false => this.step(1, cx),
+            .on_action(cx.listener(|this, _: &Down, _, cx| {
+                match this.scrolls_detail(cx) {
+                    true => this
+                        .detail
+                        .update(cx, |detail, cx| detail.scroll(px(64.), cx)),
+                    false => this.step(1, cx),
+                }
             }))
-            .on_action(cx.listener(|this, _: &PageUp, window, cx| match this.scrolls_detail(cx) {
-                true => this.detail.update(cx, |detail, cx| detail.scroll_page(-1., cx)),
-                false => this.step(-this.page(window), cx),
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                match this.scrolls_detail(cx) {
+                    true => this
+                        .detail
+                        .update(cx, |detail, cx| detail.scroll_page(-1., cx)),
+                    false => this.step(-this.page(window), cx),
+                }
             }))
-            .on_action(cx.listener(|this, _: &PageDown, window, cx| match this.scrolls_detail(cx) {
-                true => this.detail.update(cx, |detail, cx| detail.scroll_page(1., cx)),
-                false => this.step(this.page(window), cx),
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                match this.scrolls_detail(cx) {
+                    true => this
+                        .detail
+                        .update(cx, |detail, cx| detail.scroll_page(1., cx)),
+                    false => this.step(this.page(window), cx),
+                }
             }))
-            .on_action(cx.listener(|this, _: &Home, _, cx| match this.scrolls_detail(cx) {
-                true => this.detail.update(cx, |detail, cx| detail.scroll_to_end(false, cx)),
-                false => this.select(0, cx),
+            .on_action(cx.listener(|this, _: &Home, _, cx| {
+                match this.scrolls_detail(cx) {
+                    true => this
+                        .detail
+                        .update(cx, |detail, cx| detail.scroll_to_end(false, cx)),
+                    false => this.select(0, cx),
+                }
             }))
-            .on_action(cx.listener(|this, _: &End, _, cx| match this.scrolls_detail(cx) {
-                true => this.detail.update(cx, |detail, cx| detail.scroll_to_end(true, cx)),
-                false => this.select(usize::MAX, cx),
+            .on_action(cx.listener(|this, _: &End, _, cx| {
+                match this.scrolls_detail(cx) {
+                    true => this
+                        .detail
+                        .update(cx, |detail, cx| detail.scroll_to_end(true, cx)),
+                    false => this.select(usize::MAX, cx),
+                }
             }))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open(window, cx)))
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
@@ -1340,23 +2086,37 @@ impl Render for Room {
                 this.detail.update(cx, |detail, cx| detail.turn(-1, cx));
             }))
             .on_action(cx.listener(|this, _: &CopyMarkdown, _, cx| {
-                this.detail.update(cx, |detail, cx| detail.copy_markdown(cx));
+                this.detail
+                    .update(cx, |detail, cx| detail.copy_markdown(cx));
             }))
             .on_action(cx.listener(|this, _: &Clear, _, cx| this.clear(cx)))
             .on_action(cx.listener(|this, _: &Commands, window, cx| this.show_commands(window, cx)))
-            .on_action(cx.listener(|this, _: &Workspaces, window, cx| this.show_workspaces(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Workspaces, window, cx| this.show_workspaces(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Facets, window, cx| this.pick_facet(window, cx)))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                let Some(input) = this.pane().input.clone() else {
+                    return this.show_commands(window, cx);
+                };
                 if this.settings.take().is_some() || this.detail.read(cx).is_reading() {
                     this.go(this.view, window, cx);
                 }
-                let handle = this.pane().input.focus_handle(cx);
-                window.focus(&handle, cx);
+                window.focus(&input.focus_handle(cx), cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewTask, window, cx| this.new_task(window, cx)))
-            .on_action(cx.listener(|this, _: &NewProject, window, cx| this.compose(Purpose::NewProject, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| drop(this.show_settings(window, cx))))
+            .on_action(cx.listener(|this, _: &NewProject, window, cx| {
+                this.compose(Purpose::NewProject, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                drop(this.show_settings(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &Invite, window, cx| this.invite(window, cx)))
+            .on_action(cx.listener(|this, _: &AddAgent, window, cx| {
+                this.show_settings(window, cx)
+                    .update(cx, |settings, cx| settings.add_agent(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &Narrower, window, cx| {
                 let width = this.session.read(cx).prefs.list_width;
                 this.resize(width - 40., window, cx);
@@ -1366,8 +2126,21 @@ impl Render for Room {
                 this.resize(width + 40., window, cx);
             }))
             .child(self.strip(window, cx))
-            .child(separator())
             .child(body)
+            .child(
+                div()
+                    .absolute()
+                    .top(BAR)
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .child(self.wave.area(private)),
+            )
+            .children(
+                self.composer
+                    .clone()
+                    .filter(|c| c.read(cx).purpose().is_form()),
+            )
             .children(self.toast(cx))
             .children(palette)
     }

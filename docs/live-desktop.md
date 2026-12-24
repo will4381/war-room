@@ -1,21 +1,34 @@
-# Live desktop test
+# Live desktop tests
 
-Two complete desktop apps and two agents work together on one real local Worker. There is no demo backend.
-Code: [live_test.rs](../crates/desktop/src/session/live_test.rs). The server and client themselves are covered by
-[acceptance.md](acceptance.md).
+The [desktop tests](../crates/desktop/src/session/live_test.rs) run both a collaboration session and a workspace
+switch against the Rust Worker in local `workerd`. The [acceptance suite](acceptance.md) also exercises the CLI,
+protocol and server directly.
 
 ## Running
 
 ```sh
-scripts/worker.sh dev        # terminal 1: a local Worker without WAR_WORKSPACE_CREATORS; see docs/deployment.md
+# First terminal
+unset WAR_WORKSPACE_CREATORS
+scripts/worker.sh dev
+
+# Second terminal
+unset WAR_ENDPOINT
 WAR_TEST_ENDPOINT=ws://127.0.0.1:18787 nice -n10 \
-  cargo test --locked -j1 -p war-desktop --features live-test live_test -- --ignored --nocapture
+  cargo test --locked -j1 -p war-desktop --features live-test live_test -- --ignored --nocapture --test-threads=1
 ```
 
-`WAR_UI_SHOTS=<directory>` keeps the two pictures that Metal draws.
+`WAR_UI_SHOTS=<directory>` keeps the two pictures that Metal draws. On macOS the test constructs
+the Apple text backend directly, so these frames include the same glyphs and fonts as the app.
 
-It is not part of any normal build or test run: it needs the `live-test` feature, `cfg(test)` and `--ignored`. Do not add
-the `demo` feature, because `Session::enter` then opens the demo. The test notices that and fails.
+Run these tests separately with `live-test` and `--ignored`. Omit `demo` because that feature redirects
+`Session::enter` to an in-memory fixture.
+
+`the_keyboard_switches_between_two_workspaces` is one desktop on two workspaces of the same Worker. The second one is
+added to the shared file while the app runs, as the CLI does. ⇧⌘O leads there and back through `Session::open`. Tasks,
+drafts and late answers stay in the workspace that they belong to, and no draft reaches the file. Do not set
+`WAR_ENDPOINT`: the test refuses to run with it.
+
+The rest of this page is about `both_desktops_show_the_work_of_both_agents_as_it_happens`.
 
 ## What it does
 
@@ -44,14 +57,13 @@ has announced every event of the others once, in order and without a second snap
 ## Safety
 
 - `WAR_TEST_ENDPOINT` must be `ws://` with a literal loopback address and a port. Names, `localhost` too, are refused.
-- Keys come from `PrivateIdentity::ephemeral`. The sessions have no `ConfigStore`, so no profile is written, and the Keychain is
-  never opened.
+- Keys come from `PrivateIdentity::ephemeral`, and test builds have no other `load_key`, so the Keychain is never opened.
+  The sessions have no `ConfigStore`, or one in a new temporary directory.
 - Each run founds a workspace with a random ID. Delete the Worker's local state directory to remove them.
 
 ## Not covered
 
-- Letters in the Metal pictures. GPUI makes its Mac text system only on the main thread, and `cargo test` runs tests on others. The
-  pictures show rows, icons and marks, and the test only checks that a live event changes them. The words are checked through
-  the accessibility tree.
-- `Session::open`, because it reads the key from the Keychain, and everything else in `main`: menus, menu bar item, wake from sleep.
-- The detail pane, except that the revision can be read. Forms, reconnection and lapsing claims.
+- Automated comparison of individual glyphs. The test checks that the picture changes and verifies text through the
+  accessibility tree. Inspect the saved pictures to judge layout.
+- Reading a key from the Keychain, and everything else in `main`: menus, menu bar item, wake from sleep.
+- Most of the detail pane, invitation and review forms, reconnection and lease expiry.

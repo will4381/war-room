@@ -149,7 +149,7 @@ impl Gallery {
                     .map(|state| {
                         line()
                             .gap(px(5.))
-                            .child(presence(state))
+                            .child(avatar::portrait(state.label(), false, Some(state), 24.))
                             .child(div().type_label().child(state.label()))
                     }),
                 ),

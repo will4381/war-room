@@ -14,9 +14,14 @@ app="$out/War Room.app"
 contents="$app/Contents"
 icon="$root/assets/AppIcon.icns"
 skill="$root/skills/war-room/SKILL.md"
+licenses=(
+  "$root/assets/fonts/OFL-RelativeGrotesque.txt"
+  "$root/assets/fonts/OFL-RelativeMono.txt"
+  "$root/assets/avatars/LICENSE-open-bot-avatar.txt"
+  "$root/assets/effects/LICENSE-libraries-dev.txt"
+)
 
-for file in "$bin/war" "$bin/war-desktop" "$icon" "$skill" \
-  "$root/assets/fonts/OFL-RelativeGrotesque.txt" "$root/assets/fonts/OFL-RelativeMono.txt"; do
+for file in "$bin/war" "$bin/war-desktop" "$icon" "$skill" "${licenses[@]}"; do
   [ -f "$file" ] || die "missing $file"
 done
 [ "$(head -c 4 "$icon")" = icns ] || die "$icon is not an ICNS file"
@@ -34,8 +39,7 @@ minimum=$(for file in war war-desktop; do xcrun vtool -show-build "$bin/$file"; 
 mkdir -p "$contents/MacOS" "$contents/Resources/skills/war-room"
 install -m 755 "$bin/war" "$bin/war-desktop" "$contents/MacOS/"
 install -m 644 "$icon" "$contents/Resources/AppIcon.icns"
-install -m 644 "$root/assets/fonts/OFL-RelativeGrotesque.txt" "$root/assets/fonts/OFL-RelativeMono.txt" \
-  "$contents/Resources/"
+install -m 644 "${licenses[@]}" "$contents/Resources/"
 install -m 644 "$skill" "$contents/Resources/skills/war-room/SKILL.md"
 install -m 644 "$root/packaging/Info.plist" "$contents/Info.plist"
 for key in CFBundleShortVersionString CFBundleVersion; do

@@ -8,6 +8,7 @@ mod detail;
 mod fuzzy;
 mod input;
 mod keys;
+mod layout_probe;
 mod lists;
 mod look;
 mod mac;
@@ -15,6 +16,7 @@ mod mac;
 mod measure;
 mod onboarding;
 mod palette;
+mod portraits;
 mod reader;
 mod room;
 mod session;
@@ -23,6 +25,7 @@ mod settings;
 mod tests;
 mod time;
 mod verbs;
+mod wave;
 
 use std::{fmt::Display, future::ready, process};
 
@@ -43,11 +46,16 @@ fn main() {
     let store = (!demo).then(|| ConfigStore::open().unwrap_or_else(|why| fail(1, why)));
 
     // Sockets, timers of the protocol, and signing. It has to live as long as the app.
-    let network = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("network").enable_all().build();
+    let network = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("network")
+        .enable_all()
+        .build();
     let network = network.unwrap_or_else(|why| fail(1, why));
     let runtime = network.handle().clone();
 
-    let app = gpui_platform::application().with_assets(war_ui::Assets);
+    let platform = wave::platform(gpui_platform::current_platform(false));
+    let app = gpui::Application::with_platform(platform).with_assets(war_ui::Assets);
     app.on_reopen(|cx| app::show(cx).detach());
     app.run(move |cx| {
         #[cfg(feature = "measure")]

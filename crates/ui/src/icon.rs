@@ -2,7 +2,7 @@ use gpui::{Hsla, Styled, Svg, px, svg};
 
 macro_rules! icons {
     ($($variant:ident => $name:literal,)*) => {
-        /// Icons from Relative Design, fill variant.
+        /// Relative Design fill icons with an outlined magnifier for search.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Icon { $($variant,)* }
 
@@ -134,6 +134,14 @@ pub fn icon(icon: Icon, color: impl Into<Hsla>) -> Svg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_has_an_open_lens() {
+        let search = std::str::from_utf8(Icon::Search.svg()).unwrap();
+        assert!(search.contains("<circle ") && search.contains(r#"stroke="currentColor""#));
+        assert_eq!(search.matches("fill=").count(), 1);
+        assert!(search.contains(r#"fill="none""#));
+    }
 
     #[test]
     fn every_icon_file_is_listed_static_and_scalable() {

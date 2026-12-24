@@ -33,6 +33,13 @@ fn failures_are_one_json_document_on_stderr_with_a_stable_exit_code() {
         (&["--json", "comment", "1", "-"], 2, "usage"),
         (&["--json", "status"], 8, "not_configured"),
         (&["watch"], 8, "not_configured"),
+        // Bare `war` launches the installed app even with an empty HOME on macOS.
+        (
+            &["--json", "workspace", "select", "missing"],
+            3,
+            "not_found",
+        ),
+        #[cfg(target_os = "linux")]
         (&["--json"], 3, "not_found"),
     ] {
         let out = war(args);

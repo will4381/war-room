@@ -62,7 +62,8 @@ pub struct Error {
     /// The same command can succeed later without other changes.
     pub retryable: bool,
     pub op_id: Option<String>,
-    pub details: Option<Value>,
+    // Only doctor attaches a full diagnostic report. Keep ordinary command results small.
+    pub details: Option<Box<Value>>,
 }
 
 impl Error {
@@ -95,7 +96,7 @@ impl Error {
             if let Some(reason) = &self.reason {
                 error["reason"] = json!(reason);
             }
-            if let Some(details) = &self.details {
+            if let Some(details) = self.details.as_deref() {
                 error["details"] = details.clone();
             }
             if let Some(op_id) = &self.op_id {

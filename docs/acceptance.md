@@ -60,9 +60,9 @@ Every client also checks that its event sequence has no gap, repeat or swap, and
 ## Results
 
 All 17 cases passed on December 23, 2026 against the compiled Rust Worker in local Alchemy
-on Apple silicon. For 100 commands, the median acknowledgement took 2.6 ms and the 95th
-percentile took 8.7 ms. Across 300 deliveries to the other participants, the median was
-2.7 ms and the 95th percentile was 8.6 ms. These measurements cover loopback only.
+on Apple silicon. For 100 commands, the median acknowledgement took 1.7 ms and the 95th
+percentile took 2.1 ms. Across 300 deliveries to the other participants, the median was
+1.8 ms and the 95th percentile was 2.3 ms. These measurements cover loopback only.
 
 Run `scripts/test-live.sh idle_sockets` against a fresh development instance. During the two
 16-second idle periods, the real runtime hibernated both connections. On each wake the constructor

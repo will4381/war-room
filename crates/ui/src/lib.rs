@@ -1,16 +1,19 @@
 //! War Room's tokens, type, icons, mark, status marks and controls. See `docs/design.md`.
 
+pub mod avatar;
+pub mod beam;
 pub mod color;
 mod controls;
 mod icon;
 mod mark;
+pub mod orb;
 mod status;
 mod text;
 
 pub use controls::*;
 pub use icon::{Icon, icon};
 pub use mark::{mark, mark_reveal, paint_mark};
-pub use status::{Flow, Presence, Status, loader, meter, presence, status, transmission};
+pub use status::{Flow, Presence, Status, loader, meter, status, transmission};
 pub use text::{FONT, MONO, Type, mono, sans};
 
 use std::borrow::Cow;
@@ -23,6 +26,7 @@ pub fn init(cx: &mut App) {
         .add_fonts(text::FACES.map(Cow::Borrowed).to_vec())
         .expect("embedded fonts are valid");
     war_motion::init(cx);
+    avatar::prepare();
 }
 
 /// The window's root element: size, background, text color, font and body type.

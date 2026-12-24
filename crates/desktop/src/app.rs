@@ -3,16 +3,22 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, MouseButton, SharedString, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, black, div, point, prelude::*, px, size, white,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, MouseButton,
+    SharedString, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, black, div, point,
+    prelude::*, px, size, white,
 };
 use war_client::Status;
 use war_core::Id;
 use war_motion::{AnimationExt, settle};
-use war_ui::{Button, loader, mark, mark_reveal};
+use war_ui::{
+    Button, mark, mark_reveal,
+    orb::{Orb, OrbSize, orb},
+};
 
 use crate::{
-    keys::{CloseWindow, FullScreen, Minimize, NewTask, NextControl, PreviousControl, Reconnect, Zoom},
+    keys::{
+        CloseWindow, FullScreen, Minimize, NewTask, NextControl, PreviousControl, Reconnect, Zoom,
+    },
     lists::Scene,
     look::hint,
     mac::MenuBar,
@@ -39,25 +45,41 @@ pub struct Root {
 impl Root {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         war_motion::watch(window, cx);
-        cx.observe_in(&session, window, |this, _, window, cx| this.sync(window, cx)).detach();
+        cx.observe_in(&session, window, |this, _, window, cx| {
+            this.sync(window, cx)
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
-            this.session.update(cx, |session, cx| session.set_window_active(active, cx));
+            this.session
+                .update(cx, |session, cx| session.set_window_active(active, cx));
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| {
             let Bounds { origin, size } = window.window_bounds().get_bounds();
             let bounds = [origin.x, origin.y, size.width, size.height].map(f32::from);
-            this.session.update(cx, |session, cx| session.edit_prefs(|prefs| prefs.bounds = Some(bounds), cx));
+            this.session.update(cx, |session, cx| {
+                session.edit_prefs(|prefs| prefs.bounds = Some(bounds), cx)
+            });
         })
         .detach();
         // Without a focus no key would reach the window.
-        cx.on_focus_lost(window, |this, window, cx| match (this.session.read(cx).phase(), &this.room) {
-            (Phase::Ready, Some((_, room))) => room.update(cx, |room, cx| room.refocus(window, cx)),
-            _ => window.focus(&this.focus, cx),
+        cx.on_focus_lost(window, |this, window, cx| {
+            match (this.session.read(cx).phase(), &this.room) {
+                (Phase::Ready, Some((_, room))) => {
+                    room.update(cx, |room, cx| room.refocus(window, cx))
+                }
+                _ => window.focus(&this.focus, cx),
+            }
         })
         .detach();
-        let mut this = Self { session, focus: cx.focus_handle(), room: None, onboarding: None, after_splash: false };
+        let mut this = Self {
+            session,
+            focus: cx.focus_handle(),
+            room: None,
+            onboarding: None,
+            after_splash: false,
+        };
         this.sync(window, cx);
         this
     }
@@ -65,6 +87,9 @@ impl Root {
     /// Makes the view that belongs to the phase, and lets go of the others.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
+        if *session.phase() != Phase::Ready {
+            crate::wave::forget();
+        }
         match session.phase() {
             Phase::Ready => {
                 let epoch = session.epoch();
@@ -84,7 +109,10 @@ impl Root {
             }
             Phase::Starting | Phase::Stuck(_) => {
                 // Later, a button of the error keeps the focus while the app tries again.
-                if self.room.take().is_some() | self.onboarding.take().is_some() | window.focused(cx).is_none() {
+                if self.room.take().is_some()
+                    | self.onboarding.take().is_some()
+                    | window.focused(cx).is_none()
+                {
                     window.focus(&self.focus, cx);
                 }
                 self.after_splash = true;
@@ -103,7 +131,7 @@ impl Root {
             _ => None,
         };
         let below = match &wrong {
-            None => div().child(loader(px(10.), white())),
+            None => div().child(orb("connecting", Orb::Connecting, OrbSize::Inline)),
             Some(why) => div()
                 .flex()
                 .flex_col()
@@ -133,7 +161,11 @@ impl Root {
                     .child(
                         div()
                             .id("splash")
-                            .role(if wrong.is_some() { gpui::Role::Alert } else { gpui::Role::Status })
+                            .role(if wrong.is_some() {
+                                gpui::Role::Alert
+                            } else {
+                                gpui::Role::Status
+                            })
                             .aria_label(wrong.unwrap_or("Opening the workspace".into()))
                             .h(px(120.))
                             .child(below),
@@ -145,20 +177,37 @@ impl Root {
     /// Try again, or open something else.
     fn ways_out(&self, session: &Session, cx: &Context<Self>) -> Div {
         let current = session.profile().map(|p| p.id.clone());
-        let others = session.profiles().iter().filter(|p| Some(&p.id) != current.as_ref()).take(3).cloned();
+        let others = session
+            .profiles()
+            .iter()
+            .filter(|p| Some(&p.id) != current.as_ref())
+            .take(3)
+            .cloned();
         div()
             .flex()
             .gap(px(4.))
-            .child(hint("Try again  ⌘R", Button::new("retry", "Retry").primary().on_click(dispatch(Reconnect))))
+            .child(hint(
+                "Try again  ⌘R",
+                Button::new("retry", "Retry")
+                    .primary()
+                    .on_click(dispatch(Reconnect)),
+            ))
             .children(others.map(|profile| {
                 let label = format!("Open {}", profile.name);
-                Button::new(SharedString::from(format!("open-{}", profile.id)), label).quiet().on_click(cx.listener(
-                    move |this, _, _, cx| this.session.update(cx, |session, cx| session.open(profile.clone(), cx)),
-                ))
+                Button::new(SharedString::from(format!("open-{}", profile.id)), label)
+                    .quiet()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session
+                            .update(cx, |session, cx| session.open(profile.clone(), cx))
+                    }))
             }))
-            .child(Button::new("onboard", "Create or join a workspace").quiet().on_click(
-                cx.listener(|this, _, _, cx| this.session.update(cx, |session, cx| session.onboard(cx))),
-            ))
+            .child(
+                Button::new("onboard", "Create or join a workspace")
+                    .quiet()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.update(cx, |session, cx| session.onboard(cx))
+                    })),
+            )
     }
 }
 
@@ -172,7 +221,9 @@ impl Render for Root {
                 div()
                     .size_full()
                     .child(room.clone())
-                    .with_spring(("room", *epoch), shown, |el, shown| el.opacity(shown.0.clamp(0., 1.)))
+                    .with_spring(("room", *epoch), shown, |el, shown| {
+                        el.opacity(shown.0.clamp(0., 1.))
+                    })
                     .into_any_element()
             }
             (Phase::Onboarding, _, Some(onboarding)) => onboarding.clone().into_any_element(),
@@ -195,9 +246,16 @@ impl Render for Root {
 
 /// A part of the window without controls that moves it, as a title bar does.
 pub fn drag_area() -> Div {
-    div().h_full().flex_none().on_mouse_down(MouseButton::Left, |event, window, _| {
-        if event.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
-    })
+    div()
+        .h_full()
+        .flex_none()
+        .on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click()
+            } else {
+                window.start_window_move()
+            }
+        })
 }
 
 // ---------------------------------------------------------------- window
@@ -206,12 +264,16 @@ pub fn drag_area() -> Div {
 pub fn show(cx: &mut App) -> Task<()> {
     cx.activate(true);
     if let Some(window) = cx.windows().first() {
-        window.update(cx, |_, window, _| window.activate_window()).ok();
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .ok();
         return Task::ready(());
     }
     let session = Session::global(cx);
     let options = window_options(session.read(cx).prefs.bounds, cx);
-    let opening = cx.open_window(options, |window, cx| cx.new(|cx| Root::new(session, window, cx)));
+    let opening = cx.open_window(options, |window, cx| {
+        cx.new(|cx| Root::new(session, window, cx))
+    });
     cx.spawn(async move |_| {
         if let Err(error) = opening.await {
             eprintln!("war-desktop: the window did not open: {error:#}");
@@ -224,9 +286,13 @@ fn window_options(saved: Option<[f32; 4]>, cx: &App) -> WindowOptions {
     // The display may be gone, or the file damaged.
     let visible = |bounds: &Bounds<_>| {
         let title = Bounds::new(bounds.origin, size(bounds.size.width, BAR));
-        cx.displays().iter().any(|display| display.bounds().intersects(&title))
+        cx.displays()
+            .iter()
+            .any(|display| display.bounds().intersects(&title))
     };
-    let bounds = saved.filter(visible).unwrap_or_else(|| Bounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx));
+    let bounds = saved
+        .filter(visible)
+        .unwrap_or_else(|| Bounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx));
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
@@ -264,17 +330,30 @@ pub fn watch_menu_bar(session: &Entity<Session>, cx: &mut App) {
         let state = session.state();
         let mut waiting = war_core::inbox(&state, session.me(), session.now(), false);
         waiting.retain(|item| !item.acked);
-        let scene = Scene { session, state: &state, now: session.now(), live: &Default::default() };
+        let scene = Scene {
+            session,
+            state: &state,
+            now: session.now(),
+            live: &Default::default(),
+        };
         let (tasks, titles): (Vec<_>, Vec<_>) = waiting
             .iter()
             .take(MENU_ROWS)
-            .map(|item| (Choice::Task(item.task_id.clone()), format!("{}: {}", scene.reason(item).2, item.title)))
+            .map(|item| {
+                (
+                    Choice::Task(item.task_id.clone()),
+                    format!("{}: {}", scene.reason(item).1, item.title),
+                )
+            })
             .unzip();
         let next = Some((waiting.len(), titles));
         if shown == next {
             return;
         }
-        *choices.borrow_mut() = tasks.into_iter().chain([Choice::Open, Choice::NewTask, Choice::Quit]).collect();
+        *choices.borrow_mut() = tasks
+            .into_iter()
+            .chain([Choice::Open, Choice::NewTask, Choice::Quit])
+            .collect();
         if bar.is_none() {
             let (choices, cx) = (choices.clone(), cx.to_async());
             bar = MenuBar::new(move |index| {
@@ -286,7 +365,11 @@ pub fn watch_menu_bar(session: &Entity<Session>, cx: &mut App) {
         }
         if let (Some(bar), Some((waiting, titles))) = (&bar, &next) {
             let titles: Vec<_> = titles.iter().map(String::as_str).collect();
-            bar.set(*waiting, &titles, &["Open War Room", "New Task…", "Quit War Room"]);
+            bar.set(
+                *waiting,
+                &titles,
+                &["Open War Room", "New Task…", "Quit War Room"],
+            );
         }
         shown = next;
     };
@@ -307,7 +390,11 @@ fn choose(choice: Choice, cx: &mut App) {
             }
             Choice::NewTask => {
                 if let Some(window) = cx.windows().first() {
-                    window.update(cx, |_, window, cx| window.dispatch_action(Box::new(NewTask), cx)).ok();
+                    window
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_action(Box::new(NewTask), cx)
+                        })
+                        .ok();
                 }
             }
             Choice::Open | Choice::Quit => {}

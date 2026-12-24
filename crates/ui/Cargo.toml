@@ -7,6 +7,8 @@ publish = false
 
 [dependencies]
 gpui.workspace = true
+# The pixel buffers that GPUI's `RenderImage` is made of. No codecs.
+image = { version = "0.25", default-features = false }
 war-motion = { path = "../motion" }
 
 # Headless Metal rendering for `tests/render.rs`. It never opens a window.

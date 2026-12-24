@@ -1597,7 +1597,7 @@ async fn diagnose(ctx: &Ctx) -> Result<Out> {
         };
         let error = report.error.map_or_else(plain, Error::from);
         return Err(Error {
-            details: Some(data),
+            details: Some(Box::new(data)),
             ..error
         });
     }
@@ -1618,7 +1618,7 @@ async fn diagnose(ctx: &Ctx) -> Result<Out> {
                     .await
             };
             let client = signed_in.await.map_err(|e| Error {
-                details: Some(data.clone()),
+                details: Some(Box::new(data.clone())),
                 ..e
             })?;
             let w = client.welcome().ok_or_else(unexpected)?;

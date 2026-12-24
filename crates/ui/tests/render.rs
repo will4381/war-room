@@ -192,6 +192,12 @@ fn every_icon_draws_inside_its_box() {
         let lit = |x: u32, y: u32| image.get_pixel(x, y)[0] > 128;
         let ink = (0..56 * 56).filter(|i| lit(i % 56, i / 56)).count();
         assert!((20..1200).contains(&ink), "{name:?} has {ink} lit pixels");
+        if *name == Icon::Search {
+            // The magnifier has a transparent lens even after GPUI tints and rasterizes the SVG.
+            let center = 26;
+            assert!((20..32).all(|x| (20..32).all(|y| !lit(x, y))));
+            assert!(lit(center, 14) && lit(14, center) && lit(39, 39));
+        }
         assert!(
             (0..56).all(|i| !lit(i, 0) && !lit(i, 55) && !lit(0, i) && !lit(55, i)),
             "{name:?} spills over"
@@ -212,7 +218,7 @@ fn gallery_renders_and_goes_idle() {
     assert!(frames(&mut cx, window, 500) < 100, "entrances finish");
     keep(&cx.capture_screenshot(window).unwrap(), "gallery.png");
 
-    // The loader and transmission loop on the GPU. Settled presence and task marks request no frames.
+    // The loader and transmission loop on the GPU. Settled task marks request no frames, and faces have a slower clock.
     assert_eq!(frames(&mut cx, window, 5), 0);
 
     // Hover "Delete" and focus the first control from the keyboard.
@@ -262,4 +268,14 @@ fn gallery_renders_and_goes_idle() {
         0,
         "reduced motion requests no frames"
     );
+    let later = |cx: &mut HeadlessAppContext| {
+        cx.advance_clock(Duration::from_millis(700));
+        cx.run_until_parked();
+        cx.capture_screenshot(window).unwrap()
+    };
+    let still = later(&mut cx);
+    assert_eq!(difference(&still, &later(&mut cx)).1, 0, "nobody moves");
+    cx.update(|cx| war_motion::set_preference(MotionPreference::Full, cx));
+    let moving = later(&mut cx);
+    assert!(difference(&moving, &later(&mut cx)).1 > 60, "faces move");
 }

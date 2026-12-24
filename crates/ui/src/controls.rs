@@ -387,6 +387,7 @@ pub fn tooltip(
             div()
                 .font(sans())
                 .type_label()
+                .max_w(px(420.))
                 .px(px(8.))
                 .py(px(4.))
                 .rounded(RADIUS)

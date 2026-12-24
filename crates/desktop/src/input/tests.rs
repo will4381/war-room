@@ -187,10 +187,15 @@ fn multiline_wraps_moves_and_scrolls(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn fill_height_takes_the_height_of_its_parent(cx: &mut TestAppContext) {
-    let (input, _, cx) = open(cx, |input| input.multiline(1..=1).fill_height());
-    let height = cx.read_entity(&input, |input, _| input.bounds.size.height);
-    assert_eq!(height, px(120.));
+fn short_forms_keep_actions_near_the_text(cx: &mut TestAppContext) {
+    let (input, _, cx) = open(cx, |input| input.multiline(2..=4));
+    let height =
+        |cx: &mut VisualTestContext| cx.read_entity(&input, |input, _| input.bounds.size.height);
+    assert_eq!(height(cx), px(40.));
+    paste("one\ntwo\nthree\nfour\nfive", cx);
+    assert_eq!(height(cx), px(80.));
+    cx.simulate_keystrokes("secondary-a backspace");
+    assert_eq!(height(cx), px(40.));
 }
 
 #[gpui::test]

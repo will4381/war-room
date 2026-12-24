@@ -1,7 +1,8 @@
 //! The parts of macOS that GPUI does not cover: the menu bar item, and the Dock icon of an unbundled build.
 
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained, sel,
 };
 use objc2_app_kit::{
     NSApplication, NSCellImagePosition, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
@@ -59,7 +60,11 @@ impl MenuBar {
     /// `waiting` is shown beside the mark, unless it is zero.
     pub fn set(&self, waiting: usize, rows: &[&str], actions: &[&str]) {
         if let Some(button) = self.item.button(self.mtm) {
-            let title = if waiting == 0 { String::new() } else { format!(" {waiting}") };
+            let title = if waiting == 0 {
+                String::new()
+            } else {
+                format!(" {waiting}")
+            };
             button.setTitle(&NSString::from_str(&title));
         }
         let menu = NSMenu::new(self.mtm);
@@ -94,7 +99,9 @@ impl Drop for MenuBar {
 
 /// A bundled build has its icon in `Info.plist`. `cargo run` does not, so the Dock would show a blank one.
 pub fn set_dock_icon() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     if NSBundle::mainBundle().bundleIdentifier().is_some() {
         return;
     }

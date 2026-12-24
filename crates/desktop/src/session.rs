@@ -5,6 +5,8 @@
 
 #[cfg(all(test, feature = "live-test"))]
 mod live_test;
+#[cfg(all(test, feature = "demo"))]
+mod switch_test;
 
 use std::{
     collections::HashMap,
@@ -14,23 +16,26 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, mpsc},
     task::{Context as TaskContext, Poll, Waker},
     time::Duration,
 };
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString, Task};
 use serde::{Deserialize, Serialize};
-use tokio::runtime::Handle;
-use war_client::{Ack, Client, Config, ConfigStore, ConnectOptions, Endpoint, Error, Profile, Start};
+use tokio::{runtime::Handle, sync::watch};
+use war_client::{
+    Ack, Client, Config, ConfigStore, ConnectOptions, Endpoint, Error, Profile, Start,
+};
 use war_client::{Status, TlsReport, Update, Updates, new_id};
 use war_core::{
-    Actor, ActorKind, Command, DomainError, ErrorCode, Event, Id, Millis, Op, SignedInvitation, State, Target, Task as
-    WorkTask, TaskStatus,
+    Actor, ActorKind, Command, DomainError, ErrorCode, Event, Id, Millis, Op, SignedInvitation,
+    State, Target, Task as WorkTask, TaskStatus,
 };
 use war_identity::{IdentityStore, PrivateIdentity, StoreError};
 use war_motion::MotionPreference;
 use war_protocol::{PresenceEntry, PresenceStatus, PresenceUpdate, Query, QueryResult, Welcome};
+use war_ui::Presence;
 
 use crate::time;
 
@@ -144,7 +149,9 @@ impl Feed {
 
     /// Everything that can be read without waiting.
     fn arrived(&mut self) -> Vec<Update> {
-        std::iter::from_fn(|| ready(self.next()).flatten()).take(MAX_BATCH).collect()
+        std::iter::from_fn(|| ready(self.next()).flatten())
+            .take(MAX_BATCH)
+            .collect()
     }
 }
 
@@ -178,20 +185,32 @@ pub enum SessionEvent {
     Show(Id),
 }
 
+type NoticeAction = (
+    SharedString,
+    Rc<dyn Fn(&mut Session, &mut Context<Session>)>,
+);
+
 /// One line at the bottom of the window. The next one replaces it.
 #[derive(Clone)]
 pub struct Notice {
     pub text: SharedString,
     pub failed: bool,
-    pub action: Option<(SharedString, Rc<dyn Fn(&mut Session, &mut Context<Session>)>)>,
+    pub action: Option<NoticeAction>,
 }
 
 impl Notice {
     pub fn info(text: impl Into<SharedString>) -> Self {
-        Self { text: text.into(), failed: false, action: None }
+        Self {
+            text: text.into(),
+            failed: false,
+            action: None,
+        }
     }
     pub fn error(text: impl Into<SharedString>) -> Self {
-        Self { failed: true, ..Self::info(text) }
+        Self {
+            failed: true,
+            ..Self::info(text)
+        }
     }
     pub fn action(
         mut self,
@@ -214,7 +233,11 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { list_width: 440., bounds: None, menu_bar: true }
+        Self {
+            list_width: 440.,
+            bounds: None,
+            menu_bar: true,
+        }
     }
 }
 
@@ -231,7 +254,10 @@ impl Prefs {
 pub enum Entry {
     /// The ID is also the operation ID, as in the CLI, so that a retry reaches the same workspace.
     Create { id: Id, name: String },
-    Join { op_id: Id, invitation: Box<SignedInvitation> },
+    Join {
+        op_id: Id,
+        invitation: Box<SignedInvitation>,
+    },
     /// The key is already a member, because another device authorized it.
     Open { id: Id },
 }
@@ -244,11 +270,52 @@ pub struct Person {
     pub task_id: Option<Id>,
 }
 
+/// One key in one workspace on one server. Unsent text and late answers belong to it, and to no other.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Scope {
+    profile: Option<Id>,
+    workspace: Option<Id>,
+    endpoint: Option<String>,
+    identity: Option<Id>,
+}
+
+/// The keys of the drafts that a form consists of.
+pub type Form = [String; 2];
+
+/// What became of a form. `true` if its text has changed since it was sent, so that it is still a draft.
+pub type Answer = Result<(Arc<Event>, bool), Error>;
+
+/// Has a value as soon as there is an answer. Closed without one if another workspace is open by then.
+pub type Answers = watch::Receiver<Option<Answer>>;
+
+/// A form that was sent. It stays until it is known what became of it, whatever is open meanwhile.
+struct Sent {
+    /// To send it again is to repeat this operation, which is never applied twice.
+    op_id: Id,
+    command: Command,
+    /// The drafts as they were sent.
+    texts: [Option<String>; 2],
+    /// An answer was lost. Only the same operation again can tell whether it was committed.
+    unsure: bool,
+    /// For everyone who waits. `None` if no answer is on its way.
+    answer: Option<watch::Sender<Option<Answer>>>,
+}
+
+/// A change to the shared file.
+type Edit = Box<dyn FnOnce(&mut Config) + Send>;
+
 pub struct Session {
     runtime: Handle,
     /// `None` keeps everything in memory, for the demo and for tests.
     store: Option<ConfigStore>,
+    #[cfg(all(test, feature = "demo"))]
+    pub(crate) keychain_unavailable: bool,
     config: Config,
+    /// Changes on their way to the file. Until they are there, memory is newer.
+    writing: usize,
+    edits: mpsc::Sender<Edit>,
+    /// Whoever writes holds this until the file has the changes, so that they arrive in order.
+    waiting: Arc<Mutex<mpsc::Receiver<Edit>>>,
     pub prefs: Prefs,
 
     phase: Phase,
@@ -264,8 +331,12 @@ pub struct Session {
     /// Operations without an answer yet, with the record that each one is about.
     sending: HashMap<Id, Id>,
     notice: Option<Notice>,
-    /// Unsent text, by what it was written for.
-    drafts: HashMap<String, String>,
+    /// Unsent text, by where and what it was written for. Only in memory.
+    drafts: HashMap<Scope, HashMap<String, String>>,
+    /// Forms on their way, and those without a clear answer, by where and what they were written for.
+    sent: HashMap<(Scope, Form), Sent>,
+    /// Everyone with an open connection, this device included, by `principal_id`. Empty while we are offline.
+    here: HashMap<Id, Person>,
     window_active: bool,
     announced: PresenceUpdate,
 
@@ -284,10 +355,16 @@ impl Global for Shared {}
 
 impl Session {
     pub fn new(runtime: Handle, store: Option<ConfigStore>) -> Self {
+        let (edits, waiting) = mpsc::channel();
         Self {
             runtime,
             store,
+            #[cfg(all(test, feature = "demo"))]
+            keychain_unavailable: false,
             config: Config::default(),
+            writing: 0,
+            edits,
+            waiting: Arc::new(Mutex::new(waiting)),
             prefs: Prefs::default(),
             phase: Phase::Starting,
             epoch: 0,
@@ -296,10 +373,16 @@ impl Session {
             profile: None,
             endpoint: None,
             identity: None,
-            me: Actor { member_id: Id::new(), identity_id: Id::new(), kind: ActorKind::Human },
+            me: Actor {
+                member_id: Id::new(),
+                identity_id: Id::new(),
+                kind: ActorKind::Human,
+            },
             sending: HashMap::new(),
             notice: None,
             drafts: HashMap::new(),
+            sent: HashMap::new(),
+            here: HashMap::new(),
             window_active: true,
             announced: PresenceUpdate::default(),
             opening: None,
@@ -375,44 +458,72 @@ impl Session {
         }
     }
 
+    /// Another workspace to switch to, on a server that does not answer.
+    #[cfg(all(test, feature = "demo"))]
+    pub fn add_profile(&mut self, name: &str) {
+        let nowhere = Endpoint::parse("wss://127.0.0.1:9").ok();
+        let profile = Profile::new(name, name, "demo", nowhere);
+        self.config.insert(profile).unwrap();
+    }
+
     /// Nothing is written anywhere, as in the demo.
     pub fn is_in_memory(&self) -> bool {
         self.store.is_none()
     }
 
     /// Everyone else who is connected, busiest first. One entry each, however many devices they use.
-    pub fn people(&self) -> Vec<Person> {
-        let mut people: Vec<Person> = Vec::new();
-        // Without a connection nobody knows.
-        if !self.is_online() {
-            return people;
-        }
-        let rank = |status| match status {
-            PresenceStatus::Working => 0,
-            PresenceStatus::Online => 1,
-            PresenceStatus::Idle => 2,
-        };
-        for entry in self.link.as_ref().map(Link::presence).unwrap_or_default() {
-            if entry.actor.principal_id() == self.me.principal_id() {
-                continue;
-            }
-            let same = people.iter_mut().find(|p| p.actor.principal_id() == entry.actor.principal_id());
-            let person = Person { actor: entry.actor, status: entry.status, task_id: entry.task_id };
-            match same {
-                Some(known) if rank(known.status) <= rank(person.status) => {}
-                Some(known) => *known = person,
-                None => people.push(person),
-            }
-        }
-        people.sort_by(|a, b| {
-            (rank(a.status), a.actor.principal_id()).cmp(&(rank(b.status), b.actor.principal_id()))
-        });
+    pub fn people(&self) -> Vec<&Person> {
+        let me = self.me.principal_id();
+        let others = self.here.values().filter(|p| p.actor.principal_id() != me);
+        let mut people: Vec<_> = others.collect();
+        people.sort_by_key(|p| (rank(p.status), p.actor.principal_id()));
         people
+    }
+
+    /// How a member or an agent is here, by their `principal_id`. A lookup, so every row can ask.
+    pub fn presence(&self, id: &str) -> Presence {
+        match self.here.get(id).map(|person| person.status) {
+            Some(PresenceStatus::Working) => Presence::Active,
+            Some(PresenceStatus::Online) => Presence::Online,
+            Some(PresenceStatus::Idle) => Presence::Away,
+            None => Presence::Offline,
+        }
+    }
+
+    /// Finds out who is here. Of several devices of one person, the busiest counts.
+    fn look_around(&mut self) {
+        self.here.clear();
+        // Without a connection nobody knows.
+        let Some(link) = self.link.as_ref().filter(|_| self.is_online()) else {
+            return;
+        };
+        // The server names only the other connections.
+        let me = Person {
+            actor: self.me.clone(),
+            status: PresenceStatus::Online,
+            task_id: None,
+        };
+        let others = link.presence().into_iter().map(|entry| Person {
+            actor: entry.actor,
+            status: entry.status,
+            task_id: entry.task_id,
+        });
+        for person in std::iter::once(me).chain(others) {
+            let id = person.actor.principal_id();
+            let known = self.here.get(id);
+            if known.is_none_or(|known| rank(person.status) < rank(known.status)) {
+                self.here.insert(id.to_owned(), person);
+            }
+        }
     }
 
     /// `You`, or a name.
     pub fn who(&self, state: &State, actor: &Actor) -> SharedString {
-        if actor.principal_id() == self.me.principal_id() { "You".into() } else { actor_name(state, actor) }
+        if actor.principal_id() == self.me.principal_id() {
+            "You".into()
+        } else {
+            actor_name(state, actor)
+        }
     }
 
     pub fn whom(&self, state: &State, target: &Target) -> SharedString {
@@ -442,9 +553,10 @@ impl Session {
             Error::OutcomeUnknown { .. } => {
                 "Sent, but not confirmed. Retry to find out: it is never applied twice.".into()
             }
-            Error::Server(DomainError { code: ErrorCode::Revoked, .. }) => {
-                "This key no longer has access to the workspace.".into()
-            }
+            Error::Server(DomainError {
+                code: ErrorCode::Revoked,
+                ..
+            }) => "This key no longer has access to the workspace.".into(),
             other => readable(&self.state(), &other.to_string()),
         }
     }
@@ -457,10 +569,36 @@ impl Session {
         match store.load() {
             Ok(config) => {
                 let own = config.preferences.extra.get(PREFS_KEY).cloned();
-                self.prefs = own.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
+                self.prefs = own
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default();
                 self.config = config;
             }
             Err(error) => self.phase = Phase::Stuck(error.to_string().into()),
+        }
+    }
+
+    /// Finds the workspaces that the CLI has added since. It reads one small local file, and leaves the open
+    /// workspace alone, listed there or not.
+    pub fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.as_ref().filter(|_| self.writing == 0) else {
+            return;
+        };
+        match store.load() {
+            Ok(config) => {
+                self.config.profiles = config.profiles;
+                self.config.preferences.endpoint = config.preferences.endpoint;
+                if let Some(open) = &self.profile
+                    && !self.config.profiles.iter().any(|p| p.id == open.id)
+                {
+                    self.config.profiles.push(open.clone());
+                }
+                cx.notify();
+            }
+            Err(error) => {
+                let notice = Notice::error(format!("Could not look for new workspaces: {error}"));
+                self.set_notice(Some(notice), cx);
+            }
         }
     }
 
@@ -474,7 +612,9 @@ impl Session {
             return cx.notify();
         }
         let profiles = &self.config.profiles;
-        let active = profiles.iter().find(|p| Some(&p.id) == self.config.active.as_ref());
+        let active = profiles
+            .iter()
+            .find(|p| Some(&p.id) == self.config.active.as_ref());
         match active.or(profiles.first()).cloned() {
             Some(profile) => self.open(profile, cx),
             None => self.onboard(cx),
@@ -489,20 +629,31 @@ impl Session {
         self.config.active = Some(profile.id.clone());
         let endpoint = self.config.endpoint(Some(&profile));
         let id = profile.id.clone();
-        self.edit_config(move |config| config.active = Some(id), cx);
+        self.edit_config(
+            move |config| {
+                // The CLI may have removed it since. An ID without a profile would leave the CLI with none.
+                if config.profiles.iter().any(|p| p.id == id) {
+                    config.active = Some(id);
+                }
+            },
+            cx,
+        );
         cx.notify();
         self.opening = Some(cx.spawn(async move |this, cx| {
             let name = profile.identity.clone();
             let identity = cx.background_spawn(async move { load_key(&name) }).await;
             this.update(cx, |this, cx| {
-                let opened = identity.map_err(|e| e.to_string()).and_then(|identity| {
+                let opened = identity.map_err(key_message).and_then(|identity| {
                     let endpoint = endpoint.map_err(|e| e.to_string())?;
-                    let identity = Arc::new(identity);
                     this.identity = Some(identity.clone());
                     this.endpoint = Some(endpoint.clone());
                     let _runtime = this.runtime.enter();
-                    Client::open(ConnectOptions::new(endpoint, profile.workspace_id, identity))
-                        .map_err(|e| e.to_string())
+                    Client::open(ConnectOptions::new(
+                        endpoint,
+                        profile.workspace_id,
+                        identity,
+                    ))
+                    .map_err(|e| e.to_string())
                 });
                 match opened {
                     Ok(client) => this.attach(Link::Live(client), cx),
@@ -548,8 +699,18 @@ impl Session {
 
     /// This device's key, made on first use. The OS may ask the user to unlock the Keychain.
     pub fn make_key(&self, cx: &App) -> Task<Result<(String, Arc<PrivateIdentity>), SharedString>> {
+        #[cfg(all(test, feature = "demo"))]
+        if self.keychain_unavailable {
+            return Task::ready(Err(
+                key_message(StoreError::Unavailable(String::new())).into()
+            ));
+        }
         let in_memory = self.store.is_none();
-        let known = self.profile.as_ref().map(|p| p.identity.clone()).zip(self.identity.clone());
+        let known = self
+            .profile
+            .as_ref()
+            .map(|p| p.identity.clone())
+            .zip(self.identity.clone());
         cx.background_spawn(async move {
             if let Some(known) = known {
                 return Ok(known);
@@ -559,18 +720,33 @@ impl Session {
             } else {
                 create_key()
             };
-            made.map(|(name, key)| (name, Arc::new(key))).map_err(|e| sentence(&e.to_string()))
+            made.map(|(name, key)| (name, Arc::new(key)))
+                .map_err(|e| sentence(&key_message(e)))
         })
     }
 
     /// Writes this device's key to a new file, encrypted with the password.
-    pub fn export_recovery(&self, password: String, path: PathBuf, cx: &App) -> Task<Result<(), SharedString>> {
-        let name = self.store.as_ref().and(self.profile.as_ref()).map(|p| p.identity.clone());
-        let Some(name) = name else { return Task::ready(Err("The demo has no key to keep.".into())) };
+    pub fn export_recovery(
+        &self,
+        password: String,
+        path: PathBuf,
+        cx: &App,
+    ) -> Task<Result<(), SharedString>> {
+        let name = self
+            .store
+            .as_ref()
+            .and(self.profile.as_ref())
+            .map(|p| p.identity.clone());
+        let Some(name) = name else {
+            return Task::ready(Err("The demo has no key to keep.".into()));
+        };
         cx.background_spawn(async move {
-            let code = name.parse().and_then(|name| IdentityStore::open()?.export_recovery(&name, &password));
+            let code = name
+                .parse()
+                .and_then(|name| IdentityStore::open()?.export_recovery(&name, &password));
             let code = code.map_err(|error| sentence(&error.to_string()))?;
-            write_private(&path, &code).map_err(|error| sentence(&format!("could not write the file: {error}")))
+            write_private(&path, &code)
+                .map_err(|error| sentence(&format!("could not write the file: {error}")))
         })
     }
 
@@ -595,21 +771,44 @@ impl Session {
         let (workspace_id, start) = match entry {
             Entry::Create { id, name } => {
                 let (op_id, workspace_name) = (id.clone(), name);
-                (id, Start::CreateWorkspace { op_id, workspace_name, member_name, device_label, restore: false })
+                (
+                    id,
+                    Start::CreateWorkspace {
+                        op_id,
+                        workspace_name,
+                        member_name,
+                        device_label,
+                        restore: false,
+                    },
+                )
             }
             Entry::Join { op_id, invitation } => {
                 let id = invitation.invitation.workspace_id.clone();
-                (id, Start::JoinWorkspace { op_id, invitation, member_name, device_label })
+                (
+                    id,
+                    Start::JoinWorkspace {
+                        op_id,
+                        invitation,
+                        member_name,
+                        device_label,
+                    },
+                )
             }
             Entry::Open { id } => (id, Start::Authenticate),
         };
-        let mut options = ConnectOptions::new(endpoint.clone(), workspace_id.clone(), identity.clone());
+        let mut options =
+            ConnectOptions::new(endpoint.clone(), workspace_id.clone(), identity.clone());
         // An earlier attempt can have succeeded without this device hearing about it. Then signing in is enough.
         let again = options.clone();
         options.start = start;
         let connecting = self.runtime.spawn(async move {
             match Client::connect(options).await {
-                Err(error) if matches!(error.code(), Some(ErrorCode::WorkspaceExists | ErrorCode::AlreadyMember)) => {
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        Some(ErrorCode::WorkspaceExists | ErrorCode::AlreadyMember)
+                    ) =>
+                {
                     Client::connect(again).await.map_err(|_| error)
                 }
                 first => first,
@@ -625,14 +824,21 @@ impl Session {
                 }
                 Err(_) => return Err("The connection task stopped. Try again.".into()),
             };
-            let name = client.welcome().map(|w| w.workspace.name.clone()).unwrap_or_default();
+            let name = client
+                .welcome()
+                .map(|w| w.workspace.name.clone())
+                .unwrap_or_default();
             this.update(cx, |this, cx| {
+                // The CLI may have added this workspace, or taken its name.
+                this.refresh_profiles(cx);
                 let profile = this.remember(&name, &workspace_id, &key_name, &endpoint);
                 let saved = profile.clone();
                 this.edit_config(
                     move |config| {
-                        config.active = Some(saved.id.clone());
-                        config.insert(saved).ok();
+                        let id = saved.id.clone();
+                        if config.insert(saved).is_ok() {
+                            config.active = Some(id);
+                        }
                     },
                     cx,
                 );
@@ -658,9 +864,13 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Task<Result<(), SharedString>> {
         let founded = match entry {
-            Entry::Create { id, name } => {
-                crate::demo::Server::found(&id, identity.public(), &name, &member_name, &device_label)
-            }
+            Entry::Create { id, name } => crate::demo::Server::found(
+                &id,
+                identity.public(),
+                &name,
+                &member_name,
+                &device_label,
+            ),
             _ => Err(DomainError::invalid("The demo has nobody to invite you.")),
         };
         match founded {
@@ -677,18 +887,35 @@ impl Session {
 
     /// Shows a workspace in memory, without the Keychain, the configuration or a socket.
     #[cfg(feature = "demo")]
-    pub fn start_demo(&mut self, identity: Arc<PrivateIdentity>, server: crate::demo::Server, cx: &mut Context<Self>) {
+    pub fn start_demo(
+        &mut self,
+        identity: Arc<PrivateIdentity>,
+        server: crate::demo::Server,
+        cx: &mut Context<Self>,
+    ) {
         self.identity = Some(identity);
         self.attach(Link::Demo(server), cx);
     }
 
     /// Adds the workspace to the profiles in memory. One profile per workspace and key, with a unique name.
-    fn remember(&mut self, name: &str, workspace_id: &str, identity: &str, endpoint: &Endpoint) -> Profile {
+    fn remember(
+        &mut self,
+        name: &str,
+        workspace_id: &str,
+        identity: &str,
+        endpoint: &Endpoint,
+    ) -> Profile {
         let profiles = &self.config.profiles;
-        let known = profiles.iter().find(|p| p.workspace_id == workspace_id && p.identity == identity);
+        let known = profiles
+            .iter()
+            .find(|p| p.workspace_id == workspace_id && p.identity == identity);
         let mut profile = known.cloned().unwrap_or_else(|| {
             let taken = |name: &str| profiles.iter().any(|p| p.name == name);
-            let unique = if taken(name) { format!("{name} ({workspace_id})") } else { name.to_owned() };
+            let unique = if taken(name) {
+                format!("{name} ({workspace_id})")
+            } else {
+                name.to_owned()
+            };
             Profile::new(&unique, workspace_id, identity, None)
         });
         profile.endpoint = Some(endpoint.clone());
@@ -701,6 +928,10 @@ impl Session {
     pub fn forget(&mut self, profile_id: &str, cx: &mut Context<Self>) {
         let current = self.profile.as_ref().is_some_and(|p| p.id == profile_id);
         self.config.remove(profile_id);
+        self.drafts
+            .retain(|scope, _| scope.profile.as_deref() != Some(profile_id));
+        self.sent
+            .retain(|(scope, _), _| scope.profile.as_deref() != Some(profile_id));
         let id = profile_id.to_owned();
         self.edit_config(move |config| drop(config.remove(&id)), cx);
         if current {
@@ -722,6 +953,7 @@ impl Session {
         self.endpoint = None;
         self.status = Status::Connecting { error: None };
         self.sending.clear();
+        self.here.clear();
         self.notice = None;
         self.announced = PresenceUpdate::default();
     }
@@ -761,6 +993,8 @@ impl Session {
                 Update::Presence { .. } => {}
             }
         }
+        // After every batch: a new connection and a reset also replace who is here, without a word for each of them.
+        self.look_around();
         if changed {
             self.settle(cx);
         }
@@ -792,7 +1026,11 @@ impl Session {
         self.announce(&state, now, cx);
         let tasks = state.tasks.values().filter_map(|t| t.claim.as_ref());
         let reviews = state.reviews.values().filter_map(|r| r.claim.as_ref());
-        let next = tasks.chain(reviews).map(|c| c.expires_at).filter(|at| *at > now).min();
+        let next = tasks
+            .chain(reviews)
+            .map(|c| c.expires_at)
+            .filter(|at| *at > now)
+            .min();
         self.expiry = next.map(|at| {
             let wait = Duration::from_millis((at - now) as u64 + 100);
             cx.spawn(async move |this, cx| {
@@ -808,9 +1046,14 @@ impl Session {
 
     fn announce(&mut self, state: &State, now: Millis, cx: &mut Context<Self>) {
         let mine = |t: &&WorkTask| {
-            t.active_claim(now).is_some_and(|c| c.holder.principal_id() == self.me.principal_id())
+            t.active_claim(now)
+                .is_some_and(|c| c.holder.principal_id() == self.me.principal_id())
         };
-        let working = state.tasks.values().filter(mine).max_by_key(|t| t.claim.as_ref().map(|c| c.claimed_at));
+        let working = state
+            .tasks
+            .values()
+            .filter(mine)
+            .max_by_key(|t| t.claim.as_ref().map(|c| c.claimed_at));
         let presence = PresenceUpdate {
             status: match (self.window_active, &working) {
                 (false, _) => PresenceStatus::Idle,
@@ -823,7 +1066,8 @@ impl Session {
             && let Some(link) = self.link.clone()
         {
             self.announced = presence.clone();
-            cx.spawn(async move |_, _| link.announce(presence).await).detach();
+            cx.spawn(async move |_, _| link.announce(presence).await)
+                .detach();
         }
     }
 
@@ -847,8 +1091,15 @@ impl Session {
     // ------------------------------------------------------------ commands
 
     /// Commits a command. The caller keeps the operation ID, so that a retry is never applied twice.
-    pub fn commit(&mut self, op_id: Id, command: Command, cx: &mut Context<Self>) -> Task<Result<Ack, Error>> {
-        let Some(link) = self.link.clone() else { return Task::ready(Err(Error::Closed)) };
+    pub fn commit(
+        &mut self,
+        op_id: Id,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Ack, Error>> {
+        let Some(link) = self.link.clone() else {
+            return Task::ready(Err(Error::Closed));
+        };
         self.sending.insert(op_id.clone(), subject(&command));
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -862,16 +1113,135 @@ impl Session {
         })
     }
 
+    /// Sends a form that was written in `scope`, and goes on whether or not anybody waits for the answer. The drafts
+    /// are gone once it is committed, unless they have changed. A form without a clear answer is sent again as it was.
+    pub fn submit(
+        &mut self,
+        scope: &Scope,
+        form: Form,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> Answers {
+        // The link below leads to the workspace that is open now, and to no other.
+        if *scope != self.scope() {
+            return watch::channel(Some(Err(Error::Closed))).1;
+        }
+        if let Some(answer) = self.answer(&form) {
+            return answer;
+        }
+        let texts = form.each_ref().map(|key| self.draft(key).cloned());
+        let key = (scope.clone(), form);
+        let mut sent = self.sent.remove(&key).unwrap_or_else(|| Sent {
+            op_id: new_id(),
+            command,
+            texts,
+            unsure: false,
+            answer: None,
+        });
+        let (sender, answers) = watch::channel(None);
+        sent.answer = Some(sender);
+        let op_id = sent.op_id.clone();
+        let result = self.commit(op_id.clone(), sent.command.clone(), cx);
+        self.sent.insert(key.clone(), sent);
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            this.update(cx, |this, cx| this.answered(key, &op_id, result, cx))
+                .ok();
+        })
+        .detach();
+        answers
+    }
+
+    /// The answer to a form that is still on its way.
+    pub fn answer(&self, form: &Form) -> Option<Answers> {
+        let sent = self.sent.get(&(self.scope(), form.clone()))?;
+        sent.answer.as_ref().map(watch::Sender::subscribe)
+    }
+
+    /// What was sent without a clear answer. [`Session::submit`] repeats it to find out.
+    pub fn unsure(&self, form: &Form) -> Option<&Command> {
+        let sent = self.sent.get(&(self.scope(), form.clone()))?;
+        sent.unsure.then_some(&sent.command)
+    }
+
+    fn answered(
+        &mut self,
+        key: (Scope, Form),
+        op_id: &str,
+        result: Result<Ack, Error>,
+        cx: &mut Context<Self>,
+    ) {
+        // A forgotten profile can be imported again while its old connection is closing.
+        let std::collections::hash_map::Entry::Occupied(entry) = self.sent.entry(key.clone())
+        else {
+            return;
+        };
+        if entry.get().op_id != op_id {
+            return;
+        }
+        let mut sent = entry.remove();
+        let waiting = sent.answer.take();
+        let (scope, form) = &key;
+        let answer = result.map(|ack| {
+            let mut changed = false;
+            if let Some(drafts) = self.drafts.get_mut(scope) {
+                let mut texts = form.iter().zip(&sent.texts);
+                changed = texts.any(|(key, text)| drafts.get(key) != text.as_ref());
+                if !changed {
+                    form.iter().for_each(|key| drop(drafts.remove(key)));
+                }
+            }
+            (ack.event, changed)
+        });
+        if let Err(error) = &answer {
+            let lost = matches!(error, Error::OutcomeUnknown { .. });
+            // That a retry did not get through says nothing about the attempt before.
+            sent.unsure = lost || sent.unsure && !is_verdict(error);
+            if sent.unsure {
+                self.sent.insert(key.clone(), sent);
+            }
+        }
+        // Another workspace is open now, and this is not about it.
+        if *scope != self.scope() {
+            return;
+        }
+        if let Some(waiting) = waiting.filter(|w| w.receiver_count() > 0) {
+            waiting.send(Some(answer)).ok();
+            return;
+        }
+        // The form was closed meanwhile.
+        let notice = match answer {
+            Ok(_) => Notice::info("Sent."),
+            Err(error) => {
+                // No retry from here: an open form would not hear of it, and could be sent a second time.
+                Notice::error(match self.unsure(form) {
+                    Some(_) => "Sent, but not confirmed. Open the form again and retry.".into(),
+                    None => self.explain(&error),
+                })
+            }
+        };
+        self.set_notice(Some(notice), cx);
+    }
+
     /// Commits a command that has no form of its own. A failure becomes a notice with a retry.
     pub fn act(&mut self, command: Command, done: Option<Notice>, cx: &mut Context<Self>) {
         self.act_with_id(new_id(), command, done, cx);
     }
 
-    fn act_with_id(&mut self, op_id: Id, command: Command, done: Option<Notice>, cx: &mut Context<Self>) {
+    fn act_with_id(
+        &mut self,
+        op_id: Id,
+        command: Command,
+        done: Option<Notice>,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.scope();
         let answer = self.commit(op_id.clone(), command.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = answer.await;
             this.update(cx, |this, cx| match result {
+                // Another workspace is open now. A retry there would commit this to it.
+                _ if this.scope() != scope => {}
                 Ok(_) => {
                     if done.is_some() || this.notice.as_ref().is_some_and(|n| n.failed) {
                         this.set_notice(done, cx);
@@ -893,7 +1263,9 @@ impl Session {
     }
 
     pub fn query(&self, query: Query, cx: &App) -> Task<Result<QueryResult, Error>> {
-        let Some(link) = self.link.clone() else { return Task::ready(Err(Error::Closed)) };
+        let Some(link) = self.link.clone() else {
+            return Task::ready(Err(Error::Closed));
+        };
         cx.spawn(async move |_| link.query(query).await)
     }
 
@@ -916,12 +1288,26 @@ impl Session {
         cx.notify();
     }
 
+    pub fn scope(&self) -> Scope {
+        Scope {
+            profile: self.profile.as_ref().map(|p| p.id.clone()),
+            workspace: self.profile.as_ref().map(|p| p.workspace_id.clone()),
+            endpoint: self.endpoint.as_ref().map(|e| e.as_str().to_owned()),
+            identity: self.identity.as_ref().map(|key| key.public().id.clone()),
+        }
+    }
+
     pub fn draft(&self, key: &str) -> Option<&String> {
-        self.drafts.get(key)
+        self.drafts.get(&self.scope())?.get(key)
     }
 
     pub fn set_draft(&mut self, key: String, text: String) {
-        if text.trim().is_empty() { drop(self.drafts.remove(&key)) } else { drop(self.drafts.insert(key, text)) }
+        let drafts = self.drafts.entry(self.scope()).or_default();
+        if text.trim().is_empty() {
+            drop(drafts.remove(&key))
+        } else {
+            drop(drafts.insert(key, text))
+        }
     }
 
     // ------------------------------------------------------------ preferences
@@ -945,49 +1331,112 @@ impl Session {
         self.edit_config(move |config| prefs.put(config), cx);
     }
 
-    /// Writes what the delay above still holds back. For the moment before the app quits.
+    /// Writes what the delay above still holds back, and whatever else waits. For the moment before the app quits.
     pub fn flush(&mut self) {
-        if self.saving.take().is_some_and(|task| !task.is_ready())
-            && let Some(store) = &self.store
-        {
-            store.update(|config| {
-                self.prefs.put(config);
-                Ok(())
-            })
-            .ok();
+        let Some(store) = &self.store else { return };
+        if self.saving.take().is_some_and(|task| !task.is_ready()) {
+            let prefs = self.prefs.clone();
+            self.edits
+                .send(Box::new(move |config| prefs.put(config)))
+                .ok();
         }
+        write_edits(store, &self.waiting).ok();
     }
 
     pub fn set_reduced_motion(&mut self, reduced: Option<bool>, cx: &mut Context<Self>) {
         self.config.preferences.reduced_motion = reduced;
         apply_motion(reduced, cx);
-        self.edit_config(move |config| config.preferences.reduced_motion = reduced, cx);
+        self.edit_config(
+            move |config| config.preferences.reduced_motion = reduced,
+            cx,
+        );
         cx.notify();
     }
 
-    /// Applies one change to the shared file, which the CLI may have changed since it was read.
-    fn edit_config(&mut self, edit: impl FnOnce(&mut Config) + Send + 'static, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else { return };
-        let write = cx.background_spawn(async move {
-            store.update(|config| {
-                edit(config);
-                Ok(())
-            })
-        });
+    /// Applies one change to the shared file, which the CLI may have changed since it was read. Changes arrive there
+    /// in the order of the calls.
+    fn edit_config(
+        &mut self,
+        edit: impl FnOnce(&mut Config) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        self.writing += 1;
+        self.edits.send(Box::new(edit)).ok();
+        let waiting = self.waiting.clone();
+        let write = cx.background_spawn(async move { write_edits(&store, &waiting) });
         cx.spawn(async move |this, cx| {
-            if let Err(error) = write.await {
-                let notice = Notice::error(format!("Could not save: {error}"));
-                this.update(cx, |this, cx| this.set_notice(Some(notice), cx)).ok();
-            }
+            let written = write.await;
+            this.update(cx, |this, cx| {
+                this.writing -= 1;
+                if let Err(error) = written {
+                    let notice = Notice::error(format!("Could not save: {error}"));
+                    this.set_notice(Some(notice), cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
 }
 
+/// Writes every change that waits, in order. Who comes second waits for the first, and may find nothing left to do.
+fn write_edits(store: &ConfigStore, waiting: &Mutex<mpsc::Receiver<Edit>>) -> Result<(), Error> {
+    let waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut edits = waiting.try_iter().peekable();
+    if edits.peek().is_none() {
+        return Ok(());
+    }
+    store.update(|config| {
+        edits.for_each(|edit| edit(config));
+        Ok(())
+    })
+}
+
+/// Whether the server has judged the operation itself. It looks for an earlier one with the same ID first, so there
+/// is none. The other errors are about the connection, the key or the moment.
+fn is_verdict(error: &Error) -> bool {
+    use ErrorCode as C;
+    !error.is_retryable()
+        && error.code().is_some_and(|code| {
+            !matches!(
+                code,
+                C::Unauthenticated
+                    | C::Revoked
+                    | C::UnsupportedVersion
+                    | C::OpConflict
+                    | C::Unknown
+            )
+        })
+}
+
 // ---------------------------------------------------------------- keys
 
-fn load_key(name: &str) -> Result<PrivateIdentity, StoreError> {
-    IdentityStore::open()?.load(&name.parse()?)
+/// Keep platform diagnostics out of the form. These messages apply both when
+/// opening a saved workspace and when preparing an identity for an invitation.
+fn key_message(error: StoreError) -> String {
+    match error {
+        StoreError::Unavailable(_) => "Can’t access your login keychain.".into(),
+        StoreError::NotPersisted => "Keychain couldn’t save your identity.".into(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(not(test))]
+fn load_key(name: &str) -> Result<Arc<PrivateIdentity>, StoreError> {
+    IdentityStore::open()?.load(&name.parse()?).map(Arc::new)
+}
+
+/// Tests leave the Keychain alone. A name stands for one key in memory until they end.
+#[cfg(test)]
+fn load_key(name: &str) -> Result<Arc<PrivateIdentity>, StoreError> {
+    use std::collections::BTreeMap;
+    static KEYS: Mutex<BTreeMap<String, Arc<PrivateIdentity>>> = Mutex::new(BTreeMap::new());
+    let make = || Arc::new(PrivateIdentity::ephemeral(ActorKind::Human).unwrap());
+    let mut keys = KEYS.lock().unwrap();
+    Ok(keys.entry(name.to_owned()).or_insert_with(make).clone())
 }
 
 fn create_key() -> Result<(String, PrivateIdentity), StoreError> {
@@ -1008,7 +1457,11 @@ fn create_key() -> Result<(String, PrivateIdentity), StoreError> {
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let temporary = path.with_extension("part");
     std::fs::remove_file(&temporary).ok();
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
     writeln!(file, "{text}")?;
     file.sync_all()?;
     std::fs::rename(&temporary, path)
@@ -1025,6 +1478,15 @@ fn apply_motion(reduced: Option<bool>, cx: &mut App) {
 
 // ---------------------------------------------------------------- words
 
+/// Busiest first.
+fn rank(status: PresenceStatus) -> u8 {
+    match status {
+        PresenceStatus::Working => 0,
+        PresenceStatus::Online => 1,
+        PresenceStatus::Idle => 2,
+    }
+}
+
 pub fn member_name(state: &State, id: &str) -> SharedString {
     match state.members.get(id) {
         Some(member) => member.name.clone().into(),
@@ -1035,7 +1497,10 @@ pub fn member_name(state: &State, id: &str) -> SharedString {
 /// `Alex`, or `Alex/scout` for one of Alex's agents.
 pub fn target_name(state: &State, target: &Target) -> SharedString {
     let member = member_name(state, &target.member_id);
-    let agent = target.identity_id.as_ref().and_then(|id| state.identities.get(id));
+    let agent = target
+        .identity_id
+        .as_ref()
+        .and_then(|id| state.identities.get(id));
     match agent.filter(|i| i.kind == ActorKind::Agent) {
         Some(agent) => format!("{member}/{}", agent.label).into(),
         None => member,
@@ -1067,13 +1532,17 @@ fn subject(command: &Command) -> Id {
         | C::ReleaseReview { review_id }
         | C::SubmitReview { review_id, .. }
         | C::WithdrawReview { review_id } => review_id.clone(),
-        C::AnswerQuestion { question_id, .. } | C::WithdrawQuestion { question_id } => question_id.clone(),
+        C::AnswerQuestion { question_id, .. } | C::WithdrawQuestion { question_id } => {
+            question_id.clone()
+        }
         C::UpdateProject { project_id, .. } => project_id.clone(),
         C::RevokeInvite { invite_id } => invite_id.clone(),
-        C::RenameMember { member_id, .. } | C::SetMemberRole { member_id, .. } | C::RevokeMember { member_id } => {
-            member_id.clone()
+        C::RenameMember { member_id, .. }
+        | C::SetMemberRole { member_id, .. }
+        | C::RevokeMember { member_id } => member_id.clone(),
+        C::UpdateAgent { identity_id, .. } | C::RevokeIdentity { identity_id } => {
+            identity_id.clone()
         }
-        C::UpdateAgent { identity_id, .. } | C::RevokeIdentity { identity_id } => identity_id.clone(),
         _ => Id::new(),
     }
 }
@@ -1098,7 +1567,9 @@ pub fn readable(state: &State, message: &str) -> SharedString {
 /// Starts with a capital and ends with a full stop.
 pub fn sentence(text: &str) -> SharedString {
     let mut chars = text.trim().chars();
-    let Some(first) = chars.next() else { return SharedString::default() };
+    let Some(first) = chars.next() else {
+        return SharedString::default();
+    };
     let mut out: String = first.to_uppercase().chain(chars).collect();
     if !out.ends_with(['.', '!', '?', '…']) {
         out.push('.');

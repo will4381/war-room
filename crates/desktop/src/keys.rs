@@ -35,6 +35,8 @@ actions!(
         Workspaces,
         NewTask,
         NewProject,
+        Invite,
+        AddAgent,
         ShowSettings,
         Reconnect,
         Narrower,
@@ -116,7 +118,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-cmd-left", Narrower, ROOM),
         KeyBinding::new("alt-cmd-right", Wider, ROOM),
         KeyBinding::new("cmd-shift-a", SetVerdict(Verdict::Approved), COMPOSE),
-        KeyBinding::new("cmd-shift-r", SetVerdict(Verdict::ChangesRequested), COMPOSE),
+        KeyBinding::new(
+            "cmd-shift-r",
+            SetVerdict(Verdict::ChangesRequested),
+            COMPOSE,
+        ),
         KeyBinding::new("cmd-shift-m", SetVerdict(Verdict::Commented), COMPOSE),
         KeyBinding::new("tab", NextControl, None),
         KeyBinding::new("shift-tab", PreviousControl, None),
@@ -163,6 +169,9 @@ pub fn set_menus(cx: &mut App) {
         Menu::new("File").items([
             MenuItem::action("New Task", NewTask),
             MenuItem::action("New Project", NewProject),
+            MenuItem::separator(),
+            MenuItem::action("Invite Someone…", Invite),
+            MenuItem::action("Add Agent…", AddAgent),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
@@ -211,6 +220,9 @@ pub fn set_menus(cx: &mut App) {
             MenuItem::action("Wider List", Wider),
             MenuItem::action("Enter Full Screen", FullScreen),
         ]),
-        Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
     ]);
 }

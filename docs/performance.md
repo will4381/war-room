@@ -3,44 +3,9 @@
 `scripts/measure.sh` measures the real `war-desktop` process on this Mac. It uses GPUI's own profiler, compiled in only
 with the `measure` feature, and counters that macOS keeps for one PID. Nothing runs unless you start it, and nothing is sent anywhere.
 
-Status: **no app measurements yet.** The runner's arithmetic and system counters have been tried on other processes.
-`measure.rs` has only been compiled against a stub with GPUI's signatures, not against GPUI.
-
-## Integration
-
-`crates/desktop/Cargo.toml`, under `[features]`. It adds `hdrhistogram` to `Cargo.lock`, so build once without `--locked`:
-
-```toml
-# Frame times for scripts/measure.sh. Never enabled in a release. See docs/performance.md.
-measure = ["gpui/profiler"]
-```
-
-`src/main.rs`:
-
-```rust
-#[cfg(feature = "measure")]
-mod measure;
-
-fn main() {
-    #[cfg(feature = "measure")]
-    measure::start();                      // first statement
-    gpui_platform::application().run(|cx| {
-        #[cfg(feature = "measure")]
-        measure::attach(cx);               // before the first window opens
-        // …
-    });
-}
-```
-
-In the root view's `render`, on the branch that draws the workspace, which is when `Session::phase()` is `Phase::Ready`:
-
-```rust
-#[cfg(feature = "measure")]
-crate::measure::loaded();                  // cheap; only the first call counts
-```
-
-Call it in `render`, not when the phase changes. GPUI draws and submits in one step, so the next submitted frame is
-then the one that contains the workspace. Do not call it for the splash, onboarding or an error.
+The `measure` feature enables GPUI's profiler and `crates/desktop/src/measure.rs`. Startup records the time
+just inside `main`, then attaches a collector before the first window opens. The first render with a synchronized
+workspace marks the loaded frame. Onboarding and connection errors do not count.
 
 ## Running
 
@@ -65,7 +30,9 @@ power state, load and binary hash. Compare results only if machine, display, win
 - **30 fps caps:** GPUI limits inactive windows and Low Power Mode to 30 fps, and serious heat to 60 fps. A covered window gets no frames.
 - **First launch:** `launch` lists run 1 but leaves it out of the summary, because macOS checks new binaries. It is a
   true cold start only right after a reboot.
-- **Idle demo:** the demo has agents that are working, whose status dots animate at up to 30 fps. `--demo empty` has none, so it is the baseline.
+- **Idle demo** — compare `--demo empty` with `--demo tasks`. The empty inbox has no visible moving portraits.
+  A populated view can show animated online people and agents. Repeat with Reduce Motion enabled to separate
+  the cost of their animation from the cost of keeping the workspace connected.
 - **Long `manual` runs:** GPUI keeps the last 16 MiB of frame events. Stay under 5 minutes, or the launch frames are lost.
 
 ## What the numbers mean
@@ -89,8 +56,14 @@ the most expensive repeat of the current view, not scrolling or typing. Use `man
 
 ## Data limits
 
-The demo is small. No fixture reaches the limits below, so no result here covers them. To test them, fill a separate
-test workspace and record its counts (`war status`) with the result.
+The `--demo many-tasks` scene opens a virtualized list of 10,000 open tasks. The `--demo long-reading` scene
+opens a 262,144-byte Markdown submission with headings, code, lists and tables. Both fixtures live only in memory.
+Use `frames` to measure these views once they settle. The loaded frame measures the initial inbox before navigation.
+
+```sh
+scripts/measure.sh frames 15 target/war-measure --demo many-tasks
+scripts/measure.sh frames 15 target/war-measure --demo long-reading
+```
 
 | In memory after a snapshot | Limit |
 | --- | --- |
@@ -111,6 +84,48 @@ memory after opening many submissions.
 - **Frames that only move a GPU animation.** They are missing from the frame list, but count in the `idle` CPU and GPU numbers.
 - **Memory by category:** run `footprint -p PID`.
 
-## Results
+## Measurements on 23 December 2026
 
-None yet. Paste the whole output, including its conditions.
+These measurements used an Apple M4 on macOS 27.0, on AC power with Low Power Mode off. The display ran
+at 120 Hz. All times below stop at submission to Metal. They exclude the delay until the picture is visible.
+The launch and large-view measurements predate the animated portraits and the transition through the header.
+
+### Launch into a live workspace
+
+Four launches of a Developer ID signed, optimized build with the profiler enabled used the same Keychain
+identity and a nearly empty production workspace. The first launch after building included 318 ms before
+`main`. With this small sample, the 300 ms splash and one-second workspace goals remain targets.
+
+| From process start | First run | Median of next three | Range of next three |
+| --- | ---: | ---: | ---: |
+| First frame | 617.9 ms | 257.6 ms | 253.5–322.3 ms |
+| Synchronized workspace | 1,001.5 ms | 492.6 ms | 398.4–494.3 ms |
+
+### Large local views
+
+The optimized demo build redrew the entire 1180 × 760 window for about 12 seconds per fixture. Each fixture
+requested zero frames during the preceding 3.1 seconds at rest. No frames missed the harness deadline in
+either run. The percentiles measure CPU work through frame submission. Forced redraws do not measure
+scrolling, tab transitions, network latency or production synchronization.
+
+| Fixture | Frames | Frames/s | Median | p95 | p99 | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 open tasks | 1,454 | 119.9 | 1.40 ms | 1.60 ms | 2.10 ms | 3.48 ms |
+| 256 KiB Markdown | 1,478 | 119.9 | 0.54 ms | 0.59 ms | 0.81 ms | 1.32 ms |
+
+### Installed app and live portraits
+
+The signed build with the updated portraits and header used 67 MB with the empty inbox connected.
+Over 16.1 seconds the process CPU counter did not advance at the sampling precision. The OS
+reported 0.9 context switches per second. Use `scripts/measure.sh sample 15 PID` on an open window
+to repeat this check.
+
+In a separate optimized demo, the inbox showed four connected participants in several places.
+Over 13.2 seconds, including a switch to full screen, the process used 9.4% of one CPU core and
+reported a 194 MB footprint. This sample includes layout and rendering across the window.
+The [portraits](avatars.md) share a 20 fps clock. They request no frames when offline, scrolled
+out of view or using reduced motion.
+
+On the 10,000-task fixture the full-window [wave](wave.md) took up to 5.72 ms of CPU time per
+frame across two runs. GPUI layout, submission and GPU work add to this cost. The 8.3 ms frame
+budget remains a target during transitions.

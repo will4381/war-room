@@ -35,8 +35,11 @@ war-motion = { path = "../motion" }
 war-protocol = { path = "../protocol" }
 war-ui = { path = "../ui" }
 
-# The menu bar item. GPUI already links all of these.
+# GPUI's scene adapter and the native menu bar use types already linked by GPUI.
 [target.'cfg(target_os = "macos")'.dependencies]
+accesskit = "0.24"
+futures-channel = "0.3"
+raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSControl", "NSImage", "NSMenu",
@@ -50,3 +53,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The wave tests inspect real glyphs drawn by the pinned Apple text backend.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = "=0.3.0"

@@ -3,24 +3,42 @@
 use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle, MouseButton,
-    ScrollStrategy, SharedString, StyledText, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, MouseButton, ScrollStrategy, SharedString, StyledText, Task,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use war_core::{ActorKind, Id, Millis, Priority, SearchKind, State, Target};
+use war_motion::{AnimationExt, snap};
 use war_protocol::{Query, QueryResult};
-use war_ui::{Icon, RADIUS, Type, color, icon, keycap, row, separator};
+use war_ui::{
+    Icon, RADIUS, Type,
+    beam::{TURN, beam},
+    color, icon, keycap,
+    orb::{Orb, OrbSize, orb},
+    row, separator,
+};
 
 use crate::{
     fuzzy,
     input::{Input, InputEvent},
     keys::{Down, PageDown, PageUp, Up},
     lists::priority_word,
-    look::GLYPH,
+    look::{GLYPH, one_line},
+    portraits::{Face, SMALL},
     session::{Session, SessionEvent},
 };
 
 const ROW: f32 = 36.;
 const VISIBLE_ROWS: usize = 10;
+const SEARCH_HEIGHT: f32 = 52.;
+const LIST_PADDING: f32 = 8.;
+/// Keep the field still as results change and leave room under the last complete row.
+fn layout(height: f32) -> (f32, usize) {
+    let top = (height * 0.12).clamp(48., 96.);
+    let chrome = 2. + SEARCH_HEIGHT + 1. + 2. * LIST_PADDING;
+    let rows = ((height - top - chrome - 24.) / ROW).floor() as usize;
+    (top, rows.clamp(1, VISIBLE_ROWS))
+}
 /// Between the last key and the question to the server.
 const SEARCH_DELAY: Duration = Duration::from_millis(180);
 const SEARCH_MIN_CHARS: usize = 3;
@@ -36,21 +54,42 @@ pub struct Item {
     pub key: &'static str,
     /// The current value, among choices.
     pub checked: bool,
+    /// Whose name the label is.
+    pub face: Option<Face>,
     pub run: Run,
 }
 
 impl Item {
-    pub fn new(label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { label: label.into(), detail: "".into(), key: "", checked: false, run: Rc::new(run) }
+    pub fn new(
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            detail: "".into(),
+            key: "",
+            checked: false,
+            face: None,
+            run: Rc::new(run),
+        }
     }
     pub fn detail(self, detail: impl Into<SharedString>) -> Self {
-        Self { detail: detail.into(), ..self }
+        Self {
+            detail: detail.into(),
+            ..self
+        }
     }
     pub fn key(self, key: &'static str) -> Self {
         Self { key, ..self }
     }
     pub fn checked(self, checked: bool) -> Self {
         Self { checked, ..self }
+    }
+    pub fn face(self, face: Face) -> Self {
+        Self {
+            face: Some(face),
+            ..self
+        }
     }
 }
 
@@ -69,6 +108,8 @@ pub struct Palette {
     searches: bool,
     found: Vec<Item>,
     searching: Option<Task<()>>,
+    /// The question is with the server. The wait before it does not count.
+    asking: bool,
 }
 
 impl EventEmitter<DismissEvent> for Palette {}
@@ -104,6 +145,7 @@ impl Palette {
             searches,
             found: vec![],
             searching: None,
+            asking: false,
         };
         this.filter(cx);
         this.scroll.scroll_to_item(selected, ScrollStrategy::Center);
@@ -126,29 +168,53 @@ impl Palette {
             .iter()
             .filter_map(|item| {
                 let found = fuzzy::find(query, &item.label)?;
-                Some((found.score, Hit { item: item.clone(), ranges: found.ranges }))
+                Some((
+                    found.score,
+                    Hit {
+                        item: item.clone(),
+                        ranges: found.ranges,
+                    },
+                ))
             })
             .collect();
         // Letters scattered over a long title are no match beside a real one.
         let best = hits.iter().map(|(score, _)| *score).max().unwrap_or(0);
         if best > 0 {
-            hits.retain(|(score, _)| *score * 2 >= best);
+            hits.retain(|(score, _)| *score * 3 >= best * 2);
             hits.sort_by_key(|(score, _)| -score);
         }
         self.hits = hits.into_iter().map(|(_, hit)| hit).collect();
-        self.hits.extend(self.found.iter().map(|item| Hit { item: item.clone(), ranges: vec![] }));
+        self.hits.extend(self.found.iter().map(|item| Hit {
+            item: item.clone(),
+            ranges: vec![],
+        }));
         self.selected = self.selected.min(self.hits.len().saturating_sub(1));
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text().trim().to_owned();
+        // A task that is replaced ends without a word.
+        self.asking = false;
         self.searching = (self.searches && text.chars().count() >= SEARCH_MIN_CHARS).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SEARCH_DELAY).await;
-                let query = Query::Search { text, limit: Some(SEARCH_LIMIT) };
-                let Ok(answer) = this.update(cx, |_, cx| Session::global(cx).read(cx).query(query, cx)) else { return };
-                let Ok(QueryResult::Search { hits }) = answer.await else { return };
+                let query = Query::Search {
+                    text,
+                    limit: Some(SEARCH_LIMIT),
+                };
+                let asked = this.update(cx, |this, cx| {
+                    this.asking = true;
+                    cx.notify();
+                    Session::global(cx).read(cx).query(query, cx)
+                });
+                let Ok(answer) = asked else { return };
+                let answer = answer.await;
                 this.update(cx, |this, cx| {
+                    this.asking = false;
+                    cx.notify();
+                    let Ok(QueryResult::Search { hits }) = answer else {
+                        return;
+                    };
                     // Titles are already in the list above.
                     this.found = hits
                         .into_iter()
@@ -161,15 +227,20 @@ impl Palette {
                                 SearchKind::Task | SearchKind::Project => return None,
                             };
                             let task_id = hit.task_id?;
-                            let label = if hit.snippet.is_empty() { hit.title.clone() } else { hit.snippet };
+                            let label = if hit.snippet.is_empty() {
+                                hit.title.clone()
+                            } else {
+                                hit.snippet
+                            };
                             let show = move |_: &mut Window, cx: &mut App| {
-                                Session::global(cx).update(cx, |_, cx| cx.emit(SessionEvent::Show(task_id.clone())));
+                                Session::global(cx).update(cx, |_, cx| {
+                                    cx.emit(SessionEvent::Show(task_id.clone()))
+                                });
                             };
                             Some(Item::new(label, show).detail(format!("{kind} {}", hit.title)))
                         })
                         .collect();
                     this.filter(cx);
-                    cx.notify();
                 })
                 .ok();
             })
@@ -178,7 +249,8 @@ impl Palette {
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index.min(self.hits.len().saturating_sub(1));
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -190,7 +262,9 @@ impl Palette {
     }
 
     fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hit) = self.hits.get(index) else { return };
+        let Some(hit) = self.hits.get(index) else {
+            return;
+        };
         let run = hit.item.run.clone();
         // The list closes and returns the focus first, so that the command finds the window as the user left it.
         cx.emit(DismissEvent);
@@ -205,7 +279,8 @@ impl Palette {
             font_weight: Some(FontWeight::SEMIBOLD),
             ..Default::default()
         };
-        let label = StyledText::new(item.label.clone()).with_highlights(ranges.iter().map(|r| (r.clone(), strong)));
+        let label = StyledText::new(item.label.clone())
+            .with_highlights(ranges.iter().map(|r| (r.clone(), strong)));
         let row = row(("item", index), selected)
             .h_full()
             .px(px(10.))
@@ -214,16 +289,30 @@ impl Palette {
                 "" => item.label.clone(),
                 detail => format!("{}, {detail}", item.label).into(),
             })
+            .children(
+                item.face
+                    .as_ref()
+                    .map(|face| face.draw(Session::global(cx).read(cx), SMALL)),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(if ranges.is_empty() { color::TEXT } else { color::MUTED })
+                    .text_color(if ranges.is_empty() {
+                        color::TEXT
+                    } else {
+                        color::MUTED
+                    })
                     .child(label),
             )
             .when(!item.detail.is_empty(), |el| {
-                el.child(div().max_w(px(240.)).truncate().type_label().text_color(color::FAINT).child(item.detail.clone()))
+                el.child(
+                    one_line("detail", item.detail.clone())
+                        .max_w(px(240.))
+                        .type_label()
+                        .text_color(color::FAINT),
+                )
             })
             .when(item.checked, |el| el.child(icon(Icon::Check, color::TEXT)))
             .when(!item.key.is_empty(), |el| el.child(keycap(item.key)))
@@ -239,10 +328,12 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.hits.len();
+        let (top, page) = layout(window.viewport_size().height.into());
         let panel = div()
             .id("palette")
+            .relative()
             .occlude()
             .w(px(620.))
             .max_w_full()
@@ -255,30 +346,57 @@ impl Render for Palette {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(52.))
+                    .h(px(SEARCH_HEIGHT))
                     .px(px(18.))
                     .gap(px(10.))
                     .type_prose()
                     .child(icon(Icon::Search, color::FAINT).size(GLYPH))
-                    .child(div().flex_1().min_w_0().child(self.input.clone())),
+                    .child(div().flex_1().min_w_0().child(self.input.clone()))
+                    .when(self.asking, |el| {
+                        el.child(orb("searching", Orb::Searching, OrbSize::Inline))
+                    })
+                    .when(!self.asking && count > page, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .type_label()
+                                .text_color(color::FAINT)
+                                .child(format!("{} of {count}", self.selected + 1)),
+                        )
+                    }),
             )
             .child(separator())
             .when(count == 0, |el| {
-                el.child(div().px(px(18.)).py(px(16.)).text_color(color::FAINT).child("Nothing matches."))
+                el.child(
+                    div()
+                        .px(px(18.))
+                        .py(px(16.))
+                        .text_color(color::FAINT)
+                        .child("Nothing matches."),
+                )
             })
             .when(count > 0, |el| {
                 let list = uniform_list(
                     "items",
                     count,
                     cx.processor(|this, range: Range<usize>, _, cx| {
-                        range.map(|index| this.render_hit(index, cx)).collect::<Vec<_>>()
+                        range
+                            .map(|index| this.render_hit(index, cx))
+                            .collect::<Vec<_>>()
                     }),
                 );
-                // Half a row at the end says that there is more.
-                let shown = (count as f32).min(VISIBLE_ROWS as f32 + 0.5);
-                let list = list.track_scroll(&self.scroll).h(px(shown * ROW));
-                el.child(div().py(px(8.)).child(list))
-            });
+                let list = list
+                    .track_scroll(&self.scroll)
+                    .h(px(count.min(page) as f32 * ROW));
+                el.child(div().py(px(LIST_PADDING)).child(list))
+            })
+            // Over the border, and last, so that nothing covers it.
+            .child(
+                beam("palette-edge", RADIUS * 2.)
+                    .once(TURN)
+                    .strength(0.7)
+                    .outset(px(1.)),
+            );
         div()
             .key_context("Palette")
             .absolute()
@@ -287,15 +405,27 @@ impl Render for Palette {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(96.))
+            .pt(px(top))
             .px(px(24.))
             .bg(gpui::Hsla::from(color::BG).opacity(0.6))
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(DismissEvent)),
+            )
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.select(this.selected + VISIBLE_ROWS, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.select(this.selected.saturating_sub(VISIBLE_ROWS), cx)))
-            .child(panel)
+            .on_action(
+                cx.listener(move |this, _: &PageDown, _, cx| this.select(this.selected + page, cx)),
+            )
+            .on_action(cx.listener(move |this, _: &PageUp, _, cx| {
+                this.select(this.selected.saturating_sub(page), cx)
+            }))
+            .child(
+                panel.with_spring("palette-in", snap(true).from(false), |panel, shown| {
+                    let t = shown.0.clamp(0., 1.);
+                    panel.mt(px((t - 1.) * 6.)).opacity(0.7 + 0.3 * t)
+                }),
+            )
     }
 }
 
@@ -309,12 +439,28 @@ pub fn people(
     chosen: &[Option<Target>],
     run: impl Fn(Option<Target>, &mut Window, &mut App) + Clone + 'static,
 ) -> Vec<Item> {
-    let active = |id: &Id| state.members.get(id).is_some_and(|m| m.revoked_at.is_none());
-    let item = |label: SharedString, target: Option<Target>| {
-        let (run, checked) = (run.clone(), chosen.contains(&target));
-        Item::new(label, move |window, cx| run(target.clone(), window, cx)).checked(checked)
+    let active = |id: &Id| {
+        state
+            .members
+            .get(id)
+            .is_some_and(|m| m.revoked_at.is_none())
     };
-    let mut members: Vec<_> = state.members.keys().filter(|id| active(id)).map(Target::member).collect();
+    let item = |label: SharedString, target: Option<Target>| {
+        let (run, checked, face) = (
+            run.clone(),
+            chosen.contains(&target),
+            Face::target(state, target.as_ref()),
+        );
+        Item::new(label, move |window, cx| run(target.clone(), window, cx))
+            .checked(checked)
+            .face(face)
+    };
+    let mut members: Vec<_> = state
+        .members
+        .keys()
+        .filter(|id| active(id))
+        .map(Target::member)
+        .collect();
     let me = &session.me().member_id;
     members.sort_by_cached_key(|t| (t.member_id != *me, session.whom(state, t).to_lowercase()));
     let agents = agents(state, session.now()).into_iter().map(|target| {
@@ -322,13 +468,18 @@ pub fn people(
         item(name, Some(target)).detail("Agent")
     });
     let none = none.map(|label| item(label.into(), None));
-    let members = members.into_iter().map(|target| item(session.whom(state, &target), Some(target)));
+    let members = members
+        .into_iter()
+        .map(|target| item(session.whom(state, &target), Some(target)));
     none.into_iter().chain(members).chain(agents).collect()
 }
 
 fn agents(state: &State, now: Millis) -> Vec<Target> {
     let agents = state.identities.values().filter(|i| {
-        let owned = state.members.get(&i.member_id).is_some_and(|m| m.revoked_at.is_none());
+        let owned = state
+            .members
+            .get(&i.member_id)
+            .is_some_and(|m| m.revoked_at.is_none());
         i.kind == ActorKind::Agent && i.is_active(now) && owned
     });
     agents.map(|i| i.actor().as_target()).collect()
@@ -340,9 +491,15 @@ pub fn projects(
     chosen: Option<&Id>,
     run: impl Fn(Option<Id>, &mut Window, &mut App) + Clone + 'static,
 ) -> Vec<Item> {
-    let mut projects: Vec<_> = state.projects.values().filter(|p| p.archived_at.is_none()).collect();
+    let mut projects: Vec<_> = state
+        .projects
+        .values()
+        .filter(|p| p.archived_at.is_none())
+        .collect();
     projects.sort_by_cached_key(|p| p.name.to_lowercase());
-    let named = projects.into_iter().map(|p| (p.name.clone().into(), Some(p.id.clone())));
+    let named = projects
+        .into_iter()
+        .map(|p| (p.name.clone().into(), Some(p.id.clone())));
     let none = none.map(|label| (SharedString::from(label), None));
     none.into_iter()
         .chain(named)
@@ -357,11 +514,101 @@ pub fn priorities(
     chosen: Option<Priority>,
     run: impl Fn(Priority, &mut Window, &mut App) + Clone + 'static,
 ) -> Vec<Item> {
-    [Priority::Urgent, Priority::High, Priority::Normal, Priority::Low]
-        .map(|priority| {
-            let run = run.clone();
-            Item::new(priority_word(priority), move |window, cx| run(priority, window, cx))
-                .checked(chosen == Some(priority))
+    [
+        Priority::Urgent,
+        Priority::High,
+        Priority::Normal,
+        Priority::Low,
+    ]
+    .map(|priority| {
+        let run = run.clone();
+        Item::new(priority_word(priority), move |window, cx| {
+            run(priority, window, cx)
         })
-        .into()
+        .checked(chosen == Some(priority))
+    })
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[test]
+    fn palette_fits_complete_rows_at_minimum_window_height() {
+        for height in [480., 512., 600., 760., 1024.] {
+            let (top, page) = layout(height);
+            let bottom = top + SEARCH_HEIGHT + 3. + 2. * LIST_PADDING + page as f32 * ROW;
+            assert!(
+                bottom <= height - 24.,
+                "palette reaches {bottom} in {height}px"
+            );
+            assert!((8..=VISIBLE_ROWS).contains(&page));
+        }
+    }
+
+    #[gpui::test]
+    fn only_a_question_on_its_way_looks_busy(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            war_ui::init(cx);
+            war_motion::set_preference(war_motion::MotionPreference::Full, cx);
+            crate::input::init(cx);
+            // It has no connection, so every question fails.
+            let network = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let session = cx.new(|_| Session::new(network.handle().clone(), None));
+            network.shutdown_background();
+            Session::share(session, cx);
+        });
+        let (palette, cx) = cx.add_window_view(|window, cx| {
+            let palette = Palette::new("Search", vec![], true, window, cx);
+            window.focus(&palette.focus_handle(cx), cx);
+            palette
+        });
+        cx.run_until_parked();
+        let frame = Duration::from_millis(16);
+        let mut frames = 0;
+        while cx.update(|window, cx| window.simulate_next_frame(cx)) > 0 {
+            frames += 1;
+            assert!(
+                frames < 200,
+                "the edge goes dark, and nothing moves after that"
+            );
+            cx.executor().advance_clock(frame);
+            cx.run_until_parked();
+        }
+        assert!(frames > 60, "the edge lights up once: {frames}");
+
+        let seen = Rc::new(RefCell::new(vec![]));
+        let log = seen.clone();
+        cx.update(|_, cx| {
+            cx.observe(&palette, move |palette, cx| {
+                log.borrow_mut().push(palette.read(cx).asking)
+            })
+            .detach()
+        });
+        cx.simulate_input("abc");
+        assert!(
+            !seen.borrow().contains(&true),
+            "the wait for the next key is not a question"
+        );
+        cx.executor().advance_clock(SEARCH_DELAY);
+        cx.run_until_parked();
+        assert!(
+            seen.borrow().ends_with(&[true, false]),
+            "{:?}",
+            seen.borrow()
+        );
+
+        // The next key drops the task that would have cleared it.
+        palette.update(cx, |palette, _| palette.asking = true);
+        cx.simulate_input("d");
+        assert!(!palette.read_with(cx, |palette, _| palette.asking));
+    }
 }

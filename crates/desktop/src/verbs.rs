@@ -84,14 +84,27 @@ pub const TABLE: [(Verb, &str, &str, &str); 18] = [
     (Verb::Edit, "Edit", "e", "E"),
     (Verb::Renew, "Renew claim", "", ""),
     (Verb::Release, "Release claim", "shift-c", "⇧C"),
-    (Verb::CompleteWithNote, "Complete with a note", "shift-d", "⇧D"),
-    (Verb::CompleteAnyway, "Complete despite open reviews", "", ""),
+    (
+        Verb::CompleteWithNote,
+        "Complete with a note",
+        "shift-d",
+        "⇧D",
+    ),
+    (
+        Verb::CompleteAnyway,
+        "Complete despite open reviews",
+        "",
+        "",
+    ),
     (Verb::Cancel, "Cancel task", "", ""),
 ];
 
 impl Verb {
     fn entry(self) -> &'static (Verb, &'static str, &'static str, &'static str) {
-        TABLE.iter().find(|entry| entry.0 == self).expect("every verb is in the table")
+        TABLE
+            .iter()
+            .find(|entry| entry.0 == self)
+            .expect("every verb is in the table")
     }
     pub fn label(self) -> &'static str {
         self.entry().1
@@ -101,7 +114,9 @@ impl Verb {
     }
     /// For a tooltip: the label and the key.
     pub fn hint(self) -> String {
-        format!("{}  {}", self.label(), self.cap()).trim_end().to_owned()
+        format!("{}  {}", self.label(), self.cap())
+            .trim_end()
+            .to_owned()
     }
 }
 
@@ -126,10 +141,16 @@ impl Case<'_> {
         let write = |command, writing| self.check(command).map(|_| Offer::Write(writing));
         match verb {
             Verb::Claim => {
-                let task = self.check(Command::ClaimTask { task_id: task_id(), lease_ms: Some(CLAIM_MS) });
+                let task = self.check(Command::ClaimTask {
+                    task_id: task_id(),
+                    lease_ms: Some(CLAIM_MS),
+                });
                 let review = |refusal| {
                     let claims = self.reviews().map(|review_id| {
-                        self.check(Command::ClaimReview { review_id, lease_ms: Some(CLAIM_MS) })
+                        self.check(Command::ClaimReview {
+                            review_id,
+                            lease_ms: Some(CLAIM_MS),
+                        })
                     });
                     claims.into_iter().find_map(Result::ok).ok_or(refusal)
                 };
@@ -143,9 +164,14 @@ impl Case<'_> {
             Verb::Renew => {
                 let task = self.held().map(|claim_id| {
                     let lease_ms = Some(CLAIM_MS);
-                    self.check(Command::RenewClaim { task_id: task_id(), claim_id, lease_ms })
+                    self.check(Command::RenewClaim {
+                        task_id: task_id(),
+                        claim_id,
+                        lease_ms,
+                    })
                 });
-                task.unwrap_or_else(|| Err("You have not claimed this task.".into())).map(Offer::Now)
+                task.unwrap_or_else(|| Err("You have not claimed this task.".into()))
+                    .map(Offer::Now)
             }
             Verb::Release => {
                 let held = self.reviews().find(|id| self.holds_review(id));
@@ -170,7 +196,12 @@ impl Case<'_> {
                 for review_id in self.reviews() {
                     let claim_id = None;
                     let (verdict, body) = (Verdict::Approved, String::new());
-                    match self.check(Command::SubmitReview { review_id: review_id.clone(), claim_id, verdict, body }) {
+                    match self.check(Command::SubmitReview {
+                        review_id: review_id.clone(),
+                        claim_id,
+                        verdict,
+                        body,
+                    }) {
                         Ok(_) => return Ok(Offer::Write(Writing::Review(review_id))),
                         Err(why) => refusal = why,
                     }
@@ -178,20 +209,31 @@ impl Case<'_> {
                 Err(refusal)
             }
             Verb::RequestReview => {
-                let latest = self.state.submissions.values().filter(|s| s.task_id == self.task.id);
+                let latest = self
+                    .state
+                    .submissions
+                    .values()
+                    .filter(|s| s.task_id == self.task.id);
                 let Some(latest) = latest.max_by_key(|s| s.version) else {
                     return Err("There is nothing to review yet.".into());
                 };
                 let (submission_id, instructions) = (latest.id.clone(), String::new());
                 write(
-                    Command::RequestReviews { submission_id: submission_id.clone(), reviewers: vec![None], instructions },
+                    Command::RequestReviews {
+                        submission_id: submission_id.clone(),
+                        reviewers: vec![None],
+                        instructions,
+                    },
                     Writing::RequestReview(submission_id),
                 )
             }
             Verb::Answer => {
                 let mut refusal = SharedString::from("No question is open.");
                 for question_id in self.questions() {
-                    match self.check(Command::AnswerQuestion { question_id: question_id.clone(), body: some_text() }) {
+                    match self.check(Command::AnswerQuestion {
+                        question_id: question_id.clone(),
+                        body: some_text(),
+                    }) {
                         Ok(_) => return Ok(Offer::Write(Writing::Answer(question_id))),
                         Err(why) => refusal = why,
                     }
@@ -208,14 +250,26 @@ impl Case<'_> {
                 },
                 Writing::Ask,
             ),
-            Verb::Comment => {
-                write(Command::AddComment { task_id: task_id(), body: some_text() }, Writing::Comment)
-            }
+            Verb::Comment => write(
+                Command::AddComment {
+                    task_id: task_id(),
+                    body: some_text(),
+                },
+                Writing::Comment,
+            ),
             Verb::Complete => self
-                .check(Command::CompleteTask { task_id: task_id(), note: None, force: false })
+                .check(Command::CompleteTask {
+                    task_id: task_id(),
+                    note: None,
+                    force: false,
+                })
                 .map(Offer::Now),
             Verb::CompleteWithNote => write(
-                Command::CompleteTask { task_id: task_id(), note: None, force: false },
+                Command::CompleteTask {
+                    task_id: task_id(),
+                    note: None,
+                    force: false,
+                },
                 Writing::Complete { force: false },
             ),
             Verb::CompleteAnyway => {
@@ -223,18 +277,36 @@ impl Case<'_> {
                     return Err("Nothing stands in the way.".into());
                 }
                 write(
-                    Command::CompleteTask { task_id: task_id(), note: None, force: true },
+                    Command::CompleteTask {
+                        task_id: task_id(),
+                        note: None,
+                        force: true,
+                    },
                     Writing::Complete { force: true },
                 )
             }
-            Verb::Cancel => write(Command::CancelTask { task_id: task_id(), note: None }, Writing::Cancel),
-            Verb::Reopen => self.check(Command::ReopenTask { task_id: task_id() }).map(Offer::Now),
+            Verb::Cancel => write(
+                Command::CancelTask {
+                    task_id: task_id(),
+                    note: None,
+                },
+                Writing::Cancel,
+            ),
+            Verb::Reopen => self
+                .check(Command::ReopenTask { task_id: task_id() })
+                .map(Offer::Now),
             Verb::Assign => self
-                .check(Command::AssignTask { task_id: task_id(), assignee: self.task.assignee.clone() })
+                .check(Command::AssignTask {
+                    task_id: task_id(),
+                    assignee: self.task.assignee.clone(),
+                })
                 // Without an assignee, taking the task yourself needs fewer rights than clearing it.
                 .or_else(|_| {
                     let assignee = Some(self.session.me().as_target());
-                    self.check(Command::AssignTask { task_id: task_id(), assignee })
+                    self.check(Command::AssignTask {
+                        task_id: task_id(),
+                        assignee,
+                    })
                 })
                 .map(|_| Offer::Pick(Choice::Assignee)),
             Verb::Move => self.check_edit().map(|_| Offer::Pick(Choice::Project)),
@@ -245,14 +317,23 @@ impl Case<'_> {
 
     fn check_edit(&self) -> Result<Command, SharedString> {
         let task_id = self.task.id.clone();
-        self.check(Command::UpdateTask { task_id, title: None, body: None, priority: None })
+        self.check(Command::UpdateTask {
+            task_id,
+            title: None,
+            body: None,
+            priority: None,
+        })
     }
 
     /// What this task needs from the user, if anything. The inbox already knows.
     pub fn primary(&self) -> Option<Verb> {
         let (me, now) = (self.session.me(), self.session.now());
         let items = war_core::inbox(self.state, me, now, true);
-        let waiting = |kind| items.iter().any(|i| i.task_id == self.task.id && i.kind == kind);
+        let waiting = |kind| {
+            items
+                .iter()
+                .any(|i| i.task_id == self.task.id && i.kind == kind)
+        };
         let offered = |verb| self.offer(verb).is_ok().then_some(verb);
         if waiting(InboxKind::QuestionAsked) {
             return offered(Verb::Answer);
@@ -279,14 +360,24 @@ impl Case<'_> {
                 && r.submission_version == self.task.latest_version
                 && r.status == ReviewStatus::Pending
         });
-        let mine = self.task.assignee.as_ref().is_some_and(|a| a.includes(self.session.me()));
+        let mine = self
+            .task
+            .assignee
+            .as_ref()
+            .is_some_and(|a| a.includes(self.session.me()));
         let mut verbs: Vec<Verb> = self.primary().into_iter().collect();
         for (verb, relevant) in [
             (Verb::Claim, status == TaskStatus::Open),
             (Verb::Submit, held || mine && status == TaskStatus::Open),
             (Verb::Complete, held || status == TaskStatus::InReview),
-            (Verb::RequestReview, reviewed && status == TaskStatus::InReview),
-            (Verb::Release, held || self.reviews().any(|id| self.holds_review(&id))),
+            (
+                Verb::RequestReview,
+                reviewed && status == TaskStatus::InReview,
+            ),
+            (
+                Verb::Release,
+                held || self.reviews().any(|id| self.holds_review(&id)),
+            ),
             (Verb::Reopen, status.is_closed()),
             (Verb::Comment, true),
             (Verb::Ask, !status.is_closed()),
@@ -314,7 +405,11 @@ impl Case<'_> {
     }
 
     fn holds_review(&self, id: &str) -> bool {
-        let claim = self.state.reviews.get(id).and_then(|r| r.active_claim(self.session.now()));
+        let claim = self
+            .state
+            .reviews
+            .get(id)
+            .and_then(|r| r.active_claim(self.session.now()));
         claim.is_some_and(|c| c.holder.principal_id() == self.session.me().principal_id())
     }
 

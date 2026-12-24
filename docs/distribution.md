@@ -34,7 +34,7 @@ war update
 | Skill | `…/Contents/Resources/skills/war-room/SKILL.md` | `~/.local/share/war-room/skills/war-room/SKILL.md` |
 
 `War Room.app/Contents` has `Info.plist`, `MacOS/war-desktop` (the app), `MacOS/war` (the CLI),
-`Resources/AppIcon.icns` and the skill. `war` finds the app by resolving its own path.
+`Resources/AppIcon.icns`, licenses for the bundled fonts, avatars and motion effects, and the skill. `war` finds the app by resolving its own path.
 
 A bundle is a gzip-compressed tar file. Its own extension stops browsers from unpacking it, which would break the signature.
 

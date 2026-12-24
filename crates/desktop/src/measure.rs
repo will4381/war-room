@@ -35,10 +35,22 @@ static REDRAW: OnceLock<Instant> = OnceLock::new();
 
 /// The first statement of `main`.
 pub fn start() {
-    let Some(file) = env::var_os("WAR_MEASURE") else { return };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0., |d| d.as_secs_f64());
-    let spawned = env::var("WAR_MEASURE_T0").ok().and_then(|t| t.parse().ok()).unwrap_or(now);
-    RUN.set(Run { file: file.into(), main: Instant::now(), before_main: (now - spawned) * 1e3 }).ok();
+    let Some(file) = env::var_os("WAR_MEASURE") else {
+        return;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0., |d| d.as_secs_f64());
+    let spawned = env::var("WAR_MEASURE_T0")
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(now);
+    RUN.set(Run {
+        file: file.into(),
+        main: Instant::now(),
+        before_main: (now - spawned) * 1e3,
+    })
+    .ok();
     set_trace_enabled(true);
 }
 
@@ -56,7 +68,12 @@ pub fn attach(cx: &mut App) {
     .detach();
 
     // Without a number of seconds, the person who uses the app decides when to quit.
-    let Some(seconds) = env::var("WAR_MEASURE_REDRAW").ok().and_then(|s| s.parse().ok()) else { return };
+    let Some(seconds) = env::var("WAR_MEASURE_REDRAW")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    else {
+        return;
+    };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SETTLE).await;
         if seconds > 0 {
@@ -66,7 +83,9 @@ pub fn attach(cx: &mut App) {
                     window.update(cx, |_, window, _| redraw(window)).ok();
                 }
             });
-            cx.background_executor().timer(Duration::from_secs(seconds)).await;
+            cx.background_executor()
+                .timer(Duration::from_secs(seconds))
+                .await;
         }
         cx.update(|cx| cx.quit());
     })
@@ -104,7 +123,9 @@ fn report(run: &Run, events: Vec<FrameEvent>) -> String {
         match event {
             FrameEvent::Draw(frame) => drop(drawn.insert(frame.window_id, frame)),
             FrameEvent::Present(present) => {
-                let Some(frame) = drawn.remove(&present.window_id) else { continue };
+                let Some(frame) = drawn.remove(&present.window_id) else {
+                    continue;
+                };
                 let start = present.present_start;
                 writeln!(
                     out,
@@ -112,8 +133,12 @@ fn report(run: &Run, events: Vec<FrameEvent>) -> String {
                     at(present.present_end),
                     ms(frame.draw_duration()),
                     ms(present.present_duration()),
-                    frame.work(start).map_or("-".into(), |work| format!("{:.3}", ms(work))),
-                    frame.is_late(start).map_or("-", |late| if late { "1" } else { "0" }),
+                    frame
+                        .work(start)
+                        .map_or("-".into(), |work| format!("{:.3}", ms(work))),
+                    frame
+                        .is_late(start)
+                        .map_or("-", |late| if late { "1" } else { "0" }),
                     frame.refresh_interval.map_or(0., ms),
                     ms(frame.phases.request_layout),
                     ms(frame.phases.prepaint),
@@ -136,7 +161,12 @@ fn inputs(cx: &mut App) -> String {
                 let at = |quantile| latency.value_at_quantile(quantile) as f64 / 1e6;
                 if !latency.is_empty() {
                     let (p50, p95, max) = (at(0.5), at(0.95), at(1.));
-                    writeln!(out, "input\t{}\t{p50:.3}\t{p95:.3}\t{max:.3}", latency.len()).ok();
+                    writeln!(
+                        out,
+                        "input\t{}\t{p50:.3}\t{p95:.3}\t{max:.3}",
+                        latency.len()
+                    )
+                    .ok();
                 }
             })
             .ok();

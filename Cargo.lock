@@ -6325,13 +6325,18 @@ dependencies = [
 name = "war-desktop"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
+ "futures-channel",
  "gpui",
  "gpui_platform",
+ "gpui_platform_apple",
+ "image",
  "jiff",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pulldown-cmark",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "syntect",

@@ -46,7 +46,7 @@ impl Status {
     }
 }
 
-/// The state of a person or agent. Drawn round.
+/// The state of a person or agent. Their [`portrait`](crate::avatar::portrait) shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Presence {
     /// Doing something right now.
@@ -234,34 +234,6 @@ pub fn loader(diameter: Pixels, color: impl Into<Hsla>) -> impl IntoElement {
                     ),
                 )
         }))
-}
-
-/// A 10 px presence dot. It never moves: a halo tells [`Presence::Active`] from [`Presence::Online`].
-pub fn presence(presence: Presence) -> impl IntoElement {
-    let dot = div()
-        .absolute()
-        .left(px(2.))
-        .top(px(2.))
-        .size(px(6.))
-        .rounded_full();
-    let slot = div().relative().size(px(10.)).flex_none();
-    match presence {
-        Presence::Online => slot.child(dot.bg(color::SUCCESS)),
-        Presence::Away => slot.child(dot.border(px(1.5)).border_color(color::MUTED)),
-        Presence::Offline => slot.child(
-            dot.border_1()
-                .border_color(Hsla::from(color::FAINT).opacity(0.6)),
-        ),
-        Presence::Active => slot
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_full()
-                    .bg(Hsla::from(color::SUCCESS).opacity(0.24)),
-            )
-            .child(dot.bg(color::SUCCESS)),
-    }
 }
 
 /// A dotted line with packets crossing it. Render [`Flow::Idle`] when nothing is moving.

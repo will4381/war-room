@@ -25,19 +25,25 @@ gpui.workspace = true
 gpui_platform.workspace = true # desktop binary only
 ```
 
-The app starts with `gpui_platform::application().run(|cx: &mut gpui::App| { ... })`.
+The app wraps `gpui_platform::current_platform(false)` in the tab transition adapter and passes it to
+`gpui::Application::with_platform`. Its window forwards the native platform operations and intercepts
+`draw` for transitions. The CLI has no rendering dependencies.
+
+macOS tests use `gpui_platform_apple = "=0.3.0"` directly to render text in an offscreen Metal window.
+This lets a test create the Apple text system without starting an AppKit application on the test thread.
 
 - `font-kit` must stay enabled on `gpui_platform`. Without it, macOS renders no text.
 - macOS builds need full Xcode and its Metal toolchain (`xcrun -f metal` must succeed). If it is missing, run
   `xcodebuild -downloadComponent MetalToolchain`. GPUI's `runtime_shaders` feature compiles shaders at launch instead; we have not tested it.
-- To upgrade, change both versions together, then repeat the check below.
+- To upgrade, change the two workspace pins and the matching test dependency together. Check the
+  adapter against GPUI's platform traits, then repeat the checks below.
 
 ### Verified on 2026-12-23
 
-On Apple silicon, macOS 27, a minimal app outside this repository used these pins, features and dev profile.
-It built, opened a native AppKit window, and drew text with Metal. The binary links AppKit and Metal, and not WebKit.
-A cold build took about 4.5 minutes on a heavily loaded machine.
-Linux, Windows and release builds have not been checked.
+The Developer ID signed release build opened the workspace in a native AppKit window on Apple silicon running macOS 27.
+Metal rendered the window and the headless view tests. The app has no WebKit dependency.
+The CLI also built and ran in Linux containers on ARM64 and emulated x86-64. GPUI remains outside its dependency tree.
+The desktop target is macOS only.
 
 ## Build
 

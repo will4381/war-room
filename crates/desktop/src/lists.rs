@@ -2,16 +2,17 @@
 
 use std::{cmp::Reverse, collections::HashSet};
 
-use gpui::{Div, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px};
+use gpui::{Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px};
 use war_core::{
-    Activity, ActivityKind, Id, InboxItem, InboxKind, Millis, Priority, Review, State, Task, TaskFilter, TaskStatus,
-    Verdict, text_matches,
+    Activity, ActivityKind, Id, InboxItem, InboxKind, Millis, Priority, Review, State, Task,
+    TaskFilter, TaskStatus, Verdict, text_matches,
 };
 use war_motion::sweep;
-use war_ui::{Icon, Status, Type, color, icon, row, status, tag};
+use war_ui::{Icon, Status, Type, color, icon, row, separator, status, tag};
 
 use crate::{
     look::GLYPH,
+    portraits::{Face, MEDIUM, SMALL},
     session::{Session, status_word},
     time,
 };
@@ -66,7 +67,9 @@ pub struct Filter {
 
 impl Filter {
     fn wants_closed(&self) -> bool {
-        self.closed || !self.text.trim().is_empty() || self.status.is_some_and(TaskStatus::is_closed)
+        self.closed
+            || !self.text.trim().is_empty()
+            || self.status.is_some_and(TaskStatus::is_closed)
     }
 
     fn matches(&self, task: &Task, now: Millis) -> bool {
@@ -80,8 +83,12 @@ impl Filter {
             ..TaskFilter::default()
         };
         let concerns = |member: &Id| {
-            task.assignee.as_ref().is_some_and(|a| a.member_id == *member)
-                || task.active_claim(now).is_some_and(|c| c.holder.member_id == *member)
+            task.assignee
+                .as_ref()
+                .is_some_and(|a| a.member_id == *member)
+                || task
+                    .active_claim(now)
+                    .is_some_and(|c| c.holder.member_id == *member)
         };
         (self.wants_closed() || !task.status.is_closed())
             && self.member_id.as_ref().is_none_or(concerns)
@@ -92,6 +99,8 @@ impl Filter {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     Heading(SharedString),
+    /// Above the first event of a day.
+    Date(Millis),
     Inbox(InboxItem),
     Project(Id),
     Task(Id),
@@ -104,12 +113,21 @@ impl Row {
     /// Identifies a row while others come and go. Rows without a key cannot be selected.
     pub fn key(&self) -> Option<String> {
         match self {
-            Self::Heading(_) | Self::Earlier => None,
+            Self::Heading(_) | Self::Date(_) | Self::Earlier => None,
             Self::Inbox(item) => Some(item.id.clone()),
             Self::Project(id) | Self::Task(id) => Some(id.clone()),
-            Self::Event(event) => Some(event.seq.to_string()),
+            Self::Event(event) => has_document(event).then(|| event.seq.to_string()),
         }
     }
+}
+
+/// Who joined or which device was added leads nowhere. The rest is about a task or a project.
+fn has_document(event: &Activity) -> bool {
+    event.task_id.is_some()
+        || matches!(
+            event.kind,
+            ActivityKind::ProjectCreated | ActivityKind::ProjectUpdated
+        )
 }
 
 /// Everything in one list, in order. `earlier` is activity from before the state, newest first, if there is more
@@ -128,21 +146,43 @@ pub fn rows(
     match view {
         View::Inbox => war_core::inbox(state, session.me(), now, false)
             .into_iter()
-            .filter(|item| found(&[&item.title, &session.who(state, &item.from), &format!("#{}", item.task_number)]))
+            .filter(|item| {
+                found(&[
+                    &item.title,
+                    &session.who(state, &item.from),
+                    &format!("#{}", item.task_number),
+                ])
+            })
             .map(Row::Inbox)
             .collect(),
         View::Projects => {
             let mut projects: Vec<_> = state
                 .projects
                 .values()
-                .filter(|p| (filter.wants_closed() || p.archived_at.is_none()) && found(&[&p.name, &p.description]))
+                .filter(|p| {
+                    (filter.wants_closed() || p.archived_at.is_none())
+                        && found(&[&p.name, &p.description])
+                })
                 .collect();
             projects.sort_by_cached_key(|p| (p.archived_at.is_some(), p.name.to_lowercase()));
-            projects.into_iter().map(|p| Row::Project(p.id.clone())).collect()
+            projects
+                .into_iter()
+                .map(|p| Row::Project(p.id.clone()))
+                .collect()
         }
         View::Tasks => {
-            let mut tasks: Vec<_> = state.tasks.values().filter(|t| filter.matches(t, now)).collect();
-            tasks.sort_by_key(|t| (group(t.status_at(now)), Reverse(t.priority), Reverse(t.updated_at)));
+            let mut tasks: Vec<_> = state
+                .tasks
+                .values()
+                .filter(|t| filter.matches(t, now))
+                .collect();
+            tasks.sort_by_key(|t| {
+                (
+                    group(t.status_at(now)),
+                    Reverse(t.priority),
+                    Reverse(t.updated_at),
+                )
+            });
             let mut rows = Vec::with_capacity(tasks.len() + 5);
             let mut last = None;
             for task in tasks {
@@ -158,13 +198,15 @@ pub fn rows(
             let mut rows = Vec::new();
             let mut last = None;
             for event in state.activity.iter().rev().chain(earlier) {
-                if event.kind.is_noise() || !found(&[&event.detail, &session.who(state, &event.actor)]) {
+                if event.kind.is_noise() {
                     continue;
                 }
-                if !last.is_some_and(|at| time::same_day(at, event.at)) {
-                    rows.push(Row::Heading(time::day(event.at).into()));
+                if last
+                    .replace(event.at)
+                    .is_none_or(|at| !time::same_day(at, event.at))
+                {
+                    rows.push(Row::Date(event.at));
                 }
-                last = Some(event.at);
                 rows.push(Row::Event(event.clone()));
             }
             if more {
@@ -217,12 +259,12 @@ pub fn verdict_phrase(review: &Review) -> &'static str {
     }
 }
 
-/// A verdict as an icon and its color.
-pub fn verdict_mark(review: &Review) -> (Icon, Rgba) {
+/// The color of `verdict_phrase`.
+pub fn verdict_tint(review: &Review) -> Rgba {
     match review.outcome.as_ref().map(|o| o.verdict) {
-        Some(Verdict::Approved) => (Icon::Check, color::SUCCESS),
-        Some(Verdict::ChangesRequested) => (Icon::Undo, color::ACTION),
-        Some(Verdict::Commented) | None => (Icon::Eye, color::MUTED),
+        Some(Verdict::Approved) => color::SUCCESS,
+        Some(Verdict::ChangesRequested) => color::ACTION,
+        Some(Verdict::Commented) | None => color::MUTED,
     }
 }
 
@@ -238,7 +280,19 @@ pub struct Scene<'a> {
 impl Scene<'_> {
     /// Fills the height that the list gives it.
     pub fn row(&self, index: usize, item: &Row, selected: bool) -> Stateful<Div> {
-        let base = row(("row", index), selected).h_full().px(px(10.)).gap(px(10.));
+        let base = match item.key() {
+            Some(_) => row(("row", index), selected),
+            // Nothing happens on a click, so nothing promises that.
+            None => div()
+                .id(("row", index))
+                .role(gpui::Role::ListItem)
+                .relative()
+                .flex()
+                .items_center()
+                .w_full()
+                .min_w_0(),
+        };
+        let base = base.h_full().px(px(10.)).gap(px(10.));
         match item {
             Row::Heading(title) => div()
                 .id(("row", index))
@@ -251,6 +305,7 @@ impl Scene<'_> {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color::FAINT)
                 .child(title.clone()),
+            Row::Date(at) => date_line(("row", index), *at).size_full().px(px(10.)),
             Row::Inbox(item) => self.inbox(base, item),
             Row::Project(id) => self.project(base, id),
             Row::Task(id) => match self.state.tasks.get(id) {
@@ -258,74 +313,146 @@ impl Scene<'_> {
                 None => base,
             },
             Row::Event(event) => self.event(base, event),
-            Row::Earlier => base.text_color(color::FAINT).child("Loading earlier activity"),
+            Row::Earlier => base
+                .text_color(color::FAINT)
+                .child("Loading earlier activity"),
         }
     }
 
     fn inbox(&self, base: Stateful<Div>, item: &InboxItem) -> Stateful<Div> {
-        let (glyph, tint, reason) = self.reason(item);
-        let (tint, title) = if item.acked { (color::FAINT, color::MUTED) } else { (tint, color::TEXT) };
+        let (tint, reason) = self.reason(item);
+        let (tint, title) = if item.acked {
+            (color::FAINT, color::MUTED)
+        } else {
+            (tint, color::TEXT)
+        };
+        // A verdict, and a question that holds the work up, show in the color of the words.
+        let second = if [color::ACTION, color::SUCCESS].contains(&tint) {
+            tint
+        } else {
+            color::FAINT
+        };
+        let face = Face::actor(&item.from)
+            .draw(self.session, MEDIUM)
+            .when(item.acked, |el| el.opacity(0.5));
         base.aria_label(format!("{}. {reason}", item.title))
-            .child(two_lines(glyph, tint, title, item.title.clone(), time::short(item.at), reason))
+            .child(two_lines(
+                face,
+                title,
+                item.title.clone(),
+                time::short(item.at),
+                second,
+                reason,
+            ))
             .children(self.live(&item.subject_id, tint))
     }
 
-    /// Why something is in the inbox: an icon, its color, and a sentence.
-    pub fn reason(&self, item: &InboxItem) -> (Icon, Rgba, SharedString) {
+    /// Why something is in the inbox: its color, and a sentence.
+    pub fn reason(&self, item: &InboxItem) -> (Rgba, SharedString) {
         let who = self.session.who(self.state, &item.from);
         let review = self.state.reviews.get(&item.subject_id);
         let question = self.state.questions.get(&item.subject_id);
         let revision = |review: &Review| format!("revision {}", review.submission_version);
         match item.kind {
             InboxKind::Assigned if item.from.principal_id() == self.session.me().principal_id() => {
-                (Icon::User, color::MUTED, "You took this on".into())
+                (color::MUTED, "You took this on".into())
             }
-            InboxKind::Assigned => (Icon::User, color::TEXT, format!("{who} assigned this to you").into()),
+            InboxKind::Assigned => (color::TEXT, format!("{who} assigned this to you").into()),
             InboxKind::SubmissionReceived => {
-                let version = self.state.tasks.get(&item.task_id).map_or(0, |t| t.latest_version);
-                (Icon::FileText, color::MUTED, format!("{who} submitted revision {version}").into())
+                let version = self
+                    .state
+                    .tasks
+                    .get(&item.task_id)
+                    .map_or(0, |t| t.latest_version);
+                (
+                    color::MUTED,
+                    format!("{who} submitted revision {version}").into(),
+                )
             }
             InboxKind::ReviewRequested => {
                 let revision = review.map(revision).unwrap_or_default();
-                (Icon::Eye, color::TEXT, format!("{who} asks you to review {revision}").into())
+                (
+                    color::TEXT,
+                    format!("{who} asks you to review {revision}").into(),
+                )
             }
             InboxKind::ReviewCompleted => {
-                let Some(review) = review else { return (Icon::Eye, color::MUTED, "Reviewed".into()) };
-                let (glyph, tint) = verdict_mark(review);
-                (glyph, tint, format!("{who} {} {}", verdict_phrase(review), revision(review)).into())
+                let Some(review) = review else {
+                    return (color::MUTED, "Reviewed".into());
+                };
+                (
+                    verdict_tint(review),
+                    format!("{who} {} {}", verdict_phrase(review), revision(review)).into(),
+                )
             }
             InboxKind::QuestionAsked => {
-                let body = question.map(|q| war_core::snippet(&q.body, 160)).unwrap_or_default();
-                let tint = if question.is_some_and(|q| q.blocking) { color::ACTION } else { color::TEXT };
-                (Icon::HelpCircle, tint, format!("{who} asks: {body}").into())
+                let body = question
+                    .map(|q| war_core::snippet(&q.body, 160))
+                    .unwrap_or_default();
+                let tint = if question.is_some_and(|q| q.blocking) {
+                    color::ACTION
+                } else {
+                    color::TEXT
+                };
+                (tint, format!("{who} asks: {body}").into())
             }
             InboxKind::QuestionAnswered => {
                 let answer = question.and_then(|q| q.answer.as_ref());
-                let body = answer.map(|a| war_core::snippet(&a.body, 160)).unwrap_or_default();
-                (Icon::Reply, color::TEXT, format!("{who} answered: {body}").into())
+                let body = answer
+                    .map(|a| war_core::snippet(&a.body, 160))
+                    .unwrap_or_default();
+                (color::TEXT, format!("{who} answered: {body}").into())
             }
         }
     }
 
     fn project(&self, base: Stateful<Div>, id: &Id) -> Stateful<Div> {
-        let Some(project) = self.state.projects.get(id) else { return base };
-        let tasks = self.state.tasks.values().filter(|t| t.project_id.as_ref() == Some(id) && !t.status.is_closed());
+        let Some(project) = self.state.projects.get(id) else {
+            return base;
+        };
+        let tasks = self
+            .state
+            .tasks
+            .values()
+            .filter(|t| t.project_id.as_ref() == Some(id) && !t.status.is_closed());
         let (mut counts, mut blocked) = ([0; 3], 0);
         for task in tasks {
             counts[usize::from(group(task.status_at(self.now)))] += 1;
             blocked += usize::from(task.is_blocked());
         }
-        let parts = [(counts[0], "in review"), (counts[1], "in progress"), (counts[2], "open")];
-        let parts: Vec<_> = parts.into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+        let parts = [
+            (counts[0], "in review"),
+            (counts[1], "in progress"),
+            (counts[2], "open"),
+        ];
+        let parts: Vec<_> = parts
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
         let summary = match (project.archived_at, parts.is_empty()) {
             (Some(at), _) => format!("Archived {}", time::short(at)),
             (None, true) => "Nothing open".into(),
             (None, false) => parts.join(", "),
         };
-        let title = if project.archived_at.is_some() { color::MUTED } else { color::TEXT };
+        let title = if project.archived_at.is_some() {
+            color::MUTED
+        } else {
+            color::TEXT
+        };
+        let folder = icon(Icon::Folder, color::MUTED).size(GLYPH).mt(px(2.));
         base.aria_label(format!("{}. {summary}", project.name))
-            .child(two_lines(Icon::Folder, color::MUTED, title, project.name.clone(), String::new(), summary))
-            .when(blocked > 0, |el| el.child(tag(format!("{blocked} blocked"), color::ACTION)))
+            .child(two_lines(
+                folder,
+                title,
+                project.name.clone(),
+                String::new(),
+                color::FAINT,
+                summary,
+            ))
+            .when(blocked > 0, |el| {
+                el.child(tag(format!("{blocked} blocked"), color::ACTION))
+            })
             .children(self.live(id, color::WORKING))
     }
 
@@ -333,8 +460,16 @@ impl Scene<'_> {
         let mark = task_status(task, self.now);
         let closed = task.status.is_closed();
         let person = match task.active_claim(self.now) {
-            Some(claim) => Some(self.session.who(self.state, &claim.holder)),
-            None => task.assignee.as_ref().map(|target| self.session.whom(self.state, target)),
+            Some(claim) => Some((
+                Face::actor(&claim.holder),
+                self.session.who(self.state, &claim.holder),
+            )),
+            None => task.assignee.as_ref().map(|target| {
+                (
+                    Face::target(self.state, Some(target)),
+                    self.session.whom(self.state, target),
+                )
+            }),
         };
         let urgent = match task.priority {
             _ if closed => None,
@@ -342,68 +477,115 @@ impl Scene<'_> {
             Priority::High => Some(color::MUTED),
             Priority::Normal | Priority::Low => None,
         };
-        let important = if urgent.is_some() { format!(", {}", priority_word(task.priority)) } else { String::new() };
-        base.aria_label(format!("#{} {}, {}{important}", task.number, task.title, mark.label()))
-            .child(div().flex().flex_none().justify_center().w(GLYPH).child(status(("task", task.number as u64), mark)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when(!closed, |el| el.font_weight(FontWeight::MEDIUM))
-                    .text_color(if closed { color::MUTED } else { color::TEXT })
-                    .child(task.title.clone()),
-            )
-            .children(
-                person.map(|name| {
-                    div().flex_none().max_w(px(120.)).truncate().type_label().text_color(color::FAINT).child(name)
-                }),
-            )
-            // Always there, so that the names above and below line up.
-            .child(div().flex_none().w(px(14.)).children(urgent.map(|tint| icon(Icon::ArrowUp, tint))))
-            .children(self.live(&task.id, mark.color()))
+        let important = if urgent.is_some() {
+            format!(", {}", priority_word(task.priority))
+        } else {
+            String::new()
+        };
+        base.aria_label(format!(
+            "#{} {}, {}{important}",
+            task.number,
+            task.title,
+            mark.label()
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .justify_center()
+                .w(GLYPH)
+                .child(status(("task", task.number as u64), mark)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(!closed, |el| el.font_weight(FontWeight::MEDIUM))
+                .text_color(if closed { color::MUTED } else { color::TEXT })
+                .child(task.title.clone()),
+        )
+        .children(person.map(|(face, name)| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .max_w(px(140.))
+                .child(face.draw(self.session, SMALL))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .type_label()
+                        .text_color(color::FAINT)
+                        .child(name),
+                )
+        }))
+        // Always there, so that the names above and below line up.
+        .child(
+            div()
+                .flex_none()
+                .w(px(14.))
+                .children(urgent.map(|tint| icon(Icon::ArrowUp, tint))),
+        )
+        .children(self.live(&task.id, mark.color()))
     }
 
     fn event(&self, base: Stateful<Div>, event: &Activity) -> Stateful<Div> {
         let who = self.session.who(self.state, &event.actor);
         let what = self.phrase(event);
-        let (glyph, tint) = self.glyph(event);
         base.aria_label(format!("{who} {what} {}", event.detail))
             .gap(px(5.))
-            .child(icon(glyph, tint).size(GLYPH).mr(px(5.)))
-            .child(div().flex_none().max_w(px(140.)).truncate().font_weight(FontWeight::MEDIUM).child(who))
-            .child(div().flex_none().text_color(color::FAINT).child(what))
-            .child(div().flex_1().min_w_0().truncate().text_color(color::MUTED).child(event.detail.clone()))
-            .child(div().flex_none().type_label().text_color(color::FAINT).child(time::clock(event.at)))
+            .child(
+                Face::actor(&event.actor)
+                    .draw(self.session, SMALL)
+                    .mr(px(5.)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(140.))
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(who),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(self.tint(event))
+                    .child(what),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color::MUTED)
+                    .child(event.detail.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .type_label()
+                    .text_color(color::FAINT)
+                    .child(time::clock(event.at)),
+            )
             .children(self.live(&event.seq.to_string(), color::TEXT))
     }
 
-    /// What it was about. Only a verdict and the end of a task have a color.
-    fn glyph(&self, event: &Activity) -> (Icon, Rgba) {
-        use ActivityKind as K;
-        let glyph = match event.kind {
-            K::ReviewSubmitted => {
-                return self.state.reviews.get(&event.subject_id).map_or((Icon::Eye, color::MUTED), verdict_mark);
-            }
-            K::TaskCompleted => return (Icon::Check, color::SUCCESS),
-            K::WorkspaceCreated | K::WorkspaceRenamed | K::WorkspaceRestored => Icon::Globe,
-            K::MemberJoined | K::MemberUpdated | K::MemberRevoked | K::TaskAssigned => Icon::User,
-            K::IdentityAuthorized | K::IdentityUpdated | K::IdentityRevoked => Icon::Key,
-            K::InviteCreated | K::InviteRevoked => Icon::UserPlus,
-            K::ProjectCreated | K::ProjectUpdated => Icon::Folder,
-            K::TaskCreated => Icon::Plus,
-            K::TaskUpdated => Icon::Pencil,
-            K::TaskClaimed | K::ClaimRenewed | K::ClaimReleased => Icon::Bookmark,
-            K::TaskCancelled => Icon::CrossCircle,
-            K::TaskReopened => Icon::Refresh,
-            K::WorkSubmitted => Icon::FileText,
-            K::ReviewRequested | K::ReviewClaimed | K::ReviewRenewed | K::ReviewReleased | K::ReviewWithdrawn => Icon::Eye,
-            K::QuestionAsked | K::QuestionWithdrawn => Icon::HelpCircle,
-            K::QuestionAnswered => Icon::Reply,
-            K::CommentAdded => Icon::Chat,
-            K::InboxAcked => Icon::Inbox,
-        };
-        (glyph, color::FAINT)
+    /// The color of `phrase`. Only a verdict and the end of a task have one.
+    fn tint(&self, event: &Activity) -> Rgba {
+        match event.kind {
+            ActivityKind::ReviewSubmitted => self
+                .state
+                .reviews
+                .get(&event.subject_id)
+                .map_or(color::FAINT, verdict_tint),
+            ActivityKind::TaskCompleted => color::SUCCESS,
+            _ => color::FAINT,
+        }
     }
 
     /// Continues the name of whoever did it, and is continued by `event.detail`.
@@ -433,11 +615,15 @@ impl Scene<'_> {
             K::TaskCancelled => "cancelled",
             K::TaskReopened => "reopened",
             K::WorkSubmitted => "submitted",
-            K::ReviewRequested => "asks to review",
-            K::ReviewClaimed => "is reviewing",
-            K::ReviewRenewed => "is still reviewing",
+            K::ReviewRequested => "asked for a review of",
+            K::ReviewClaimed => "started to review",
+            K::ReviewRenewed => "went on to review",
             K::ReviewReleased => "stopped reviewing",
-            K::ReviewSubmitted => self.state.reviews.get(&event.subject_id).map_or("reviewed", verdict_phrase),
+            K::ReviewSubmitted => self
+                .state
+                .reviews
+                .get(&event.subject_id)
+                .map_or("reviewed", verdict_phrase),
             K::ReviewWithdrawn => "withdrew a review of",
             K::QuestionAsked => "asked about",
             K::QuestionAnswered => "answered about",
@@ -448,17 +634,47 @@ impl Scene<'_> {
     }
 
     fn live(&self, id: &str, tint: Rgba) -> Option<impl IntoElement + use<>> {
-        self.live.contains(id).then(|| sweep(SharedString::from(format!("live-{id}")), tint))
+        self.live
+            .contains(id)
+            .then(|| sweep(SharedString::from(format!("live-{id}")), tint))
     }
 }
 
-/// An icon, a title with a time at its end, and a quieter line below.
+/// A thin line with the name of a day in its middle.
+pub fn date_line(id: impl Into<ElementId>, at: Millis) -> Stateful<Div> {
+    let day = SharedString::from(time::day(at));
+    let line = || {
+        separator()
+            .flex_1()
+            .min_w_0()
+            .bg(gpui::Hsla::from(color::TEXT).opacity(0.14))
+    };
+    div()
+        .id(id)
+        .role(gpui::Role::Heading)
+        .aria_label(day.clone())
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(line())
+        .child(
+            div()
+                .flex_none()
+                .type_label()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color::MUTED)
+                .child(day),
+        )
+        .child(line())
+}
+
+/// A portrait or an icon, a title with a time at its end, and a quieter line below.
 fn two_lines(
-    glyph: Icon,
-    tint: Rgba,
+    mark: impl IntoElement,
     title_tint: Rgba,
     title: String,
     time: String,
+    second_tint: Rgba,
     second: impl Into<SharedString>,
 ) -> Div {
     div()
@@ -466,7 +682,7 @@ fn two_lines(
         .min_w_0()
         .flex()
         .gap(px(10.))
-        .child(icon(glyph, tint).size(GLYPH).mt(px(2.)))
+        .child(mark)
         .child(
             div()
                 .flex_1()
@@ -485,8 +701,77 @@ fn two_lines(
                                 .text_color(title_tint)
                                 .child(title),
                         )
-                        .child(div().flex_none().type_label().text_color(color::FAINT).child(time)),
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_label()
+                                .text_color(color::FAINT)
+                                .child(time),
+                        ),
                 )
-                .child(div().mt(px(2.)).truncate().type_label().text_color(color::FAINT).child(second.into())),
+                .child(
+                    div()
+                        .mt(px(2.))
+                        .truncate()
+                        .type_label()
+                        .text_color(second_tint)
+                        .child(second.into()),
+                ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_day_of_activity_has_one_date_that_cannot_be_selected() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let session = Session::new(runtime.handle().clone(), None);
+        // Whole days apart, so the time zone and the time of day do not matter.
+        let days_ago = |days: i64| session.now() / 1000 * 1000 - days * 86_400_000;
+        let (today, before) = (days_ago(0), days_ago(3));
+        let event = |seq, at, kind| Activity {
+            seq,
+            at,
+            actor: session.me().clone(),
+            kind,
+            subject_id: String::new(),
+            project_id: None,
+            task_id: Some("task".into()),
+            detail: "Draft".into(),
+        };
+        let created = |seq, at| event(seq, at, ActivityKind::TaskCreated);
+        let mut state = State::default();
+        // Noise is not shown, so its day is not named either.
+        state.activity.extend([
+            event(3, days_ago(2), ActivityKind::ClaimRenewed),
+            created(4, today),
+            created(5, today),
+        ]);
+        let earlier = [created(2, before), created(1, before)];
+
+        let rows = rows(
+            View::Activity,
+            &session,
+            &state,
+            &Filter::default(),
+            &earlier,
+            true,
+        );
+        let expected = [
+            Row::Date(today),
+            Row::Event(created(5, today)),
+            Row::Event(created(4, today)),
+            Row::Date(before),
+            Row::Event(created(2, before)),
+            Row::Event(created(1, before)),
+            Row::Earlier,
+        ];
+        assert_eq!(rows, expected);
+        assert!(
+            rows.iter()
+                .all(|row| row.key().is_some() == matches!(row, Row::Event(_)))
+        );
+    }
 }

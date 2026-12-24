@@ -16,11 +16,18 @@ pub struct Match {
 
 /// Finds the best way to read `query` as a subsequence of `text`, ignoring case and spaces in `query`.
 pub fn find(query: &str, text: &str) -> Option<Match> {
-    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).map(fold).collect();
+    let query: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(fold)
+        .collect();
     let text: Vec<(usize, char)> = text.char_indices().collect();
     let (rows, columns) = (query.len(), text.len());
     if rows == 0 {
-        return Some(Match { score: 0, ranges: Vec::new() });
+        return Some(Match {
+            score: 0,
+            ranges: Vec::new(),
+        });
     }
     if rows > columns {
         return None;
@@ -32,7 +39,9 @@ pub fn find(query: &str, text: &str) -> Option<Match> {
         // The best end of the previous row that leaves a gap before this column.
         let mut gapped: Option<(i32, usize)> = None;
         for column in row..columns {
-            let previous = |column: usize| best[(row - 1) * columns + column].map(|(score, _)| (score, column));
+            let previous = |column: usize| {
+                best[(row - 1) * columns + column].map(|(score, _)| (score, column))
+            };
             if row > 0 && column >= 2 {
                 gapped = gapped.max(previous(column - 2));
             }
@@ -52,8 +61,9 @@ pub fn find(query: &str, text: &str) -> Option<Match> {
     }
 
     let last = &best[(rows - 1) * columns..];
-    let (mut column, score) =
-        (0..columns).filter_map(|c| Some((c, last[c]?.0))).max_by_key(|&(c, score)| (score, std::cmp::Reverse(c)))?;
+    let (mut column, score) = (0..columns)
+        .filter_map(|c| Some((c, last[c]?.0)))
+        .max_by_key(|&(c, score)| (score, std::cmp::Reverse(c)))?;
     let mut ranges = Vec::with_capacity(rows);
     for row in (0..rows).rev() {
         let (start, character) = text[column];
@@ -62,7 +72,10 @@ pub fn find(query: &str, text: &str) -> Option<Match> {
     }
     ranges.reverse();
     // Among equal matches, the shorter text is the more exact one.
-    Some(Match { score: score * 64 - columns.min(63) as i32, ranges })
+    Some(Match {
+        score: score * 64 - columns.min(63) as i32,
+        ranges,
+    })
 }
 
 fn fold(c: char) -> char {
@@ -83,7 +96,10 @@ mod tests {
 
     #[test]
     fn matches_in_order_and_ignores_case_and_spaces() {
-        assert_eq!(matched("req rev", "Request review").as_deref(), Some("Reqrev"));
+        assert_eq!(
+            matched("req rev", "Request review").as_deref(),
+            Some("Reqrev")
+        );
         assert_eq!(matched("ÉT", "l'été").as_deref(), Some("ét"));
         assert_eq!(matched("wer", "review"), None);
         assert_eq!(matched("toolong", "too"), None);
@@ -94,7 +110,10 @@ mod tests {
     fn prefers_word_starts_runs_and_short_texts() {
         let ranges = |q, t| find(q, t).unwrap().ranges;
         // Not the "r" inside "Compare".
-        assert_eq!(ranges("r", "Compare results"), [8..9]);
+        assert_eq!(
+            ranges("r", "Compare results").as_slice(),
+            std::slice::from_ref(&(8..9))
+        );
         assert_eq!(ranges("rr", "Request review"), [0..1, 8..9]);
         let score = |q, t| find(q, t).unwrap().score;
         assert!(score("task", "New task") > score("task", "Track asks"));

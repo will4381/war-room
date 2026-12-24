@@ -14,7 +14,7 @@ input::init(cx); // once at startup: key bindings
 
 let title = cx.new(|cx| Input::new("Title", window, cx));
 let body = cx.new(|cx| Input::new("Write a comment", window, cx).multiline(3..=12).label("Comment"));
-let doc = cx.new(|cx| Input::new("Document", window, cx).multiline(1..=1).fill_height());
+let doc = cx.new(|cx| Input::new("Document", window, cx).fill_height());
 
 cx.subscribe_in(&title, window, |this, input, event: &InputEvent, window, cx| match event {
     InputEvent::Changed => {}
@@ -31,7 +31,7 @@ div().child(title.clone());
 | --- | --- |
 | `Input::new(placeholder, window, cx)` | Single line. Scrolls horizontally. |
 | `.multiline(min..=max)` | Soft-wrapped. Grows from `min` to `max` rows, then scrolls. |
-| `.fill_height()` | With `multiline`: takes the parent's height instead of counting rows. |
+| `.fill_height()` | Soft-wrapped document. Fills the available height on every resize and scrolls within it. |
 | `.masked()` | Shows bullets. Copy, cut, undo and word motions are off, and the text is kept from the input method and the accessibility tree. |
 | `.label(text)` | Accessible name. Defaults to the placeholder. |
 | `text()` / `set_text(value, cx)` | `set_text` clears undo history and does **not** emit `Changed`. |

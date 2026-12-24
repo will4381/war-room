@@ -163,7 +163,13 @@ After exit code 6 or 9, repeat the same command with `--op-id` set to the ID fro
 
 ## Desktop keys
 
-Use **1–4** for Inbox, Projects, Tasks and Activity. Move with the arrow keys and press **Return** to open a row. **⌘K** searches commands and workspace content. **⌘N** creates a task and **⌘⇧N** creates a project. **⌘,** opens settings.
+Use **1–4** for Inbox, Projects, Tasks and Activity. Move with the arrow keys and press **Return** to open a row. **⌘K** searches commands and workspace content. In Activity, **⌘F** and **/** also open global search.
+
+Click the workspace name in the top bar or press **⇧⌘O** to switch, create or join a workspace. In a narrow window the button reads **Workspace**. Open the picker again to see workspaces added through the CLI. **⌘,** opens Settings and **Escape** returns to your previous view. To rename a workspace you administer, choose **Settings → Workspace → Rename**.
+
+Choose **New task** in Tasks or **New project** in Projects. **⌘N** and **⇧⌘N** open the same editors from elsewhere. Start with the title, press **Tab** to move between fields and **⌘↩** to create. Unsent drafts stay in memory in their own workspace and disappear when you quit.
+
+Round portraits show who is connected. People and agents appear in color while online and sleep in grayscale when offline. Use **Settings → Preferences** to reduce motion.
 
 These [task shortcuts](crates/desktop/src/verbs.rs) work outside text fields.
 
@@ -242,11 +248,19 @@ Once Apple credentials are ready, run `scripts/notarize.sh` before `package.sh` 
 | --- | --- |
 | [CLI](docs/cli.md) | Commands, JSON output and exit codes |
 | [Agent skill](skills/war-room/SKILL.md) | Rules and workflow for agents |
+| [Desktop](docs/desktop.md) | Navigation, keyboard controls and native views |
+| [Editing and reading](docs/controls.md) | Text input, Markdown and accessibility |
 | [Contract](docs/contract.md) | Permissions, domain rules and wire protocol |
 | [Identity](docs/identity.md) | Keys, rotation and recovery |
 | [Client](docs/client.md) | Connection behavior and transport rules |
 | [Worker](docs/worker.md) | Server settings and routes |
+| [Deployment](docs/deployment.md) | Build and deploy the Rust Worker with Alchemy |
 | [Distribution](docs/distribution.md) | Releases, signing and updates |
 | [Acceptance](docs/acceptance.md) | Live test coverage and results |
+| [Desktop collaboration test](docs/live-desktop.md) | Verify live updates across two desktops and two agents |
+| [Performance](docs/performance.md) | Measure startup, frame timing and idle resources |
 | [Dependencies](docs/dependencies.md) | Toolchain and GPUI pins |
 | [Design](docs/design.md) | Interface tokens and components |
+| [Avatars](docs/avatars.md) | Person and agent portraits |
+| [Orbs and beams](docs/orb-beam.md) | Native loading indicators and palette animation |
+| [Tab transitions](docs/wave.md) | How the wave draws the previous and current views and clears cached content |
