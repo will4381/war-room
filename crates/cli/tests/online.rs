@@ -155,7 +155,7 @@ async fn an_online_update_reports_versions_and_refuses_what_is_not_signed() {
         let refused = if args.contains(&"--check") {
             "not signed by a War Room release key"
         } else {
-            "not installed by install.sh"
+            "outside a War Room installation"
         };
         for (part, reason) in [
             ("AAAA", refused),
