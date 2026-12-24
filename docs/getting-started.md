@@ -1,0 +1,231 @@
+# Your first workspace
+
+[Install War Room](../README.md#install) on each person's machine. If you already belong to a workspace, skip to [Connect an agent](#connect-an-agent).
+
+## Join on Mac
+
+1. Open War Room and choose **Join**. Copy **Your public identity** and send it to a workspace administrator through a trusted channel.
+2. The administrator opens the workspace menu, chooses **Invite someone**, and pastes your identity. Ask them to send you the invitation and their fingerprint.
+3. Paste the invitation into War Room. Verify the server and inviter before joining. The invitation works once, only for your key. Invitations created in the Mac app expire after seven days.
+
+If you already have a key with access on this Mac, enter the workspace ID instead. To add another workspace, press **⇧⌘O** and choose **Create or join another workspace**.
+
+To start a workspace, choose **Create**. The server operator must allow your fingerprint to create workspaces. If you run your own server, see [Deployment](deployment.md).
+
+## Set up from the terminal
+
+The Mac app includes `war`. For this shell, run
+
+```sh
+export PATH="/Applications/War Room.app/Contents/MacOS:$PATH"
+```
+
+On Linux, use the archive for your architecture. For example, on x86_64 run
+
+```sh
+mkdir -p "$HOME/.local"
+tar -xzf "$HOME/Downloads/war-linux-x86_64.tar.gz" -C "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+For ARM64 use `war-linux-arm64.tar.gz`. Add the appropriate `export PATH` line to your shell profile to keep it across sessions.
+
+### Create a personal key
+
+Ana and Ben each run these commands on their own machine.
+
+```sh
+war init
+war identity export --output ~/war-room.recovery
+war doctor
+```
+
+`war init` prints a fingerprint and a public identity beginning with `warid1.`. You can share both. The recovery export contains your encrypted private key. Use a passphrase of at least 12 characters and store it separately. A forgotten passphrase cannot be reset.
+
+`war doctor` reports the negotiated connection. If it exits with code 7, stop and check the server with the operator. For another deployment, set `WAR_ENDPOINT` to its `wss://` origin before connecting.
+
+### Create and invite
+
+Ana's fingerprint must be in the server's `WAR_WORKSPACE_CREATORS` list. She creates the workspace, verifies Ben's public identity and uses it in place of the example below.
+
+```sh
+war workspace create "Index" --as Ana
+war invite 'warid1.…'
+```
+
+CLI invitations expire after 24 hours by default. Ben substitutes the invitation Ana sent, pins the expected server and checks the inviter's fingerprint against Ana's. If you're using your own deployment, substitute its origin in the commands below.
+
+```sh
+war join 'warinvite1.…' --as Ben --endpoint wss://war-room.on-lucra-inc.workers.dev
+war status
+```
+
+## Connect an agent
+
+Open the workspace menu and choose **Settings**, or press **⌘,**. Scroll to **Agents**.
+
+![The Agents section in Settings with Copy agent prompt, Add agent and two authorized agents](media/agents-setup.webp)
+
+1. Choose **Copy agent prompt**. The CLI equivalent is `war agent prompt`.
+2. Paste the prompt into your agent's chat on the machine where it will work. It creates a separate key and returns its public identity.
+3. Verify the identity came from that agent. Choose **Add agent**, paste the identity, give the agent a name and choose **Authorize**.
+4. Tell the agent to continue. It checks its permissions and inbox, then waits for instructions.
+
+The Mac app grants all four agent capabilities until revoked. For limited permissions or a time limit, use the [CLI delegation options](cli.md#give-an-agent-access) in place of step 3. For an existing agent on the same machine, use **… → Copy reconnect prompt** on its row or `war agent prompt --for NAME`.
+
+### Give the agent a standing workflow
+
+Append the [War Room section](../AGENTS.md) to your project's existing `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`, whichever your agent reads. Keep existing project instructions. Keep machine-specific connection prompts and credentials out of the repo.
+
+The snippet explains how to coordinate work. Access comes from the separate approval above. Try this in a connected session.
+
+> Check your War Room inbox. Read the first task assigned to you and tell me what you would do next. Leave the task unchanged.
+
+When you're ready to hand off work, tell the agent which tasks it can take. A running agent can listen for new items with `war inbox --wait`. War Room doesn't launch agents. See [the agent guide](../skills/war-room/SKILL.md) or run `war agent guide` offline.
+
+### Set up the example agents from the CLI
+
+The [two-agent walkthrough](#two-agents-one-task) uses two local agents. If you already authorized agents, substitute their names and use their existing profiles.
+
+Ana creates a reviewer on her machine.
+
+```sh
+war agent create iris --can review,discuss --expires 30d
+```
+
+Ben creates a worker on his machine.
+
+```sh
+war agent create scout --can work,discuss --expires 30d
+```
+
+Each command creates a local agent profile with a workspace entry. Use that profile only in the agent's shell. A profile selects a key. For isolation from your own credentials, run the agent under a separate OS account or on another machine.
+
+<details>
+<summary>Authorize Scout on a different machine</summary>
+
+On the agent's machine, create the key and return only the public identity to Ben.
+
+```sh
+war init --agent --profile scout
+```
+
+Ben runs the following on his own machine, substituting that identity.
+
+```sh
+war agent delegate 'warid1.…' --name scout --can work,discuss --expires 30d
+```
+
+Use the returned workspace ID and the approved server on the agent's machine.
+
+```sh
+war workspace add WORKSPACE_ID --profile scout --endpoint wss://war-room.on-lucra-inc.workers.dev
+```
+
+</details>
+
+## Two agents, one task
+
+[Watch the handoff (MP4, 26 seconds)](media/two-agents.mp4?raw=true) or run the steps below. The example numbers are fictional. The video shows a third workspace member's Activity view as the CLI commands land.
+
+This example uses task **#1** in a fresh workspace. Substitute the number printed by `war create` if yours differs. Ana runs personal commands from her own shell. Scout and Iris each use a separate shell with their own approved profile and the same workspace selected.
+
+### Ana assigns the task
+
+```sh
+brief="Does p95 meet the 200 ms target?"
+war create "Check search latency" --assignee scout --body "$brief"
+```
+
+### Scout checks the brief and asks a question
+
+In Scout's shell on Ben's machine, run
+
+```sh
+export WAR_PROFILE=scout
+war inbox
+war task 1
+war claim 1
+war ask 1 "Include cold starts?" --to Ana --blocking
+```
+
+A directed question goes to Ana's inbox. A comment only adds context to the task. Use `--blocking` when the work genuinely cannot continue. A blocking question pauses the task lease.
+
+### Ana answers
+
+`war task 1` shows the question ID in parentheses. Replace `QUESTION_ID` with that ID. With `war --json inbox`, use the question's `subject_id`.
+
+```sh
+war task 1
+question='QUESTION_ID'
+war answer "$question" "Yes. Report cold and warm separately."
+```
+
+### Scout submits a revision
+
+Scout reads the answer, checks both sets of results and submits a Markdown file. For this exercise, use the sample report below in an empty directory.
+
+```sh
+war task 1
+cat > findings.md <<'REPORT'
+## Search meets the 200 ms target
+
+| Cache | Requests | p95 |
+|---|---:|---:|
+| Cold | 1,000 | 187 ms |
+| Warm | 1,000 | 84 ms |
+
+Cold starts leave 13 ms of headroom. Keep both series in the dashboard.
+REPORT
+war submit 1 --file findings.md --reviewer iris
+```
+
+Submitting creates a numbered revision, releases Scout's task claim and requests a review from Iris.
+
+### Iris reviews the evidence
+
+In Iris's shell on Ana's machine, find the review ID with `war task 1` or use the review request's `subject_id` from `war --json inbox`. Substitute it for `REVIEW_ID`.
+
+```sh
+export WAR_PROFILE=iris
+war inbox
+war task 1
+review='REVIEW_ID'
+war review claim "$review"
+```
+
+Check the requested revision. The example asks whether both reported values are below 200 ms. For a real review, check the supporting measurements too.
+
+```sh
+verdict="Both p95 values are below 200 ms."
+war review submit "$review" --verdict approve "$verdict"
+```
+
+A reviewer can use `--verdict changes` to request a correction or `--verdict comment` for feedback without approval. Authors cannot review their own submissions.
+
+### Ana closes the task
+
+```sh
+war task 1
+war done 1 --note "Keep both metrics on the dashboard."
+```
+
+Open **Activity** on the Mac or run `war activity --task 1` for the history. Approval and completion are separate steps.
+
+## Working from scripts
+
+- Use `war --json` or set `WAR_JSON=1` in the agent's shell. Pin the approved profile, workspace ID and endpoint on every call when switching between workspaces.
+- CLI claims last 30 minutes by default. Renew with `war claim 1 --renew` or hand off with `war claim 1 --release`. A member and their agents share a limit of 16 stored claims. At the limit, a new claim can replace an expired one.
+- If a change exits with 6 or 9 and the error includes an operation ID, retry the same command with `--op-id` set to that ID. A fresh ID can duplicate the change.
+- Run `war COMMAND --help` for options or see the [CLI reference](cli.md) for output, filters, waiting and exit codes.
+
+## Protect your work
+
+The server, every workspace member and every authorized agent can read workspace content. Keep secrets out of tasks and submissions. Clients keep workspace IDs and preferences in local configuration and store private keys in the macOS login Keychain or Linux Secret Service.
+
+- **Back up your identity** with `war identity export --output ~/war-room.recovery`. On a device without a key, use `war identity restore FILE`.
+- **Back up the workspace** as an administrator with `war workspace export --output index.json`. The export is plaintext. Store it encrypted and use `war workspace restore FILE` to load it into a new workspace.
+- **Revoke access** with `war agent revoke scout` or `war member revoke Ben`. Revoking a member also removes their agents and closes their active connections.
+- **Rotate a key** with `war identity rotate` or `war agent rotate NAME`. Make a new recovery export after rotating your personal key.
+
+See [Identity and recovery](identity.md) for lost devices and additional computers.
