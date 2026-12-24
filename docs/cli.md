@@ -1,0 +1,170 @@
+# war CLI
+
+Names, exit codes and the JSON envelope are stable; `data` fields follow [contract.md](contract.md). Every command
+connects directly to the Worker. No desktop app or daemon is needed, and the crate has no graphical dependencies.
+
+## Global options
+
+Accepted before or after the subcommand.
+
+| Option | Environment | Meaning |
+| --- | --- | --- |
+| `--json` | `WAR_JSON=1` | Structured output and errors |
+| `--profile NAME` | `WAR_PROFILE` | Keychain profile; see [Profiles](#profiles-workspaces-and-servers) |
+| `--endpoint URL` | `WAR_ENDPOINT` | Worker URL, `wss://` only |
+| `--workspace ID` | `WAR_WORKSPACE` | Workspace, instead of the selected one |
+| `--op-id UUID` | | Operation ID of a change; repeat it to retry safely |
+| `--timeout DURATION` | | Limit for connecting and for each request (default `30s`) |
+
+## Output
+
+- Success: stdout has exactly one JSON document, `{"ok":true,"data":…}`. Changes add `"op_id"`.
+- Failure: stdout is empty and stderr has one JSON document:
+  `{"ok":false,"error":{"code":"conflict","message":"…","exit_code":5,"retryable":false,"op_id":"…"}}`.
+- `war watch` prints one JSON document per line, with or without `--json`.
+- Without `--json`, output is for people and may change. Control characters, escape sequences and
+  bidirectional overrides in workspace text are made visible and never reach the terminal.
+- The CLI never prompts, except for a passphrase when stdin is a terminal and `--json` is not set.
+
+## Exit codes
+
+| Exit | `error.code` | Meaning |
+| --- | --- | --- |
+| 0 | | Success |
+| 1 | `internal` | Unexpected failure |
+| 2 | `usage` | Invalid arguments or input |
+| 3 | `not_found` | No such record, profile or workspace |
+| 4 | `denied` | Not authenticated, revoked, or not permitted |
+| 5 | `conflict` | State changed: already claimed, lease expired, stale revision, already exists |
+| 6 | `unavailable` | Network or server unavailable; safe to retry with the same `--op-id` |
+| 7 | `insecure` | The connection was refused because it is not TLS 1.3 with X25519MLKEM768 |
+| 8 | `not_configured` | Run `war init`, `war join`, or pass `--endpoint` / `--workspace` |
+| 9 | `unknown_outcome` | The change was sent but not confirmed; retry with the same `--op-id` |
+
+## Commands
+
+`TASK` is a number (`12` or `#12`) or an ID. `WHO` is a member name, member ID, agent name, fingerprint or `me`;
+`anyone` is also accepted for a reviewer. `TEXT` is Markdown: an argument, `-` for stdin, or `--file PATH` instead.
+Durations are `90s`, `30m`, `24h` or `7d`. `war COMMAND --help` has every option.
+
+```text
+war                                          launch the desktop app
+war init [--agent]                           create the profile's key (no change if it exists)
+war identity [show|list]                     public identity and fingerprint
+war identity export --output FILE            encrypted recovery export
+war identity restore FILE|-                  restore into a profile without a key
+war identity authorize PUBLIC --label NAME [--member WHO]    add a replacement or extra device
+war identity rotate [--cancel]               replace this profile's key, keeping the membership
+war identity delete FINGERPRINT              destroy the local key
+
+war workspace create NAME --as MY_NAME [--device NAME]
+war workspace list | select WORKSPACE | add WORKSPACE_ID | rename NAME
+war workspace export --output FILE
+war workspace restore FILE [--as WHO] [--device NAME]
+
+war invite PUBLIC [--role member|admin] [--expires 24h]
+war invite list | revoke INVITE
+war join INVITATION|- --as MY_NAME [--file PATH] [--device NAME]
+war member list | rename WHO NAME | role WHO member|admin | revoke WHO
+war member revoke-key FINGERPRINT | replace-key FINGERPRINT PUBLIC
+
+war agent create NAME [--can create,work,review,discuss] [--expires 30d]
+war agent delegate PUBLIC --name NAME [--can …] [--expires …]
+war agent update AGENT [--name NAME] [--can …] [--expires …|--no-expiry]
+war agent list | rotate NAME | revoke AGENT
+
+war inbox [--all] [--limit N]
+war inbox ack ITEM...
+war status
+war projects [list [--all]] | create NAME [--description TEXT]
+war projects edit PROJECT [--name NAME] [--description TEXT] | archive PROJECT [--undo]
+war tasks [--project P] [--status S,…] [--assignee WHO|--mine] [--query TEXT] [--limit N] [--before NUMBER]
+war task TASK                                everything about one task
+war submission ID [--output FILE]            one revision's Markdown
+war create TITLE [--project P] [--assignee WHO] [--priority P] [--body TEXT|--file PATH]
+war edit TASK [--title T] [--priority P] [--body TEXT|--file PATH] | --project P | --no-project
+war assign TASK WHO | --none
+war claim TASK [--lease 30m] [--renew|--release]
+war submit TASK TEXT|- | --file PATH [--title T] [--claim ID] [--reviewer WHO|anyone]...
+war review request TASK [--reviewer WHO|anyone]... [--submission ID] [--instructions T]
+war review claim REVIEW [--lease 30m] [--renew|--release]
+war review submit REVIEW --verdict approve|changes|comment TEXT|- | --file PATH [--claim ID]
+war review withdraw REVIEW
+war ask TASK TEXT [--to WHO] [--blocking] [--submission ID]
+war answer QUESTION TEXT
+war withdraw QUESTION
+war comment TASK TEXT
+war done TASK [--note T] [--force] | cancel TASK [--note T] | reopen TASK
+war search TEXT [--limit N]
+war activity [--task TASK] [--project P] [--before SEQ] [--limit N]
+war watch [--since SEQ] [--kind KIND,…] [--task TASK] [--count N]
+war doctor                                   negotiated TLS version, key exchange and cipher
+war update [--check]
+```
+
+### Profiles, workspaces and servers
+
+A *profile* is a key in the OS keychain. A *workspace entry* in the config file joins a workspace ID, a profile and a
+server. `war workspace create`, `join` and `add` save an entry and select it. `war agent create` saves one without
+selecting it.
+
+| What | Order |
+| --- | --- |
+| Profile of `init` | `--profile` or `WAR_PROFILE`, then `default` |
+| Profile of other commands without a workspace, such as `identity`, `join` and `workspace create` or `add` | `--profile` or `WAR_PROFILE`, then the selected workspace's profile, then `default` |
+| Workspace | `--workspace` or `WAR_WORKSPACE` (ID or local name), then the selected one, then the only one |
+| Server | `--endpoint` or `WAR_ENDPOINT`, then the workspace entry, the preferences, and the built-in default |
+
+- The profile and workspace options narrow the entries together. If several still match, the selected one wins, then
+  the profile `default`. Otherwise the command fails with exit code 8. The CLI never guesses an identity.
+- A workspace *ID* that has no entry works too, so `WAR_PROFILE`, `WAR_WORKSPACE` and `WAR_ENDPOINT` are enough on a build machine.
+- A machine that has only an agent's key has no `default` profile. Pass `--profile`, also to `war workspace add`.
+- `war join` connects only to the configured server. If the invitation names another one, the command stops, and
+  you must repeat it with a matching `--endpoint`.
+
+### Passphrases
+
+A passphrase is never an argument or an environment variable. Use `--passphrase-file PATH`; `-` reads
+stdin, and `/dev/fd/3` reads an inherited descriptor. With a terminal and no option, the CLI prompts
+without echo.
+
+### Updates
+
+`war update` downloads nothing. It installs the newest signed release bundle from `~/Downloads`, or from
+`WAR_UPDATE_BUNDLE`: a bundle, or a directory of bundles. `--check` verifies and reports only.
+See [distribution.md](distribution.md).
+
+### Keys
+
+- `war identity rotate` replaces the key in every workspace entry of the profile, and only then drops the old key. If it
+  fails halfway, both keys stay in the keychain; run it again to finish. An agent's owner runs `war agent rotate NAME`.
+- Lost device: on the new one, run `war init`. On another device of yours, or as an administrator with `--member`, run
+  `war identity authorize PUBLIC --label NAME`, then `war member revoke-key FINGERPRINT` for the lost key. Finish with the
+  `war workspace add` line that the command prints.
+- `war workspace restore` continues after an interruption if you repeat it with the same `--op-id`.
+
+### Changes
+
+`data` of every change has the fields of a `war watch` event, plus `duplicate`: `true` means that this operation ID had
+already been applied, and that the answer is the original one.
+
+- `subject_id` is the record acted on: the created task, submission, question or comment. For `review request` it is the
+  submission. The new review IDs are in `changes[].review.id`, and later in `reviews[].id` of `war task`.
+- `changes` has the complete records after the change. The claim ID is in `changes[].task.claim.id`.
+- Member and agent references have a `name`. A lapsed task claim is `null`. The task returns to `open` or `in_review`.
+- `war invite list` includes `invalidated` IDs for otherwise pending invitations whose signing key lost admin access. Revoke and reissue them.
+- An error without `op_id` means that nothing was sent. Key rotation is the exception: repeat the command itself.
+
+### Watch
+
+Each line has a `type`. Events carry `seq`; pass the last one to `--since` to resume without a gap. Without `--since`,
+the stream starts now. If the first connection fails, the command exits with an error.
+The CLI reconnects by itself and prints `{"type":"connection","state":…}` when the state changes.
+`{"type":"resync"}` means that events before the given sequence are no longer available; read current state again.
+
+## Local tests
+
+`cargo build -p war-cli --features insecure-loopback` also accepts `ws://` to a loopback address. The
+feature is off by default and must not be in a release. It also reads `WAR_DEV_KEYSTORE=FILE`, which replaces the OS
+keychain with an unencrypted file, so that tests never touch real keys. Use one file per simulated machine.
+`war doctor` reports `development_build`, and exits with code 7 on plaintext loopback.

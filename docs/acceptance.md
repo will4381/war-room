@@ -1,0 +1,82 @@
+# Acceptance tests
+
+Several people and their agents work together on one real local Worker (workerd). There is no fake backend.
+See "Results" for what has really been run.
+
+## Running
+
+```sh
+scripts/worker.sh dev                              # terminal 1: a local Worker; see docs/deployment.md
+scripts/test-live.sh                               # terminal 2: everything
+scripts/test-live.sh revocation                    # only tests whose name contains this
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WAR_TEST_ENDPOINT` | `ws://127.0.0.1:18787` | Use a literal loopback IP and port. Creation via `localhost` is denied. |
+| `WAR_TEST_P95_MS` | `1000` | Limit for the 95th percentile of propagation |
+| `WAR_TEST_BIN` | set by the script | A `war` binary built with `insecure-loopback` |
+
+The Worker must run without `WAR_WORKSPACE_CREATORS`, because every test founds a workspace with a new key.
+Plain `cargo test` never runs the suite: it needs the `insecure-loopback` feature and `--ignored`.
+
+## Safety
+
+- Keys come from `PrivateIdentity::ephemeral` and exist only in memory. The CLI test uses `WAR_DEV_KEYSTORE` in a
+  temporary directory with an empty environment. Before any command that needs a key, it checks that the binary
+  is a development build, because any other build would open the real Keychain.
+- The script tests a private copy of `war`, so another build in this checkout cannot swap it during the run.
+- Both the script and the suite refuse anything but plaintext loopback, so a deployed Worker cannot be reached.
+- Each test has its own workspace with a random ID. Local workspaces are not deleted afterwards: the protocol has no
+  such command. Delete the Worker's local state directory to remove them.
+
+## Coverage
+
+Files: [multiplayer.rs](../tests/multiplayer.rs), [cli.rs](../tests/cli.rs), [harness.rs](../tests/harness.rs). Cargo finds them through
+`crates/client/tests/multiplayer.rs`.
+
+| Test | Proves |
+| --- | --- |
+| `a_task_goes_from_request_to_approved_result…` | Will (admin), Alex (invited member) and an agent each: project, task, assignment, claim, presence, blocking question and answer, Markdown revisions, independent review, completion, inbox, history, search. Both people see each step live |
+| `exactly_one_of_four_simultaneous_claims_wins` | 10 races of 4 participants, and fencing of superseded claims |
+| `an_operation_id_commits_once…` | The same operation from two devices at once, a later repeat, reuse by someone else, reuse after a refusal |
+| `a_broken_connection_resumes…` | Offline work, resumption by sequence number, and a commit whose answer was lost |
+| `a_long_absence_ends_with_a_complete_snapshot` | 520 missed events, a snapshot of several pages, then live again |
+| `ten_readers_load_large_snapshots…` | Ten independent readers simultaneously load 3 MiB of task text and receive the next event with no sequence gap |
+| `markdown_arrives_byte_for_byte…` | Round-trip control characters, bidirectional text and exactly 256 KiB. Reject embedded NUL and one byte over the limit. |
+| `agents_and_members_stay_within_their_authority` | Read-only agent, capability changes on an open connection, admin-only actions, last admin, strangers |
+| `an_invitation_admits_only_its_recipient…` | Theft, tampering, simultaneous joins, reuse, withdrawal, expiry, demoted inviter |
+| `revocation_closes_open_connections…` | One agent, then a person on two devices: closed, refused again, claims released |
+| `idle_sockets_keep_their_session…` | An owner and a delegated reader idle twice. Delivery preserves both session IDs, and revocation closes the existing agent connection. |
+| `a_replaced_key_keeps_the_person…` | A second device, key replacement: the old key is cut off, membership and claims stay |
+| `a_delegation_ends_on_time` | An expired agent can neither write nor receive |
+| `a_signature_works_once…` | Replay, other purpose, other server, other key, command before signing in |
+| `a_backup_restores_people_and_work…` | Export, restore into a new workspace, old keys still work |
+| `changes_reach_everybody_quickly` | 100 commands, 300 arrivals: prints p50, p95 and maximum |
+| `two_people_and_an_agent_finish_a_task_from_the_command_line` | The real `war`: exit codes, JSON envelope, files and pipes, retries, `watch` without a gap |
+
+Every client also checks that its event sequence has no gap, repeat or swap, and that its derived inbox equals the server's.
+
+## Results
+
+All 17 cases passed on December 23, 2026 against the compiled Rust Worker in local Alchemy
+on Apple silicon. For 100 commands, the median acknowledgement took 2.6 ms and the 95th
+percentile took 8.7 ms. Across 300 deliveries to the other participants, the median was
+2.7 ms and the 95th percentile was 8.6 ms. These measurements cover loopback only.
+
+Run `scripts/test-live.sh idle_sockets` against a fresh development instance. During the two
+16-second idle periods, the real runtime hibernated both connections. On each wake the constructor
+reported `War Room resumed 2 hibernated sockets`. Check for both messages in the development log
+to distinguish hibernation from an uninterrupted idle connection. A separate [restart test](restart.md)
+restarts the runtime and checks reconnection.
+
+A refused command must be answered with its error before the socket is closed with `4403`. Otherwise the client can only
+report an unknown outcome, and `a_delegation_ends_on_time` fails.
+
+## Not covered
+
+- TLS and the post-quantum key exchange: loopback is plaintext. `crates/client` tests that with a local TLS server.
+- Production eviction, deployments and network latency outside this machine.
+- The OS Keychain. The [desktop test](live-desktop.md) uses ephemeral keys.
+- [Restart checks](restart.md) cover `war identity rotate`, `WAR_WORKSPACE_CREATORS` and lease expiry separately.
+- More than 11 connections, slow readers with backed-up sockets, and workspaces larger than the test fixtures.

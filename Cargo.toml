@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Plain `cargo build|test` touches the CLI only, so it never compiles GPUI.
+default-members = ["crates/cli"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+# Official Zed releases; upgrade both together. See docs/dependencies.md.
+gpui = "=0.3.0"
+# Without `font-kit`, macOS text does not render.
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+
+# Fast dev builds: line numbers in our backtraces, no debuginfo for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Keep the production recovery parameters practical in debug builds, too.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

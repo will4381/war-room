@@ -1,0 +1,32 @@
+[package]
+name = "war-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "war"
+path = "src/main.rs"
+
+[features]
+# Local tests only, never in a release: `ws://` to loopback, and WAR_DEV_KEYSTORE instead of the OS keychain.
+insecure-loopback = ["war-client/insecure-loopback", "dep:keyring-core"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+rpassword = "7.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+war-client = { path = "../client" }
+war-core = { path = "../core" }
+war-identity = { path = "../identity" }
+war-protocol = { path = "../protocol" }
+zeroize = "1.9"
+
+keyring-core = { version = "1.1", features = ["sample"], optional = true }
+
+# For `src/update.rs`: the atomic swap of War Room.app.
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

@@ -1,0 +1,134 @@
+# Distribution and updates
+
+War Room ships as signed bundles. `install.sh` installs the first one and `war update` installs later ones.
+Neither uses the network, so no connection can be weaker than TLS 1.3 with X25519MLKEM768. Trust comes only from the
+release key, so it does not matter how a bundle was copied. An online updater can be added when there is a release
+host that is proven to meet the TLS rule.
+
+## What people do
+
+Download `install.sh`, `war-room-VERSION-TARGET.warroom` and its `.sig` to one folder. Get `install.sh` from a source
+you trust. Use the generated installer from a release. The repository template has no embedded release key.
+
+```sh
+sh ~/Downloads/install.sh            # first installation; no administrator rights
+war update --check                   # later: put the new bundle and its .sig in ~/Downloads
+war update
+```
+
+- `WAR_UPDATE_BUNDLE` can name a bundle or another folder instead of `~/Downloads`.
+- `install.sh --local` accepts a locally built macOS app pending notarization. It verifies the release and code
+  signatures and refuses quarantined downloads. Use a notarized release for other Macs.
+- `--skills ~/.claude/skills` links the War Room skill for agents. `--prefix` and `--apps` change the locations.
+- Linux needs the OpenSSH client (`ssh-keygen`), `tar` and `gzip`.
+- If macOS blocks `war update`, allow the terminal in System Settings > Privacy & Security > App Management.
+
+## Files
+
+| | macOS | Linux (headless) |
+| --- | --- | --- |
+| Target | `macos-aarch64`, `macos-x86_64` | `linux-x86_64`, `linux-aarch64` |
+| Bundle contents | `release.json`, `War Room.app` | `release.json`, `war`, `skills/war-room/SKILL.md` |
+| Program | `/Applications/War Room.app` or `~/Applications/…` | `~/.local/bin/war` |
+| Command | `~/.local/bin/war` → `…/Contents/MacOS/war` | the program |
+| Skill | `…/Contents/Resources/skills/war-room/SKILL.md` | `~/.local/share/war-room/skills/war-room/SKILL.md` |
+
+`War Room.app/Contents` has `Info.plist`, `MacOS/war-desktop` (the app), `MacOS/war` (the CLI),
+`Resources/AppIcon.icns` and the skill. `war` finds the app by resolving its own path.
+
+A bundle is a gzip-compressed tar file. Its own extension stops browsers from unpacking it, which would break the signature.
+
+## What is checked
+
+The updater and the installer copy the bundle to a private directory and verify the OpenSSH signature (`ssh-keygen -Y verify`,
+namespace `war-room-release`) against the pinned keys before they read anything in it. Then they check:
+
+- the signed version and target against the file name or the new program; an older version is refused
+- that it has only the expected paths, and only plain files and directories
+- that the new `war` starts on this computer and reports the signed version
+- macOS: the app's code signature. If the installed app has a Developer ID identity, `war update` accepts only the same one
+- macOS, `install.sh` without `--local`: that Gatekeeper accepts the app
+
+Any failure leaves the installed copy unchanged. `war update` replaces it with one atomic rename: the whole app on macOS, the
+program on Linux. `install.sh` over an existing macOS app uses two renames and restores the old app if it is interrupted.
+
+`war --version` must print `war X.Y.Z`. Versions have exactly three numbers.
+
+## Release key (once)
+
+On the Mac that signs releases:
+
+```sh
+scripts/sign-keychain.sh init                                  # prints the public line
+scripts/sign-keychain.sh public >> packaging/allowed_signers   # then commit it
+```
+
+The key is an encrypted OpenSSH Ed25519 file in `~/Library/Application Support/War Room Release Signing`. A random secret in
+the login Keychain decrypts it. The secret never appears in arguments, output or files. macOS asks before each use: choose
+**Allow**, not Always Allow. `init --unattended` turns that question off, and then any program of the same user can sign
+releases. `init` never replaces a key.
+
+Without this Mac, no update can be signed. Before the first release, add a second public line for a backup key that is kept
+offline, for example from `ssh-keygen -t ed25519 -f KEY` with a passphrase. `scripts/release-sign.sh KEY BUNDLE` signs with it.
+
+To replace a key, add the new line, publish a release signed with the old key, and remove the old line in the release after
+that. If a key was stolen, everyone must get a new `install.sh` and bundle through a trusted channel.
+
+## Release
+
+Set the version in `crates/cli/Cargo.toml` and commit. The public key must be in `packaging/allowed_signers` before the
+build, because `war` contains it. Run this on a Mac:
+
+```sh
+export WAR_DEFAULT_ENDPOINT=wss://YOUR-WORKER-HOST
+export RUSTFLAGS="--remap-path-prefix=$HOME=/build" CARGO_PROFILE_RELEASE_STRIP=symbols
+cargo build --release --locked -p war-cli -p war-desktop       # never with --features
+```
+
+**Testing on the build Mac before notarization**
+
+```sh
+scripts/package-app.sh target/release dist "Developer ID Application: NAME (TEAMID)"
+scripts/package.sh "dist/War Room.app" dist
+scripts/sign-keychain.sh sign --local dist/war-room-*-macos-*.warroom
+sh dist/install.sh --local
+```
+
+For local testing without an Apple account, replace the signing identity with `-`. With an ad hoc signature
+macOS ties Keychain permissions to the exact build of the app, so it asks again after each update.
+
+**With Developer ID and notarization.** Needs an Apple Developer Program membership and a *Developer ID Application*
+certificate. Store the notary login once; it asks for the app-specific password:
+
+```sh
+xcrun notarytool store-credentials war-room --apple-id APPLE_ID --team-id TEAMID
+```
+
+```sh
+scripts/package-app.sh target/release dist "Developer ID Application: NAME (TEAMID)"
+scripts/notarize.sh "dist/War Room.app" war-room               # submits, waits, staples, checks Gatekeeper
+scripts/package.sh "dist/War Room.app" dist
+scripts/sign-keychain.sh sign dist/war-room-*-macos-*.warroom  # refuses an app that is not notarized
+```
+
+**Headless Linux.** Build on the oldest distribution that you support, once for each architecture, with the same `export`
+lines. Copy the bundle to the Mac and sign it there:
+
+```sh
+cargo build --release --locked -p war-cli
+scripts/package.sh target/release dist
+```
+
+Give people `dist/install.sh`, the bundles and the `.sig` files, for example as assets of a release in the private
+repository. Before that, install the result on a clean account and run `war doctor`.
+
+The bundle identifier in `packaging/Info.plist`, `io.github.will4381.war-room`, must not change after the first release.
+
+## Tests
+
+```sh
+cargo test -p war-cli update        # updater
+scripts/package-test.sh             # packaging, signing and installation; the Keychain is a mock
+```
+
+Both use throwaway keys and programs in temporary directories.

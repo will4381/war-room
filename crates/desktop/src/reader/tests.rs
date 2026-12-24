@@ -1,0 +1,239 @@
+use std::{cell::Cell, fmt::Write as _, time::Instant};
+
+use gpui::{
+    Context, KeyDownEvent, KeyUpEvent, Keystroke, Render, TestAppContext, VisualTestContext,
+    Window, div, prelude::*, px,
+};
+
+use super::{
+    Reader,
+    highlight::highlight,
+    parse::{Block, Inline, opens, parse},
+};
+
+/// The structure of a document, without its styles.
+fn outline(blocks: &[std::rc::Rc<Block>]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        match &**block {
+            Block::Heading(level, text) => write!(out, "h{level}({})", text.text),
+            Block::Paragraph(text) => write!(out, "p({})", text.text),
+            Block::Code(code) => write!(out, "code:{}({})", code.language, code.text),
+            Block::List(start, items) => {
+                let items: Vec<_> = items
+                    .iter()
+                    .map(|item| format!("{:?}:{}", item.checked, outline(&item.blocks)))
+                    .collect();
+                write!(out, "list:{start:?}[{}]", items.join(","))
+            }
+            Block::Quote(kind, blocks) => write!(out, "quote:{kind:?}[{}]", outline(blocks)),
+            Block::Footnote(label, blocks) => write!(out, "note:{label}[{}]", outline(blocks)),
+            Block::Table(_, rows) => {
+                let rows = rows.iter().map(|row| {
+                    let cells: Vec<_> = row.iter().map(|cell| cell.text.to_string()).collect();
+                    cells.join("|")
+                });
+                write!(out, "table({})", rows.collect::<Vec<_>>().join("/"))
+            }
+            Block::Rule => write!(out, "rule"),
+        }
+        .unwrap();
+    }
+    out
+}
+
+fn check(markdown: &str, expected: &str) {
+    assert_eq!(outline(&parse(markdown)), expected, "{markdown:?}");
+}
+
+fn inline(markdown: &str) -> Inline {
+    let mut blocks = parse(markdown);
+    let block = std::rc::Rc::try_unwrap(blocks.swap_remove(0)).unwrap();
+    match block {
+        Block::Paragraph(text) => std::rc::Rc::try_unwrap(text).unwrap(),
+        other => panic!("not a paragraph: {other:?}"),
+    }
+}
+
+#[test]
+fn blocks_keep_their_structure() {
+    check("# A *b*\n\ntext\nmore\n\n---", "h1(A b)p(text more)rule");
+    check(
+        "```rust ignore\n\tfn a() {}\n\n```",
+        "code:rust(\tfn a() {})",
+    );
+    check(
+        "- a\n  - b\n- c",
+        "list:None[None:p(a)list:None[None:p(b)],None:p(c)]",
+    );
+    check("3. a\n\n   b", "list:Some(3)[None:p(a)p(b)]");
+    check(
+        "- [x] a\n- [ ] b",
+        "list:None[Some(true):p(a),Some(false):p(b)]",
+    );
+    check("| a | b |\n|---|--:|\n| 1 | `2` |", "table(a|b/1|2)");
+    check("> [!WARNING]\n> a", "quote:Some(Warning)[p(a)]");
+    check("a[^1]\n\n[^1]: b", "p(a[1])note:1[p(b)]");
+    check("---\ntitle: x\n---\n\na", "code:yaml(title: x)p(a)");
+    check("", "");
+}
+
+#[test]
+fn inline_styles_cover_the_right_text() {
+    let text = inline("é **b *c*** `d` ~~e~~");
+    let styled: Vec<_> = text
+        .highlights
+        .iter()
+        .map(|(r, _)| &text.text[r.clone()])
+        .collect();
+    assert_eq!(styled, ["b ", "c", "d", "e"]);
+    assert!(
+        text.highlights[1].1.font_style.is_some() && text.highlights[1].1.font_weight.is_some()
+    );
+}
+
+#[test]
+fn only_web_and_mail_links_open() {
+    let text = inline("[a](https://x.dev) [b][r] <me@x.dev>\n\n[r]: HTTP://y.dev");
+    let links: Vec<_> = text
+        .links
+        .iter()
+        .map(|(r, url)| (&text.text[r.clone()], &**url))
+        .collect();
+    let mail = ("me@x.dev", "mailto:me@x.dev");
+    assert_eq!(links, [("a", "https://x.dev"), ("b", "HTTP://y.dev"), mail]);
+
+    for url in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "./a.md",
+        "x-apple:1",
+        "https://a\nb",
+    ] {
+        assert!(!opens(url), "{url}");
+    }
+    let text = inline("[safe](file:///etc/passwd)");
+    assert!(text.links.is_empty());
+    assert_eq!(&*text.text, "safe (file:///etc/passwd)");
+}
+
+#[test]
+fn html_images_and_hidden_characters_are_inert() {
+    check("<script>a()</script>", "p(<script>a()</script>)");
+    check("a<br>b <b>c</b>", "p(a\nb <b>c</b>)");
+    check("a\u{202e}b", "p(ab)");
+    let text = inline("![alt](https://x.dev/a.png)");
+    assert_eq!((&*text.text, text.links.len()), ("Image: alt", 1));
+    let text = inline("[![alt](https://img.dev/a.png)](https://x.dev)");
+    assert_eq!((text.links.len(), &*text.links[0].1), (1, "https://x.dev"));
+}
+
+#[test]
+fn hostile_nesting_is_flattened() {
+    for unit in ["> ", "- ", "1. "] {
+        let blocks = parse(&format!("{}deep\n\nafter", unit.repeat(5000)));
+        assert!(outline(&blocks).contains("deep") && outline(&blocks).contains("after"));
+    }
+    parse(&"*a **b ".repeat(5000));
+    parse(&"[".repeat(20000));
+}
+
+#[test]
+fn highlighting_covers_known_languages_only() {
+    let code = "// é\nlet a = \"b\";\n";
+    for language in ["rust", "ts", "toml", "sh", "json", "diff", "python"] {
+        let ranges = highlight(code, language);
+        assert_eq!(
+            ranges.last().map(|(range, _)| range.end),
+            Some(code.len()),
+            "{language}"
+        );
+        for (range, _) in ranges {
+            assert!(code.is_char_boundary(range.start) && code.is_char_boundary(range.end));
+        }
+    }
+    assert!(highlight(code, "").is_empty() && highlight(code, "nonsense").is_empty());
+    assert!(highlight(&"x".repeat(5000), "rust").is_empty());
+}
+
+struct Page(Reader, Cell<usize>);
+
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.1.set(self.1.get() + 1);
+        div().w(px(600.)).child(self.0.render())
+    }
+}
+
+/// Clicks from the keyboard happen when the key is released.
+fn press_enter(cx: &mut VisualTestContext) {
+    let keystroke = Keystroke::parse("enter").unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
+
+const SAMPLE: &str = include_str!("sample.md");
+
+#[gpui::test]
+fn a_document_draws_copies_and_opens_links(cx: &mut TestAppContext) {
+    let reader = Reader::parse(SAMPLE);
+    assert_eq!(reader.source(), SAMPLE);
+    let (page, cx) = cx.add_window_view(|_, _| Page(reader, Cell::new(0)));
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    // The first tab stop is the first link, the last one a Copy button.
+    cx.update(|window, cx| window.focus_next(cx));
+    press_enter(cx);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/spec"));
+    cx.update(|window, cx| {
+        window.blur(cx);
+        window.focus_prev(cx);
+    });
+    press_enter(cx);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(copied.is_some_and(|code| code.starts_with("- let old")));
+
+    cx.update(|window, _| {
+        let tree = window.debug_a11y_tree_json().unwrap_or_default();
+        for role in [
+            "Heading",
+            "List",
+            "Table",
+            "ColumnHeader",
+            "Link",
+            "Button",
+            "Code",
+        ] {
+            assert!(tree.contains(&format!("\"{role}\"")), "{role} is missing");
+        }
+    });
+    // "Copied" goes back to "Copy" once, then nothing draws.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    let draws = cx.read_entity(&page, |page, _| page.1.get());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(cx.read_entity(&page, |page, _| page.1.get()), draws);
+}
+
+/// `cargo test -p war-desktop --release -- --ignored --nocapture parsing_time`
+#[test]
+#[ignore = "a measurement"]
+fn parsing_time() {
+    let markdown = SAMPLE.repeat(256 * 1024 / SAMPLE.len());
+    let start = Instant::now();
+    let reader = Reader::parse(&markdown);
+    println!(
+        "{} KiB, {} blocks: {:?}",
+        markdown.len() / 1024,
+        reader.len(),
+        start.elapsed()
+    );
+}

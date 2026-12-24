@@ -1,0 +1,510 @@
+use gpui::{
+    AnimationExt, AnyView, App, BorderStyle, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, RenderOnce, Role, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Toggled, Window, canvas, div, outline,
+    prelude::FluentBuilder, px, transparent_black, white,
+};
+use war_motion::snap;
+
+use crate::{Icon, Type, color, icon, sans, status::paint_done};
+
+/// The corner radius of controls, rows and panels.
+pub const RADIUS: Pixels = px(6.);
+
+/// The height of a `row`, for lists that compute their own.
+pub const ROW: Pixels = px(32.);
+
+type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Look {
+    #[default]
+    Default,
+    Primary,
+    Quiet,
+    Danger,
+}
+
+/// A text label with an optional shortcut hint. Standalone glyphs use `IconButton`.
+/// Space and Return press the button when it has focus.
+#[derive(IntoElement)]
+pub struct Button {
+    id: ElementId,
+    label: SharedString,
+    look: Look,
+    key: Option<SharedString>,
+    disabled: bool,
+    on_click: Option<OnClick>,
+}
+
+impl Button {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            look: Look::Default,
+            key: None,
+            disabled: false,
+            on_click: None,
+        }
+    }
+
+    /// The one main action of a view.
+    pub fn primary(self) -> Self {
+        Self {
+            look: Look::Primary,
+            ..self
+        }
+    }
+
+    /// Text only, for secondary actions.
+    pub fn quiet(self) -> Self {
+        Self {
+            look: Look::Quiet,
+            ..self
+        }
+    }
+
+    /// Destructive.
+    pub fn danger(self) -> Self {
+        Self {
+            look: Look::Danger,
+            ..self
+        }
+    }
+
+    /// Shows a shortcut after the label. It does not bind the key.
+    pub fn key(self, key: impl Into<SharedString>) -> Self {
+        Self {
+            key: Some(key.into()),
+            ..self
+        }
+    }
+
+    pub fn disabled(self, disabled: bool) -> Self {
+        Self { disabled, ..self }
+    }
+
+    pub fn on_click(self, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        Self {
+            on_click: Some(Box::new(on_click)),
+            ..self
+        }
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let raised = |alpha| Hsla::from(color::TEXT).opacity(alpha);
+        let clear = transparent_black();
+        // Resting background and text, then hovered. A key press drops GPUI's hover background but keeps its text
+        // color, so each must read well with the other's resting value.
+        let (bg, text, hover_bg, hover_text): (Hsla, Hsla, Hsla, Hsla) = match self.look {
+            Look::Default => (
+                color::FRAME.into(),
+                color::TEXT.into(),
+                raised(0.12),
+                color::TEXT.into(),
+            ),
+            Look::Primary => (
+                color::TEXT.into(),
+                color::BG.into(),
+                white(),
+                color::BG.into(),
+            ),
+            Look::Quiet => (
+                clear,
+                color::MUTED.into(),
+                color::HOVER.into(),
+                color::TEXT.into(),
+            ),
+            Look::Danger => (
+                color::FRAME.into(),
+                color::ACTION.into(),
+                Hsla::from(color::ACTION).opacity(0.18),
+                color::ACTION.into(),
+            ),
+        };
+        let live = !self.disabled;
+        focusable(self.id, live)
+            .role(Role::Button)
+            .aria_label(self.label.clone())
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(6.))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(bg)
+            .text_color(text)
+            .when(live, |el| {
+                el.hover(move |s| s.bg(hover_bg).text_color(hover_text))
+                    .active(|s| s.opacity(0.8))
+            })
+            .when(!live, |el| el.opacity(0.4))
+            .child(self.label)
+            .children(
+                self.key
+                    .map(|key| div().type_micro().opacity(0.5).child(key)),
+            )
+            .when_some(self.on_click.filter(|_| live), |el, on_click| {
+                el.on_click(on_click)
+            })
+    }
+}
+
+/// A 28 px square icon button. The label is its tooltip and accessible name.
+#[derive(IntoElement)]
+pub struct IconButton {
+    id: ElementId,
+    icon: Icon,
+    label: SharedString,
+    selected: bool,
+    disabled: bool,
+    on_click: Option<OnClick>,
+}
+
+impl IconButton {
+    pub fn new(id: impl Into<ElementId>, icon: Icon, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            icon,
+            label: label.into(),
+            selected: false,
+            disabled: false,
+            on_click: None,
+        }
+    }
+
+    /// Held down, such as while its menu is open.
+    pub fn selected(self, selected: bool) -> Self {
+        Self { selected, ..self }
+    }
+
+    pub fn disabled(self, disabled: bool) -> Self {
+        Self { disabled, ..self }
+    }
+
+    pub fn on_click(self, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        Self {
+            on_click: Some(Box::new(on_click)),
+            ..self
+        }
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let live = !self.disabled;
+        let glyph = icon(
+            self.icon,
+            if self.selected {
+                color::TEXT
+            } else {
+                color::MUTED
+            },
+        )
+        .size(px(16.));
+        focusable(self.id, live)
+            .role(Role::Button)
+            .aria_label(self.label.clone())
+            .group("control")
+            .size(px(28.))
+            .justify_center()
+            .when(self.selected, |el| el.bg(color::FRAME))
+            .when(live, |el| {
+                el.hover(|s| s.bg(color::FRAME)).active(|s| s.opacity(0.8))
+            })
+            .when(!live, |el| el.opacity(0.4))
+            .child(if live {
+                glyph.group_hover("control", |s| s.text_color(color::TEXT))
+            } else {
+                glyph
+            })
+            .tooltip(tooltip(self.label))
+            .when_some(self.on_click.filter(|_| live), |el, on_click| {
+                el.on_click(on_click)
+            })
+    }
+}
+
+/// A checkbox with its label. Clicking either toggles it: update `checked` in `on_click`.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    checked: bool,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let square =
+        div()
+            .size(px(14.))
+            .flex_none()
+            .with_spring("check", snap(checked), move |el, phase| {
+                el.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            if phase.0 > 0. {
+                                paint_done(bounds, phase.0, color::TEXT, window);
+                            } else {
+                                window.paint_quad(
+                                    outline(bounds, color::FAINT, BorderStyle::Solid)
+                                        .corner_radii(bounds.size.width / 5.),
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+            });
+    focusable(id.into(), true)
+        .role(Role::CheckBox)
+        .aria_label(label.clone())
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .h(px(28.))
+        .px(px(4.))
+        .gap(px(8.))
+        .child(square)
+        .child(label)
+}
+
+/// One tab: a pill when selected. The weight stays the same, so that selection never moves the tabs beside it.
+pub fn tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    let label = label.into();
+    focusable(id.into(), true)
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(selected)
+        .h(px(28.))
+        .px(px(8.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if selected { color::TEXT } else { color::MUTED })
+        .when(selected, |el| el.bg(color::FRAME))
+        .when(!selected, |el| {
+            el.hover(|s| s.bg(color::HOVER).text_color(color::TEXT))
+        })
+        .child(label)
+}
+
+/// A flat [`ROW`] px list row. Give it `aria_label`, children and `on_click`. The list owns keyboard selection, and
+/// insets its rows by 8 px, so that the rounded highlight stands clear of the edge.
+pub fn row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::ListItem)
+        .aria_selected(selected)
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .h(ROW)
+        .flex_none()
+        .rounded(RADIUS)
+        .px(px(8.))
+        .gap(px(8.))
+        .when(selected, |el| el.bg(color::FRAME))
+        .when(!selected, |el| el.hover(|s| s.bg(color::HOVER)))
+}
+
+/// The surface around a text input. It grows with multiline input.
+pub fn field(focused: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .min_h(px(32.))
+        .px(px(10.))
+        .py(px(5.))
+        .gap(px(8.))
+        .rounded(RADIUS)
+        .bg(color::HOVER)
+        .border_1()
+        .border_color(if focused { color::FAINT } else { color::FRAME })
+}
+
+/// A quiet label above a group of rows, aligned with their text.
+pub fn section(label: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(8.))
+        .py(px(6.))
+        .type_label()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color::FAINT)
+        .child(label.into())
+}
+
+/// A small state word.
+pub fn tag(label: impl Into<SharedString>, color: impl Into<Hsla>) -> Div {
+    let color = color.into();
+    div()
+        .flex_none()
+        .px(px(6.))
+        .rounded(px(4.))
+        .type_micro()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .bg(color.opacity(0.12))
+        .child(label.into())
+}
+
+/// A keyboard shortcut, such as `⌘K`.
+pub fn keycap(keys: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px(px(4.))
+        .rounded(px(4.))
+        .type_micro()
+        .text_color(color::FAINT)
+        .bg(color::HOVER)
+        .child(keys.into())
+}
+
+pub fn separator() -> Div {
+    div().w_full().h(px(1.)).flex_none().bg(color::FRAME)
+}
+
+pub fn separator_vertical() -> Div {
+    div().h_full().w(px(1.)).flex_none().bg(color::FRAME)
+}
+
+/// For `.tooltip(..)` on any element with an id.
+pub fn tooltip(
+    label: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    struct Tooltip(SharedString);
+
+    impl Render for Tooltip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // Tooltips render outside the root element, so they set their own font.
+            div()
+                .font(sans())
+                .type_label()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(RADIUS)
+                .bg(color::PANEL)
+                .border_1()
+                .border_color(color::FRAME)
+                .text_color(color::TEXT)
+                .child(self.0.clone())
+        }
+    }
+
+    let label = label.into();
+    move |_, cx| gpui::AppContext::new(cx, |_| Tooltip(label.clone())).into()
+}
+
+/// The shared base of controls. The border is always there, so the focus ring does not move anything.
+fn focusable(id: ElementId, live: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(transparent_black())
+        .when(live, |el| {
+            el.tab_stop(true)
+                .focusable()
+                .focus_visible(|s| s.border_color(color::ACTION))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        InputEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, point,
+    };
+
+    #[derive(Default)]
+    struct Form {
+        pressed: usize,
+        disabled: bool,
+        checked: bool,
+    }
+
+    impl Render for Form {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    Button::new("go", "Go")
+                        .disabled(self.disabled)
+                        .on_click(cx.listener(|form, _, _, cx| {
+                            form.pressed += 1;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    checkbox("check", self.checked, "Check").on_click(cx.listener(
+                        |form, _, _, cx| {
+                            form.checked = !form.checked;
+                            cx.notify();
+                        },
+                    )),
+                )
+        }
+    }
+
+    /// GPUI clicks on key up, which `simulate_keystrokes` does not send.
+    fn press(cx: &mut VisualTestContext, key: &'static str) {
+        cx.simulate_keystrokes(key);
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.update(|window, cx| {
+            window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx)
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn controls_answer_mouse_and_keyboard_unless_disabled(cx: &mut TestAppContext) {
+        let (form, cx) = cx.add_window_view(|_, _| Form::default());
+        let (button, check) = (point(px(12.), px(14.)), point(px(12.), px(42.)));
+
+        cx.simulate_click(button, Modifiers::none());
+        cx.simulate_click(check, Modifiers::none());
+        form.read_with(cx, |form, _| {
+            assert_eq!((form.pressed, form.checked), (1, true))
+        });
+
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_next(cx);
+        });
+        press(cx, "enter");
+        press(cx, "space");
+        assert_eq!(form.read_with(cx, |form, _| form.pressed), 3);
+
+        form.update(cx, |form, cx| {
+            form.disabled = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(form.read_with(cx, |form, _| form.pressed), 3);
+
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_next(cx);
+        });
+        press(cx, "space");
+        form.read_with(cx, |form, _| {
+            assert_eq!(
+                (form.pressed, form.checked),
+                (3, false),
+                "focus skips the button"
+            )
+        });
+    }
+}

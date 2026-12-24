@@ -1,0 +1,5 @@
+# Keys that may sign War Room releases, in OpenSSH allowed_signers format. See docs/distribution.md.
+# `war update` and install.sh trust these keys and nothing else. With no key here, both refuse every bundle.
+# One line per key:
+# release namespaces="war-room-release" ssh-ed25519 AAAA…
+release namespaces="war-room-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICLt3qmTaFIKJsiQ5RQaRQFGTGRbwsAaImAqWDaNA/y0

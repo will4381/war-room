@@ -1,0 +1,18 @@
+/target/
+/dist/
+/crates/worker/build/
+/infra/node_modules/
+.alchemy/
+.wrangler/
+__pycache__/
+.DS_Store
+
+# Secrets
+.env*
+!.env.example
+.dev.vars*
+!.dev.vars.example
+*.key
+*.p12
+*.p8
+*.pem

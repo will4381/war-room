@@ -1,0 +1,16 @@
+[package]
+name = "war-motion"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+
+# Already built by gpui_platform. Used for one call: the OS reduced motion setting.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

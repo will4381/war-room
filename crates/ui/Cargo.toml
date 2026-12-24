@@ -1,0 +1,21 @@
+[package]
+name = "war-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+war-motion = { path = "../motion" }
+
+# Headless Metal rendering for `tests/render.rs`. It never opens a window.
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The Mac platform must be created on the main thread, which the test harness does not use.
+[[test]]
+name = "render"
+harness = false

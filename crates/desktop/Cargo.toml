@@ -1,0 +1,52 @@
+[package]
+name = "war-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "war-desktop"
+path = "src/main.rs"
+
+[features]
+# Fixture workspace for visual QA: `cargo run -p war-desktop --features demo -- --demo`.
+# Off by default, and never enabled in a release.
+demo = []
+# Frame times for scripts/measure.sh. Never enabled in a release. See docs/performance.md.
+measure = ["gpui/profiler"]
+# Opt-in, ignored GPUI session tests against an isolated workerd on loopback.
+live-test = ["war-client/insecure-loopback"]
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+jiff = "0.2"
+pulldown-cmark = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+unicode-segmentation = "1"
+war-client = { path = "../client" }
+war-core = { path = "../core" }
+war-identity = { path = "../identity" }
+war-motion = { path = "../motion" }
+war-protocol = { path = "../protocol" }
+war-ui = { path = "../ui" }
+
+# The menu bar item. GPUI already links all of these.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSControl", "NSImage", "NSMenu",
+    "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSBundle", "NSData", "NSGeometry", "NSObject", "NSString",
+] }
+
+# Headless Metal rendering, for `src/tests.rs`. It never opens a window.
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }

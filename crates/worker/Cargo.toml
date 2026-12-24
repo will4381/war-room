@@ -1,0 +1,27 @@
+[package]
+name = "war-worker"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "War Room backend: a Cloudflare Worker with one SQLite Durable Object per workspace"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+war-core = { path = "../core" }
+war-identity = { path = "../identity" }
+war-protocol = { path = "../protocol" }
+
+# Only `src/runtime.rs` needs the Workers runtime. Everything else also builds, and is tested, natively.
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+# Same version as `worker-build`; see scripts/worker.sh.
+worker = "=0.9.0"
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "limits"] }

@@ -1,0 +1,90 @@
+//! War Room for macOS. See docs/desktop.md.
+
+mod app;
+mod compose;
+#[cfg(feature = "demo")]
+mod demo;
+mod detail;
+mod fuzzy;
+mod input;
+mod keys;
+mod lists;
+mod look;
+mod mac;
+#[cfg(feature = "measure")]
+mod measure;
+mod onboarding;
+mod palette;
+mod reader;
+mod room;
+mod session;
+mod settings;
+#[cfg(all(test, feature = "demo"))]
+mod tests;
+mod time;
+mod verbs;
+
+use std::{fmt::Display, future::ready, process};
+
+use gpui::AppContext as _;
+use session::Session;
+use war_client::ConfigStore;
+
+fn main() {
+    #[cfg(feature = "measure")]
+    measure::start();
+
+    #[cfg(feature = "demo")]
+    let scene = demo::Scene::from_args(std::env::args().skip(1)).unwrap_or_else(|why| fail(2, why));
+    #[cfg(feature = "demo")]
+    let demo = scene.is_some();
+    #[cfg(not(feature = "demo"))]
+    let demo = false;
+    let store = (!demo).then(|| ConfigStore::open().unwrap_or_else(|why| fail(1, why)));
+
+    // Sockets, timers of the protocol, and signing. It has to live as long as the app.
+    let network = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("network").enable_all().build();
+    let network = network.unwrap_or_else(|why| fail(1, why));
+    let runtime = network.handle().clone();
+
+    let app = gpui_platform::application().with_assets(war_ui::Assets);
+    app.on_reopen(|cx| app::show(cx).detach());
+    app.run(move |cx| {
+        #[cfg(feature = "measure")]
+        measure::attach(cx);
+        war_ui::init(cx);
+        input::init(cx);
+        keys::init(cx);
+        keys::set_menus(cx);
+        mac::set_dock_icon();
+
+        let session = cx.new(|_| Session::new(runtime, store));
+        Session::share(session.clone(), cx);
+        cx.on_system_wake({
+            let session = session.clone();
+            move |cx| session.update(cx, |session, cx| session.woke(cx))
+        })
+        .detach();
+        cx.on_app_quit({
+            let session = session.clone();
+            move |cx| {
+                session.update(cx, |session, _| session.flush());
+                ready(())
+            }
+        })
+        .detach();
+
+        #[cfg(feature = "demo")]
+        if let Some(scene) = scene {
+            return demo::start(scene, &session, cx);
+        }
+        session.update(cx, |session, cx| session.start(cx));
+        app::watch_menu_bar(&session, cx);
+        app::show(cx).detach();
+    });
+}
+
+fn fail(code: i32, why: impl Display) -> ! {
+    eprintln!("war-desktop: {why}");
+    process::exit(code)
+}
