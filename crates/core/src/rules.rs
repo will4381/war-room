@@ -208,6 +208,7 @@ struct Draft {
     project_id: Option<Id>,
     task_id: Option<Id>,
     detail: String,
+    attachment_name: Option<String>,
     changes: Vec<Change>,
     bodies: Vec<SubmissionBody>,
 }
@@ -220,6 +221,7 @@ impl Draft {
             project_id: None,
             task_id: None,
             detail: snippet(detail, 200),
+            attachment_name: None,
             changes: vec![],
             bodies: vec![],
         }
@@ -253,6 +255,7 @@ impl Draft {
                     project_id: self.project_id,
                     task_id: self.task_id,
                     detail: self.detail,
+                    attachment_name: self.attachment_name,
                 },
                 changes: self.changes,
             },
@@ -939,25 +942,16 @@ impl<S: Store> Cx<'_, S> {
                         .change(Change::Question(question)),
                 )
             }
-            C::AddComment { task_id, body } => {
-                self.can(Capability::Discuss)?;
-                let mut task = self.task(&task_id)?;
-                limit(
-                    task.comment_count < limits::COMMENTS_PER_TASK,
-                    "comments on this task",
-                )?;
-                task.comment_count += 1;
-                let comment = Comment {
-                    id: self.fresh(self.store.comment(&self.op.op_id)?)?,
+            C::AddComment { task_id, body } => self.comment(task_id, body, None),
+            C::AttachFile {
+                task_id,
+                attachment,
+            } => {
+                attachment.validate()?;
+                self.comment(
                     task_id,
-                    author: self.actor().clone(),
-                    body: required("comment", body, limits::TEXT_MAX)?,
-                    created_at: self.now(),
-                };
-                Ok(
-                    Draft::on_task(ActivityKind::CommentAdded, &comment.id, &task)
-                        .change(Change::Task(task))
-                        .change(Change::Comment(comment)),
+                    format!("Attached {}", attachment.name),
+                    Some(attachment),
                 )
             }
             C::AckInbox { item_ids } => self.ack_inbox(item_ids),
@@ -977,6 +971,29 @@ impl<S: Store> Cx<'_, S> {
                 .change(Change::Workspace(workspace)))
             }
         }
+    }
+
+    fn comment(&self, task_id: Id, body: String, attachment: Option<Attachment>) -> Result<Draft> {
+        self.can(Capability::Discuss)?;
+        let mut task = self.task(&task_id)?;
+        limit(
+            task.comment_count < limits::COMMENTS_PER_TASK,
+            "comments on this task",
+        )?;
+        task.comment_count += 1;
+        let comment = Comment {
+            id: self.fresh(self.store.comment(&self.op.op_id)?)?,
+            task_id,
+            author: self.actor().clone(),
+            attachment,
+            body: required("comment", body, limits::TEXT_MAX)?,
+            created_at: self.now(),
+        };
+        let mut draft = Draft::on_task(ActivityKind::CommentAdded, &comment.id, &task);
+        draft.attachment_name = comment.attachment.as_ref().map(|file| file.name.clone());
+        Ok(draft
+            .change(Change::Task(task))
+            .change(Change::Comment(comment)))
     }
 
     // ------------------------------------------------------------ administration
@@ -2126,6 +2143,9 @@ impl<S: Store> Cx<'_, S> {
             }
             Change::Comment(c) => {
                 task_of(&c.task_id)?;
+                if let Some(file) = &c.attachment {
+                    file.validate()?;
+                }
                 required("comment", c.body.clone(), limits::TEXT_MAX)?;
                 check_ids([&c.author], None)?;
                 (&c.id, new!(comment, &c.id, c))

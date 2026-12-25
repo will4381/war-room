@@ -24,7 +24,11 @@ fn main() -> ExitCode {
     let json = cli.global.json
         || matches!(
             cli.command,
-            Some(args::Cmd::Watch(_) | args::Cmd::Inbox { wait: true, .. })
+            Some(
+                args::Cmd::Watch(_)
+                    | args::Cmd::Inbox { wait: true, .. }
+                    | args::Cmd::Agent(args::AgentCmd::Wake(_))
+            )
         );
     match commands::run(cli) {
         Ok(()) => ExitCode::SUCCESS,

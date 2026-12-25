@@ -493,3 +493,342 @@ async fn a_listening_agent_tracks_permissions_until_its_key_is_revoked() {
     .await
     .expect("the listener must exit after revocation");
 }
+
+#[test]
+#[ignore = "needs a local Worker: scripts/test-live.sh"]
+fn communication_attachments_links_and_restore_are_portable() {
+    let owner = Machine::new("Owner");
+    let reader = Machine::new("Reader");
+    owner.ok(&["init"]);
+    let identity = reader.ok(&["init"]);
+    owner.ok(&["workspace", "create", "Transfers", "--as", "Owner"]);
+    let invitation = owner.ok(&["invite", text(&identity, "public_identity")]);
+    reader.ok(&["join", text(&invitation, "invitation"), "--as", "Reader"]);
+    let project = subject(&owner.ok(&["projects", "create", "Product"]));
+    let project_link = owner.ok(&["link", "--project", "Product"]);
+    assert!(text(&project_link, "url").ends_with(&format!("/project/{project}")));
+    owner.ok(&[
+        "create",
+        "Check the proof",
+        "--project",
+        text(&project_link, "url"),
+    ]);
+    let reference = owner.ok(&["link", "1"]);
+    let link = text(&reference, "url");
+    assert!(link.starts_with("warroom://127.0.0.1:") && link.ends_with("/task/1"));
+    assert_eq!(reader.ok(&["task", link])["task"]["project_id"], project);
+    let file = owner.dir.join("Motion proof.bin");
+    let data: Vec<_> = (0..=255u8).cycle().take(1024 * 1024 + 73).collect();
+    fs::write(&file, &data).unwrap();
+    let op = new_id();
+    let command = ["--op-id", &op, "attach", link, file.to_str().unwrap()];
+    let attached = owner.ok(&command);
+    assert_eq!(attached["file_id"], op);
+    assert_eq!(owner.ok(&command)["duplicate"], true);
+    let received = reader.ok(&["task", link]);
+    let comments = received["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["attachment"]["bytes"], data.len());
+    assert_eq!(comments[0]["url"], attached["url"]);
+    // Activity can name a file without fetching its comment or downloading the bytes.
+    let activity = reader.ok(&["activity", "--task", link]);
+    let logged = &activity["activity"][0];
+    assert_eq!(logged["subject_id"], op);
+    assert_eq!(logged["attachment_name"], "Motion proof.bin");
+    assert_eq!(
+        reader.ok(&["link", "1", "--entry", &op])["url"],
+        attached["url"]
+    );
+    let copy = reader.dir.join("copy.bin");
+    let save = [
+        "download",
+        text(&attached, "url"),
+        "--output",
+        copy.to_str().unwrap(),
+    ];
+    reader.ok(&save);
+    assert!(fs::read(&copy).unwrap() == data);
+    fs::write(&copy, b"keep this").unwrap();
+    reader.fails(&save, 5, Some("conflict"));
+    assert_eq!(fs::read(&copy).unwrap(), b"keep this");
+    owner.ok(&["claim", link]);
+    owner.ok(&["submit", link, "First revision"]);
+    let revision = owner.ok(&["link", link, "--revision", "1"]);
+    assert!(text(&revision, "url").ends_with("/task/1/revision/1"));
+    assert_eq!(
+        reader.ok(&["task", text(&revision, "url")])["submissions"][0]["markdown"],
+        "First revision"
+    );
+
+    let backup = owner.dir.join("backup.json");
+    let path = backup.to_str().unwrap();
+    owner.ok(&["workspace", "export", "--output", path]);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+    assert_eq!(doc["format"], 2);
+    assert_eq!(doc["files"][&op].as_array().unwrap().len(), 3);
+    doc["files"][&op][1] = Value::from("AAAA");
+    let bad = owner.dir.join("bad.json");
+    fs::write(&bad, serde_json::to_vec(&doc).unwrap()).unwrap();
+    owner.fails(
+        &["workspace", "restore", bad.to_str().unwrap()],
+        2,
+        Some("invalid"),
+    );
+    assert_eq!(
+        owner.ok(&["workspace", "list"])["workspaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    owner.ok(&["workspace", "restore", path]);
+    owner.fails(&["task", link], 2, None);
+    let restored = owner.dir.join("restored.bin");
+    owner.ok(&["download", &op, "--output", restored.to_str().unwrap()]);
+    assert!(fs::read(&restored).unwrap() == data);
+    let current = owner.ok(&["task", "1"]);
+    assert_ne!(current["url"], link);
+    assert_eq!(current["comments"][0]["attachment"], attached["attachment"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs a local Worker: scripts/test-live.sh"]
+async fn communication_wake_is_direct_and_runs_only_once_per_request() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        time::timeout,
+    };
+    async fn ready(rows: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) {
+        while let Some(line) = rows.next_line().await.unwrap() {
+            let row: Value = serde_json::from_str(&line).unwrap();
+            match row["type"].as_str() {
+                Some("connection") => continue,
+                Some("ready") => return,
+                _ => panic!("unexpected event before ready: {row}"),
+            }
+        }
+        panic!("wake exited before ready");
+    }
+
+    let owner = Machine::new("Owner");
+    owner.ok(&["init"]);
+    owner.ok(&["workspace", "create", "Agents", "--as", "Owner"]);
+    let workspace = owner.ok(&["status"]);
+    let id = text(&workspace["workspace"], "id");
+    owner.ok(&["agent", "create", "writer", "--can", "work,discuss,review"]);
+    owner.ok(&["agent", "create", "editor", "--can", "work,discuss"]);
+    owner.fails(&["agent", "wake", "--dry-run"], 2, None);
+    let script = owner.dir.join("test runner");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 1
+test "$WAR_PROFILE" = writer
+test -n "$WAR_WORKSPACE"
+test -n "$WAR_ENDPOINT"
+printf '%s\n' "$WAR_TASK_ID" "$WAR_SUBJECT_ID" "$WAR_INBOX_KIND" "$1" >> "$HOME/calls"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    owner.ok(&["--profile=person", "init"]);
+    owner.fails(
+        &[
+            "--workspace",
+            id,
+            "--profile=person",
+            "agent",
+            "wake",
+            "--dry-run",
+        ],
+        4,
+        None,
+    );
+    let writer = owner.ok(&["--profile=writer", "status"]);
+    let fingerprint = text(&writer["me"], "identity_id");
+    let args = ["--profile=writer", "--workspace", id, "agent", "wake"];
+    let runner = ["--exec", script.to_str().unwrap()];
+    let dry = [&args[..], &["--dry-run"]].concat();
+    let listen = [
+        &["--workspace", id, "agent", "wake", "--id", fingerprint][..],
+        &runner,
+    ]
+    .concat();
+    let old = subject(&owner.ok(&["create", "Already here", "--assignee", "writer"]));
+    let inspect = || {
+        let out = owner.run(&dry, "");
+        assert!(out.status.success(), "{}", owner.describe(&dry, &out));
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["type"] == "eligible")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(inspect()[0]["item"]["subject_id"], old);
+    assert!(!owner.dir.join("calls").exists());
+    assert!(!owner.dir.join("config/wake").exists());
+
+    let mut child = tokio::process::Command::from(owner.command(&listen))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut rows = BufReader::new(child.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(75), async {
+        ready(&mut rows).await;
+        owner.fails(&listen, 5, None);
+        owner.ok(&["create", "Shared", "--assignee", "Owner"]);
+        owner.ok(&["ask", "2", "Open question?"]);
+        owner.ok(&["ask", "2", "Someone else?", "--to", "editor"]);
+        owner.ok(&["comment", "2", "@writer this is not a trigger"]);
+        let direct =
+            subject(&owner.ok(&["ask", "2", "UNTRUSTED $(touch unsafe)", "--to", "writer"]));
+        let work = subject(&owner.ok(&["create", "UNTRUSTED --flag", "--assignee", "writer"]));
+        let mut completed = vec![];
+        while completed.len() < 2 {
+            let row: Value =
+                serde_json::from_str(&rows.next_line().await.unwrap().unwrap()).unwrap();
+            if row["type"] == "finished" {
+                assert_eq!(row["success"], true);
+                completed.push(text(&row["item"], "subject_id").to_owned());
+            }
+        }
+        assert!(completed.contains(&direct) && completed.contains(&work));
+        let calls = fs::read_to_string(owner.dir.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 8);
+        assert!(!calls.contains("UNTRUSTED"));
+        assert!(
+            calls.contains(id) && calls.contains("question_asked") && calls.contains("assigned")
+        );
+        let listed = inspect();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|row| row["already_started"] == true)
+                .count(),
+            2
+        );
+        child.kill().await.unwrap();
+        let once = [&listen[..], &["--existing", "--once"]].concat();
+        let resumed = tokio::process::Command::from(owner.command(&once))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            resumed.status.success(),
+            "{}",
+            owner.describe(&once, &resumed)
+        );
+        assert!(String::from_utf8(resumed.stdout).unwrap().contains(&old));
+        assert_eq!(
+            fs::read_to_string(owner.dir.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            12
+        );
+        assert!(inspect().iter().all(|row| row["already_started"] == true));
+        let mut waiting = tokio::process::Command::from(owner.command(&listen))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut events = BufReader::new(waiting.stdout.take().unwrap()).lines();
+        ready(&mut events).await;
+        owner.ok(&["agent", "revoke", "writer"]);
+        assert_eq!(waiting.wait().await.unwrap().code(), Some(4));
+    })
+    .await
+    .expect("wake should react to direct inbox events and stop on revocation");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs a local Worker: scripts/test-live.sh"]
+async fn communication_wake_hands_direct_requests_to_each_runner() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    let owner = Machine::new("Owner");
+    owner.ok(&["init"]);
+    owner.ok(&["workspace", "create", "Team", "--as", "Owner"]);
+    owner.ok(&[
+        "agent",
+        "create",
+        "assistant",
+        "--can",
+        "work,discuss,review",
+    ]);
+    let workspace = owner.ok(&["status"]);
+    let id = text(&workspace["workspace"], "id");
+    let agent = |args: &[&str]| owner.ok(&[&["--profile=assistant"][..], args].concat());
+
+    // Only these stubs are on PATH. Never start an installed model or inherit its credentials.
+    let run = async |program: &str, flag: &str, reason: &str| {
+        let path = owner.dir.join(program);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+test "$#" = 2
+test "$WAR_PROFILE" = assistant
+test -n "$WAR_WORKSPACE"
+test -n "$WAR_TASK_ID"
+test -n "$WAR_SUBJECT_ID"
+printf '%s\n' "$1" "$WAR_INBOX_KIND" "$2" > "$HOME/log"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let args = [
+            "--profile=assistant",
+            "--workspace",
+            id,
+            "agent",
+            "wake",
+            program,
+            "--existing",
+            "--once",
+        ];
+        let mut command = owner.command(&args);
+        command.env("PATH", &owner.dir);
+        let out = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("a direct handoff should start exactly one local runner")
+        .unwrap();
+        assert!(out.status.success(), "{}", owner.describe(&args, &out));
+        let log = fs::read_to_string(owner.dir.join("log")).unwrap();
+        assert!(log.starts_with(&format!("{flag}\n{reason}\n")), "{log}");
+        assert!(log.contains(id) && log.contains("war agent guide") && !log.contains("PRIVATE"));
+        fs::remove_file(owner.dir.join("log")).unwrap();
+        fs::remove_file(path).unwrap();
+    };
+
+    owner.ok(&["create", "First"]);
+    owner.ok(&["submit", "1", "PRIVATE result", "--reviewer", "assistant"]);
+    run("codex", "exec", "review_requested").await;
+
+    let question = subject(&agent(&["ask", "1", "PRIVATE question?", "--to", "Owner"]));
+    owner.ok(&["answer", &question, "PRIVATE answer"]);
+    run("claude", "--print", "question_answered").await;
+
+    owner.ok(&["create", "Second"]);
+    agent(&["claim", "2"]);
+    let submission = subject(&agent(&["submit", "2", "Work", "--reviewer", "Owner"]));
+    owner.ok(&[
+        "review",
+        "submit",
+        &format!("{submission}-0"),
+        "--verdict",
+        "changes",
+        "PRIVATE changes",
+    ]);
+    run("gemini", "-p", "review_completed").await;
+}

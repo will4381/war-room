@@ -88,6 +88,7 @@ pub struct Settings {
     asked: Option<SharedString>,
     /// At most one person, agent or invitation shows its management actions.
     managing: Option<SharedString>,
+    choosing_runner: bool,
 }
 
 impl Settings {
@@ -102,6 +103,7 @@ impl Settings {
             form: None,
             asked: None,
             managing: None,
+            choosing_runner: false,
         }
     }
 
@@ -501,10 +503,15 @@ impl Settings {
 
     /// Generate at click time so that two agents on the same machine get different profiles.
     pub fn copy_agent_prompt(session: &Entity<Session>, cx: &mut App) {
-        Self::copy_prompt(session, None, cx)
+        Self::copy_prompt(session, None, None, cx)
     }
 
-    fn copy_prompt(session: &Entity<Session>, existing: Option<&str>, cx: &mut App) {
+    fn copy_prompt(
+        session: &Entity<Session>,
+        existing: Option<&str>,
+        runner: Option<&str>,
+        cx: &mut App,
+    ) {
         let result = {
             let session = session.read(cx);
             let state = session.state();
@@ -517,7 +524,11 @@ impl Settings {
                                 && key.is_active(session.now())
                         }) =>
                     {
-                        AgentPrompt::reconnect(&workspace.id, &endpoint, id)
+                        if let Some(runner) = runner {
+                            AgentPrompt::wake_command(&workspace.id, &endpoint, id, runner)
+                        } else {
+                            AgentPrompt::reconnect(&workspace.id, &endpoint, id)
+                        }
                     }
                     Some(_) => Err("This agent is no longer active.".to_owned()),
                     None => AgentPrompt::new(&workspace.id, &endpoint, None).map(|p| p.text),
@@ -528,7 +539,13 @@ impl Settings {
         let notice = match result {
             Ok(prompt) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(prompt));
-                Notice::info("Prompt copied. Paste it into your agent’s chat.")
+                if runner.is_some() {
+                    Notice::info(
+                        "Command copied. Run it in a trusted repo. Ctrl-C stops listening.",
+                    )
+                } else {
+                    Notice::info("Prompt copied. Paste it into your agent’s chat.")
+                }
             }
             Err(why) => Notice::error(why),
         };
@@ -684,6 +701,7 @@ impl Settings {
             IconButton::new("manage", Icon::MoreHorizontal, format!("Manage {name}"))
                 .plain()
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choosing_runner = false;
                     this.managing = Some(id.clone());
                     this.asked = None;
                     // A previous success message can cover the last row on a short screen.
@@ -877,7 +895,32 @@ impl Settings {
                 let command = Command::RevokeIdentity {
                     identity_id: key.public.id.clone(),
                 };
-                el.child(secondary(agent_access(key, expired), true))
+                if self.choosing_runner && mine && !expired {
+                    return el.child(secondary("Copy wake command", true)).children(
+                        [
+                            ("codex", "Codex"),
+                            ("claude", "Claude"),
+                            ("gemini", "Gemini"),
+                        ]
+                        .into_iter()
+                        .map(|(runner, label)| {
+                            let fingerprint = key.public.id.clone();
+                            Button::new(runner, label)
+                                .quiet()
+                                .text()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    Self::copy_prompt(
+                                        &this.session,
+                                        Some(&fingerprint),
+                                        Some(runner),
+                                        cx,
+                                    );
+                                    this.collapse(window, cx);
+                                }))
+                        }),
+                    );
+                }
+                el.child(secondary(agent_access(key, expired), true).type_label())
                     .when(mine && !expired, |el| {
                         let fingerprint = key.public.id.clone();
                         el.child(
@@ -885,7 +928,17 @@ impl Settings {
                                 .quiet()
                                 .text()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    Self::copy_prompt(&this.session, Some(&fingerprint), cx);
+                                    Self::copy_prompt(&this.session, Some(&fingerprint), None, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("wake", "Auto-wake…")
+                                .quiet()
+                                .text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choosing_runner = true;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
                                 })),
                         )
                     })
@@ -1088,6 +1141,7 @@ fn person(session: &Session, face: Face, name: &str) -> Div {
         .child(
             one_line("name", name.to_owned())
                 .flex_1()
+                .min_w(px(68.))
                 .font_weight(FontWeight::MEDIUM),
         )
 }

@@ -83,6 +83,25 @@ An event carries only the records it changed. If one brings a task that the clie
 being reopened, its submissions, reviews and questions are missing too, and so are their inbox items: `query task`, follow
 `older`, and `State::put` the reply.
 
+## Links and attachments
+
+`warroom://HOST[:PORT]/WORKSPACE/task/NUMBER` identifies a task. Append `/revision/VERSION` or
+`/entry/ID` for a revision or a timeline record. Projects use `/project/ID` in place of
+`/task/NUMBER`. Links contain no credential. Clients resolve them against known memberships.
+Desktop links can prompt for an explicit switch. CLI links must match the selected scope.
+
+1. Send authenticated `stage_file` frames with a unique `request_id`, the future operation ID as
+   `file_id`, a zero-based `index` and standard padded Base64 `data`. Each raw part is 512 KiB,
+   except the last. An empty file has one empty part. A `staged` reply publishes nothing.
+2. Use the same operation ID for `attach_file` with `task_id` and an `attachment` containing
+   `name`, `bytes` and lowercase hex `sha256`. Only the uploader can publish those parts. Both steps
+   require discuss permission. The transaction checks completeness and integrity before exposing
+   the bytes and a `comment_added` event. Its optional `attachment_name` lets Activity identify
+   the file without fetching comment history. Older readers see the fallback comment text.
+3. The comment ID is the file ID. Query `file_part` with `file_id` and `index` on the authenticated
+   socket. Check the returned `attachment` against the comment and verify decoded `data` before use.
+   Files never appear as anonymous URLs or inline bytes in snapshots.
+
 ## Authenticated update feed
 
 Anyone can download the installers from GitHub. Only a signed-in human member can query releases
@@ -211,10 +230,16 @@ rescan before inferring removals if the sequence changed or a deadline passed du
 
 ## Recovery
 
-`export` pages through everything, including bodies. If `seq` changes between pages, start over. Save as
-`WorkspaceExport`. To recover: `create_workspace` with `restore: true` and **`op_id` = your member ID from the export**, so
-your identity resumes its old membership; send `war_protocol::restore_commands(export)`, each with a new op ID; then
-`finish_restore`. Restore is insert-only: identical records are skipped, so a batch can be resent; a different record
+Request `export` with `files: true` and page through records and bodies. If `seq` changes between
+pages, start over. Download immutable attachments after the last page. `WorkspaceExport` uses
+format 1 without attachments and format 2 with a `files` map from comment ID to ordered Base64
+parts. Legacy export requests fail on workspaces with files so backups cannot silently omit them.
+
+Use `war_client::files::Restore::prepare` before creating the destination. It checks each file
+and rejects missing or extra data. Send `create_workspace` with `restore: true` and use your
+old member ID as `op_id`. `Restore::apply` stages each file before its own metadata transaction
+and ends with `finish_restore`. Restore is insert-only. Identical records are skipped, so a batch
+can be resent. A different record
 with an existing ID, or a second submission with the same task and version, is a `conflict`. An existing submission body is
 never replaced. Workspace and invite records and the restoring admin's own member and key are skipped.
 Claims are not restored, since another workspace granted those leases: the work is there, and holders claim it again.

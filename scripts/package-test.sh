@@ -69,6 +69,7 @@ if $mac; then
   plist="$source/Contents/Info.plist"
   plutil -lint -s "$plist"
   [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 0.1.0 ]
+  [ "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$plist")" = warroom ]
   [ -x "$source/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")" ]
   [ -f "$source/Contents/Resources/$(plutil -extract CFBundleIconFile raw "$plist").icns" ]
   [ -f "$source/Contents/Resources/skills/war-room/SKILL.md" ]

@@ -20,6 +20,8 @@ pub const CONTROL_SELECTED: Rgba = hex(0xffffff, 0.17);
 pub const SUCCESS: Rgba = hex(0x22f566, 1.);
 /// Needs a person: blocked, failed, destructive. Also the focus ring.
 pub const ACTION: Rgba = hex(0xf0682a, 1.);
+/// Text links stay distinct from the darker blue working indicator.
+pub const LINK: Rgba = hex(0x79baff, 1.);
 pub const WORKING: Rgba = hex(0x3f8ae6, 1.);
 pub const REVIEW: Rgba = hex(0xe9d73c, 1.);
 
@@ -61,7 +63,7 @@ mod tests {
 
     #[test]
     fn text_and_state_colors_are_readable() {
-        for color in [TEXT, MUTED, FAINT, SUCCESS, ACTION, WORKING, REVIEW] {
+        for color in [TEXT, MUTED, FAINT, SUCCESS, ACTION, LINK, WORKING, REVIEW] {
             for surface in [BG, PANEL] {
                 assert!(
                     contrast(color, surface) >= 4.5,
@@ -70,7 +72,7 @@ mod tests {
                 );
             }
         }
-        for color in [TEXT, MUTED, SUCCESS, ACTION, WORKING, REVIEW] {
+        for color in [TEXT, MUTED, SUCCESS, ACTION, LINK, WORKING, REVIEW] {
             assert!(contrast(color, FRAME) >= 4.5, "{color:?} on a selected row");
         }
         for surface in [BG, PANEL, FRAME] {

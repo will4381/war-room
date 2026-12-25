@@ -43,7 +43,8 @@ Then `use war_ui::*;` for components and `use war_motion::*;` for motion.
 | `CONTROL_SELECTED` | white at 17% | selected page tab or toggled icon button |
 | `SUCCESS` | `#22f566` | done |
 | `ACTION` | `#f0682a` | needs a person: blocked, failed, destructive, focus ring |
-| `WORKING` | `#3f8ae6` | in progress, links |
+| `LINK` | `#79baff` | underlined links and references |
+| `WORKING` | `#3f8ae6` | work in progress |
 | `REVIEW` | `#e9d73c` | waiting for review |
 
 Text stays neutral. Use `ACTION` for failures. Each connected person or agent has a consistent portrait color.
@@ -81,7 +82,7 @@ or selection: it would move its neighbors. Digits differ, too. Right-align numbe
 
 **Reader:** prose is `TEXT`. Code blocks are `.type_code()` on `PANEL`. Inline code keeps the font of its sentence, on
 `FRAME`. Tables are `.type_body()` with a line under each row and measured columns. Quotes are `MUTED` with a 1px
-`FRAME` left border. Links are `WORKING`. Rules are `separator()`.
+`FRAME` left border. Links use `LINK` and an underline. Rules use `separator()`.
 
 ## Icons
 

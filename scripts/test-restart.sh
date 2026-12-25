@@ -14,7 +14,7 @@ usage() { echo "test-restart: $*" >&2; exit 2; }
 [[ -s $bundle && -x $root/infra/node_modules/.bin/alchemy ]] || usage "no Worker build; run scripts/worker.sh build first"
 for tool in curl jq nc pgrep uuidgen; do command -v "$tool" >/dev/null || usage "$tool is not installed"; done
 
-work='' worker='' watcher='' inbox='' port='' step='setup'
+work='' worker='' watcher='' inbox='' wake='' port='' step='setup'
 build=$(cksum <"$bundle")
 
 fail() { echo "test-restart: $*" >&2; exit 1; }
@@ -46,6 +46,8 @@ cleanup() {
   [[ -z $watcher ]] || kill $(tree "$watcher") 2>/dev/null
   # shellcheck disable=SC2046 # a list of process IDs
   [[ -z $inbox ]] || kill $(tree "$inbox") 2>/dev/null
+  # shellcheck disable=SC2046 # a list of process IDs
+  [[ -z $wake ]] || kill $(tree "$wake") 2>/dev/null
   stop_worker
   if ((code > 0 && code < 128)); then
     echo "test-restart: FAILED during: $step" >&2
@@ -121,6 +123,10 @@ delivered() {
   kill -0 "$inbox" 2>/dev/null || fail "the inbox listener ended: $(cat "$work/inbox.err")"
   jq -es "any(.[]; $1)" "$work/inbox" >/dev/null 2>&1
 }
+woken() {
+  kill -0 "$wake" 2>/dev/null || fail "the wake listener ended: $(cat "$work/wake.err")"
+  jq -es "any(.[]; $1)" "$work/wake" >/dev/null 2>&1
+}
 # Everything that was committed so far, as the server tells it.
 record() {
   ok ana task "$long"
@@ -184,6 +190,19 @@ wait_for 20 "the initial inbox" delivered '.type == "ready"'
 jq -es --arg first "$earlier" '[.[] | select(.type == "item").item.task_id] == [$first]' "$work/inbox" >/dev/null ||
   fail "the agent should only see the available assignment"
 
+# The only runner is this local stand-in. Existing assignments are deliberately skipped.
+cat >"$work/runner" <<'SH'
+#!/bin/sh
+set -eu
+test "$#" = 1 && test "$WAR_PROFILE" = helper || exit 1
+printf '%s\n' "$WAR_TASK_ID" >>"$HOME/started"
+SH
+chmod 700 "$work/runner"
+war ana --workspace "$workspace" --profile helper agent wake --exec "$work/runner" >"$work/wake" 2>"$work/wake.err" &
+wake=$!
+disown
+wait_for 20 "the wake listener" woken '.type == "ready"'
+
 step='live events before the restart'
 war ana watch >"$work/events" 2>"$work/watch.err" &
 watcher=$!
@@ -194,6 +213,9 @@ short=$(get .data.subject_id)
 ok ana create "Long lease"
 long=$(get .data.subject_id)
 ok ben comment "$long" "Kept across the restart: 日本語"
+printf 'Binary proof\000with a newline\n' >"$work/proof.bin"
+ok ben attach "$long" "$work/proof.bin"
+file_link=$(get .data.url)
 ok ben claim "$long"
 long_claim=$(get '.data.changes[].task.claim.id')
 ok ben claim "$short" --lease 1m # the shortest lease that the server accepts
@@ -215,17 +237,21 @@ record >"$work/before"
 stop_worker
 wait_for 20 "the watcher to notice" seen '.state == "offline"'
 wait_for 20 "the inbox to notice" delivered '.state == "offline"'
+wait_for 20 "the wake listener to notice" woken '.state == "offline"'
 refused 6 - ana status
 start_worker
 record >"$work/after"
 diff "$work/before" "$work/after" >&2 || fail "the restart changed committed data"
-pass "tasks, comments, people and history are the same after the restart"
+ok ana download "$file_link" --output "$work/received.bin"
+cmp "$work/proof.bin" "$work/received.bin" || fail "the file changed across a restart"
+pass "tasks, attachments, comments, people and history are the same after the restart"
 
 ok ana create "After the restart" --assignee helper
 later=$(get .data.subject_id)
 wait_for 60 "the watcher to catch up" seen ".subject_id == \"$later\""
 wait_for 20 "the inbox to catch up" delivered ".item.task_id == \"$later\""
-pass "the watcher and inbox reconnected by themselves"
+wait_for 20 "one run for the new assignment" woken ".type == \"finished\" and .success and .item.task_id == \"$later\""
+pass "the watcher, inbox and wake listener reconnected by themselves"
 
 refused 4 revoked old status
 ok ben status
@@ -255,4 +281,6 @@ wait_for 20 "the takeover event" \
 jq -es '[.[] | select(.type == "event").seq] as $seq
   | $seq == [range($seq[0]; $seq[0] + ($seq | length))] and all(.[]; .type != "resync")' "$work/events" >/dev/null ||
   fail "the event stream has a gap, a repeat or a resync"
+[[ $(cat "$work/ana/started") == "$later" ]] || fail "wake started extra work"
 pass "one watcher process saw every event once, in order"
+pass "wake started only the direct assignment received after the restart"

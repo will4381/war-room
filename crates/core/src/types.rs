@@ -35,6 +35,9 @@ pub mod limits {
     pub const REVIEWERS_PER_REQUEST: usize = 10;
     pub const QUESTIONS_PER_TASK: u32 = 200;
     pub const COMMENTS_PER_TASK: u32 = 1_000;
+    pub const ATTACHMENT_BYTES: u32 = 16 * 1024 * 1024;
+    pub const WORKSPACE_FILE_BYTES: u32 = 256 * 1024 * 1024;
+    pub const WORKSPACE_FILES: usize = 4096;
     pub const ACKS_PER_COMMAND: usize = 100;
     pub const RESTORE_RECORDS: usize = 500;
 
@@ -688,8 +691,53 @@ pub struct Question {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// A display name. It is never a path or a URL.
+    pub name: String,
+    pub bytes: u32,
+    pub sha256: String,
+}
+
+impl Attachment {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=180).contains(&self.name.len())
+            || self.name.trim() != self.name
+            || matches!(self.name.as_str(), "." | "..")
+            || self.name.contains(|c: char| {
+                c.is_control()
+                    || matches!(c,
+                '/' | '\\' | ':' | '\u{061c}' | '\u{200b}'..='\u{200f}' |
+                '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            })
+        {
+            return Err(DomainError::invalid(
+                "choose a file name of up to 180 bytes without paths or hidden controls",
+            ));
+        }
+        if self.bytes > limits::ATTACHMENT_BYTES {
+            return Err(DomainError::new(
+                ErrorCode::LimitExceeded,
+                "files can be up to 16 MiB",
+            ));
+        }
+        if self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'))
+        {
+            return Err(DomainError::invalid("invalid attachment checksum"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub id: Id,
+    /// The file ID is the comment ID. Only its metadata travels with events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<Attachment>,
     pub task_id: Id,
     pub author: Actor,
     pub body: String,
@@ -912,6 +960,10 @@ pub enum Command {
     WithdrawQuestion {
         question_id: Id,
     },
+    AttachFile {
+        task_id: Id,
+        attachment: Attachment,
+    },
     AddComment {
         task_id: Id,
         body: String,
@@ -1030,6 +1082,9 @@ pub struct Activity {
     pub task_id: Option<Id>,
     /// Short plain-text label such as the task title.
     pub detail: String,
+    /// Snapshots include activity but omit comments. Only file events carry this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_name: Option<String>,
 }
 
 /// One committed command: exactly one sequence number, applied atomically.

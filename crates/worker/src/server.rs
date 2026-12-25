@@ -429,12 +429,14 @@ impl<H: Host, S: Sql> Server<H, S> {
         };
         let (reply_to, cost) = match &message {
             ClientMessage::Command { op_id, .. } => (Some(op_id.clone()), 1.0),
+            ClientMessage::StageFile { request_id, .. } => (Some(request_id.clone()), EXPENSIVE),
             ClientMessage::Query { request_id, query } => {
                 let cost = match query {
                     Query::Inbox { .. }
                     | Query::Status
                     | Query::Tasks(_)
                     | Query::Search { .. }
+                    | Query::FilePart { .. }
                     | Query::Release { .. }
                     | Query::ReleasePart { .. } => EXPENSIVE,
                     _ => 1.0,
@@ -460,6 +462,15 @@ impl<H: Host, S: Sql> Server<H, S> {
         }
 
         let done = match message {
+            ClientMessage::StageFile {
+                request_id,
+                file_id,
+                index,
+                data,
+            } => self
+                .db
+                .stage_file(&access, &file_id, index, data, now)
+                .and_then(|_| self.reply(socket, request_id, QueryResult::Staged)),
             ClientMessage::Command { op_id, command } => {
                 self.command(socket, id, &active, op_id, command, now)
             }

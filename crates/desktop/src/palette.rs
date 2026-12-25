@@ -244,6 +244,17 @@ impl Palette {
         let text = input.read(cx).text().trim().to_owned();
         // A task that is replaced ends without a word.
         self.asking = false;
+        if crate::reader::task_number(&text).is_some()
+            || war_client::Location::parse(&text).is_some()
+        {
+            self.searching = None;
+            self.found = vec![Item::new(format!("Open {text}"), move |_, cx| {
+                crate::reader::activate(&text, cx)
+            })];
+            self.filter(cx);
+            cx.notify();
+            return;
+        }
         self.searching = (text.chars().count() >= SEARCH_MIN_CHARS).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SEARCH_DELAY).await;

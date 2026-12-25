@@ -300,6 +300,141 @@ fn assignment(size: (f32, f32), brief: &str) -> Desk {
 }
 
 #[test]
+fn communication_links_open_tasks_revisions_and_projects() {
+    use war_client::{Destination, Location};
+    let mut desk = assignment(
+        SIZES[0],
+        "See https://github.com/example/studio/pull/27 and #2.",
+    );
+    desk.act(|session, cx| {
+        session.act(
+            Command::CreateTask {
+                title: "Second light".into(),
+                body: "From the second task".into(),
+                project_id: None,
+                priority: Priority::Normal,
+                assignee: None,
+            },
+            None,
+            cx,
+        )
+    });
+    assert!(desk.has("Link", "PR example/studio#27"));
+    desk.keep("communication-links");
+    desk.choose("cmd-k", "Copy task link");
+    let url = desk.clipboard();
+    let location = Location::parse(&url).unwrap();
+    assert_eq!(location.destination, Destination::Task(1));
+    desk.press("#2");
+    assert!(desk.says("From the second task"));
+    desk.keys("cmd-k");
+    desk.paste(url);
+    desk.keys("enter");
+    assert!(desk.has("Link", "#2"));
+    let foreign = Location {
+        authority: "untrusted.invalid".into(),
+        destination: Destination::Task(2),
+        ..location
+    };
+    desk.act(|s, cx| s.open_location(foreign, cx));
+    assert!(desk.act(|s, _| s.notice().is_some_and(|n| n.failed)));
+    assert!(desk.has("Link", "#2"));
+
+    let mut desk = Desk::open(Scene::Reading, SIZES[0]);
+    desk.act(|session, cx| {
+        let state = session.state();
+        let revision = state.submissions.values().find(|s| s.version == 1).unwrap();
+        let n = state.tasks[&revision.task_id].number;
+        session.navigate(Destination::Revision(n, 1), cx);
+    });
+    desk.frames(2);
+    assert!(desk.labels("Button").iter().any(|s| s.starts_with("Back")));
+    desk.choose("cmd-k", "Copy revision link");
+    assert!(matches!(
+        Location::parse(&desk.clipboard()).unwrap().destination,
+        Destination::Revision(_, 1)
+    ));
+    let project = desk.act(|s, _| s.state().projects.values().next().unwrap().id.clone());
+    desk.act(|s, cx| s.navigate(Destination::Project(project.clone()), cx));
+    desk.choose("cmd-k", "Copy project link");
+    assert_eq!(
+        Location::parse(&desk.clipboard()).unwrap().destination,
+        Destination::Project(project)
+    );
+}
+
+#[test]
+fn communication_files_on_the_timeline() {
+    use war_client::{Destination, files::File};
+    let mut desk = assignment(
+        SIZES[0],
+        "Compare [the checklist](https://example.org/checklist) against the new proof.",
+    );
+    let id = desk.act(|s, _| s.state().find_task("1").unwrap().id.clone());
+    let staged = desk.act(|s, _| s.demo().unwrap().clone());
+    let doc = new_id();
+    let image = new_id();
+    let text = File::new(
+        "Pairing notes.md".into(),
+        b"Use the new flow from https://github.com/example/studio/pull/12.".to_vec(),
+    )
+    .unwrap();
+    staged
+        .upload(doc.clone(), id.clone(), Arc::new(text))
+        .unwrap();
+    let png = File::new(
+        "Mark.png".into(),
+        include_bytes!("../../../assets/MenuIcon.png").to_vec(),
+    )
+    .unwrap();
+    staged.upload(image.clone(), id, Arc::new(png)).unwrap();
+    desk.frames(2);
+    for width in [1180, 760] {
+        desk.resize((width as f32, 560.));
+        desk.keep(&format!("communication-files-{width}"));
+        assert!(desk.says("Pairing notes.md") && desk.says("Mark.png"));
+        assert_eq!(
+            desk.labels("Button")
+                .iter()
+                .filter(|s| *s == "Save…")
+                .count(),
+            2
+        );
+    }
+    desk.resize(SIZES[0]);
+    desk.press("Preview");
+    for _ in 0..50 {
+        desk.frames(1);
+        if desk.has("Link", "PR example/studio#12") {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(desk.has("Link", "PR example/studio#12"));
+    desk.keep("communication-preview");
+    desk.press("Hide");
+    desk.press("Preview");
+    for _ in 0..50 {
+        desk.frames(1);
+        if desk.has("Image", "Mark.png") {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(desk.has("Image", "Mark.png"));
+    desk.keep("communication-image");
+    assert!(desk.bounds("preview-image").size.height <= px(24.));
+    desk.act(|s, cx| s.navigate(Destination::Entry(1, image.clone()), cx));
+    desk.choose("cmd-k", "Copy entry link");
+    assert_eq!(
+        war_client::Location::parse(&desk.clipboard())
+            .unwrap()
+            .destination,
+        Destination::Entry(1, image)
+    );
+}
+
+#[test]
 fn only_the_current_view_is_filled_but_document_actions_stay_visible() {
     use gpui::MouseButton::Left;
 
@@ -1031,7 +1166,7 @@ fn project_actions_browse_the_work_without_editing_it() {
     desk.press("Project actions");
     let items = desk.rows();
     assert!(
-        items.ends_with(&["View tasks", "Add task"].map(String::from)),
+        items.ends_with(&["View tasks", "Add task", "Copy project link"].map(String::from)),
         "{items:?}"
     );
     desk.keep("project-options");
@@ -1417,6 +1552,17 @@ fn copy_prompt_and_authorize_the_agents_public_identity() {
     assert!(!reconnect.contains("Relay"));
     desk.press("Copy reconnect prompt");
     assert_eq!(desk.clipboard(), reconnect);
+    desk.press("Auto-wake…");
+    desk.keep("wake-command-760");
+    desk.press("Codex");
+    assert_eq!(
+        desk.clipboard(),
+        format!(
+            "war --workspace=demo-workspace-research --endpoint='wss://demo.invalid' agent wake --id={} codex",
+            agent.public().id
+        )
+    );
+    desk.press("Manage Relay (You)");
     assert_eq!(desk.act(|s, _| s.state().seq), before + 1);
     desk.press("Revoke");
     desk.press("Revoke for good");

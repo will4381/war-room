@@ -1,6 +1,8 @@
 //! Versioned War Room wire protocol: one JSON message per WebSocket text frame
 //! on `/v1/workspaces/{workspace_id}`. See `docs/contract.md`.
 
+pub mod files;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -88,6 +90,13 @@ pub enum ClientMessage {
     },
 
     // Authenticated sessions only.
+    /// Private upload staging. Only the final AttachFile command publishes a timeline entry.
+    StageFile {
+        request_id: Id,
+        file_id: Id,
+        index: u32,
+        data: String,
+    },
     Resync {
         sync: Sync,
     },
@@ -232,6 +241,13 @@ pub enum Query {
     Export {
         #[serde(default)]
         cursor: Option<String>,
+        /// An older exporter would silently lose the bytes of attachment comments.
+        #[serde(default)]
+        files: bool,
+    },
+    FilePart {
+        file_id: Id,
+        index: u32,
     },
     /// Humans only. The latest desktop release for a target such as `macos-aarch64`.
     Release {
@@ -299,6 +315,11 @@ pub enum QueryResult {
         hits: Vec<SearchHit>,
     },
     Export(ExportPage),
+    Staged,
+    FilePart {
+        attachment: war_core::Attachment,
+        data: String,
+    },
     /// `None`: nothing is published for this target.
     Release(Option<Release>),
     /// Standard Base64 with padding.
@@ -447,12 +468,22 @@ pub fn restore_commands(export: WorkspaceExport) -> Result<Vec<Command>> {
             _ => None,
         };
         let size = json_len(&change) + body.as_ref().map_or(0, json_len);
-        if !batch.is_empty() && (batch.len() == PAGE_RECORDS || bytes + size > PAGE_BYTES) {
+        // Each file gets its own transaction so restore never has to stage
+        // a workspace's worth of bytes at once.
+        let file = matches!(&change, Change::Comment(c) if c.attachment.is_some());
+        if !batch.is_empty() && (file || batch.len() == PAGE_RECORDS || bytes + size > PAGE_BYTES) {
             commands.push(Command::Restore {
                 changes: std::mem::take(&mut batch),
                 bodies: std::mem::take(&mut batch_bodies),
             });
             bytes = 0;
+        }
+        if file {
+            commands.push(Command::Restore {
+                changes: vec![change],
+                bodies: vec![],
+            });
+            continue;
         }
         bytes += size;
         batch.push(change);

@@ -1,7 +1,7 @@
 # Restart test
 
-`scripts/test-restart.sh` checks that a workspace, `war watch` and an agent running `war inbox --wait`
-survive a restart of the local Worker. It covers what `scripts/test-live.sh` cannot, because it starts and stops its own Worker.
+`scripts/test-restart.sh` checks that files and the `war watch`, `war inbox --wait` and `war agent wake`
+listeners survive a restart of the local Worker. It covers what `scripts/test-live.sh` cannot, because it starts and stops its own Worker.
 See [acceptance.md](acceptance.md) for the main suite.
 
 ## Running
@@ -33,6 +33,8 @@ Ana's key is the only one in `WAR_WORKSPACE_CREATORS`. Ben is invited.
 | Before the restart | `war watch` receives events live. Ben claims one task for 1 minute and one for the default 30 minutes. Ana gets `already_claimed` |
 | Key replacement | `war identity rotate` works, and a copy of the old key gets `revoked` |
 | Restart | While the Worker is down, commands exit with code 6. Afterwards a task with its comment, the members with their keys, and the history are identical |
+| Attachments | Ben shares a binary file before rotation. After the restart Ana downloads it through the original entry link and compares every byte. |
+| Agent wake | A local stand-in runs once for a direct assignment after the restart. It skips the initial backlog and a human assignment that becomes available later. |
 | Watcher | The same process reconnects and delivers an event that was committed after the restart |
 | Agent inbox | The original listener reconnects, catches up and picks up an expired assignment without a new write. Each item appears once. |
 | Replaced key | The new key signs in as Ben and renews the claim made with the old key. The old key is still refused |
@@ -77,3 +79,5 @@ The complete script passed on December 24, 2026 with the real CLI and the Rust W
 Alchemy on macOS. The creator restriction held, and the replacement key retained its claim
 across a process restart. The old key stayed revoked. The same watcher received every event
 exactly once in order, and after lease expiry the server refused the previous holder's submission.
+The saved link still downloaded the original bytes. The same wake listener reconnected and
+started the test runner exactly once for a new direct assignment.

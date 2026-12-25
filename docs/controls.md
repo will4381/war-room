@@ -90,7 +90,10 @@ It renders headings, bold, italic, strikethrough, inline code, links and referen
 tables, quotes, GitHub alerts, footnotes, rules, and code blocks with highlighting and a Copy button.
 
 - HTML is shown as text. Nothing is fetched: an image becomes a link to its address.
-- Only `http`, `https` and `mailto` links open. Others show their address after the text. Hovering a link shows its address.
+- Blue, underlined links show the full address on hover. Web and email links open externally.
+  War Room links stay in the app. In prose, `#12` points to the local task and `owner/repo#12`
+  points to GitHub. A pull request URL keeps its destination even when the label is shortened.
+  Code spans and code blocks stay literal. Other URL schemes stay inert.
 - Text follows `docs/design.md` with Relative Grotesque at 15px for prose, 14px for tables and 15 to 26px for headings.
   Code blocks use Relative Mono at 13px.
 - Links and Copy buttons are tab stops. Headings, lists, tables, quotes, code and links have accessibility roles.

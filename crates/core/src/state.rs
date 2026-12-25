@@ -100,10 +100,14 @@ pub struct WorkspaceExport {
     pub changes: Vec<Change>,
     pub bodies: Vec<SubmissionBody>,
     pub activity: Vec<Activity>,
+    /// Format 2 only. Standard Base64 chunks in order, by attachment comment ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<Id, Vec<String>>,
 }
 
 impl WorkspaceExport {
     pub const FORMAT: u32 = 1;
+    pub const FILES_FORMAT: u32 = 2;
 }
 
 impl State {

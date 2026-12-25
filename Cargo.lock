@@ -6296,7 +6296,7 @@ dependencies = [
 
 [[package]]
 name = "war-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "clap",
  "futures-util",
@@ -6322,6 +6322,7 @@ dependencies = [
  "base64",
  "futures-util",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -6348,7 +6349,7 @@ dependencies = [
 
 [[package]]
 name = "war-desktop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "accesskit",
  "futures-channel",
@@ -6362,11 +6363,13 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pulldown-cmark",
  "raw-window-handle",
+ "regex",
  "serde",
  "serde_json",
  "syntect",
  "tokio",
  "unicode-segmentation",
+ "url",
  "war-client",
  "war-core",
  "war-identity",
@@ -6415,8 +6418,10 @@ dependencies = [
 name = "war-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
+ "sha2",
  "war-core",
 ]
 

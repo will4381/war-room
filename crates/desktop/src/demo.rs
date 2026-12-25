@@ -176,6 +176,7 @@ pub fn stage(scene: Scene, window: &mut Window, cx: &mut App) {
 pub struct Server(Arc<Mutex<Inner>>);
 
 struct Inner {
+    files: HashMap<Id, Arc<war_client::files::File>>,
     state: Arc<State>,
     bodies: HashMap<Id, String>,
     me: PublicIdentity,
@@ -259,6 +260,7 @@ impl Server {
 
     fn over(lab: Lab, me: &PublicIdentity, presence: Vec<PresenceEntry>) -> Self {
         Self(Arc::new(Mutex::new(Inner {
+            files: HashMap::new(),
             state: Arc::new(lab.state),
             bodies: lab.bodies,
             me: me.clone(),
@@ -325,6 +327,30 @@ impl Server {
             server_time: now(),
             presence: vec![],
         }))
+    }
+
+    pub fn upload(
+        &self,
+        id: Id,
+        task_id: Id,
+        file: Arc<war_client::files::File>,
+    ) -> Result<(), Error> {
+        self.command(
+            id.clone(),
+            Command::AttachFile {
+                task_id,
+                attachment: file.metadata().clone(),
+            },
+        )?;
+        self.lock().files.insert(id, file);
+        Ok(())
+    }
+    pub fn file(&self, id: &str) -> Result<Arc<war_client::files::File>, Error> {
+        self.lock()
+            .files
+            .get(id)
+            .cloned()
+            .ok_or_else(|| DomainError::not_found("file").into())
     }
 
     pub fn command(&self, op_id: Id, command: Command) -> Result<Ack, Error> {

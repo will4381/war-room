@@ -27,6 +27,9 @@ war-identity = { path = "../identity" }
 war-protocol = { path = "../protocol" }
 webpki-roots = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # TLS 1.2 is for the test server, which must be refused.

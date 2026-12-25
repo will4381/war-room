@@ -107,7 +107,7 @@ next message. If it is silent, it is closed at the next event or change of prese
 
 ## Storage
 
-- [`migrations/0001_init.sql`](../migrations/0001_init.sql) is the schema. Each record is stored as `war-core` serializes it. Columns for keys,
+- [The initial schema](../migrations/0001_init.sql) is followed by [attachment storage](../migrations/0002_files.sql). Each record is stored as `war-core` serializes it. Columns for keys,
   constraints and indexes are generated from that.
 - `war-core` decides a command, and one `transactionSync` stores the records, the submission body and the activity row.
   Nothing is awaited in between, and any error rolls all of it back. Answers and events are sent after the commit.
@@ -119,9 +119,24 @@ next message. If it is silent, it is closed at the next event or change of prese
 - A full database answers `limit_exceeded`, and a violated constraint `conflict`. Any other storage error is `internal`,
   with the detail only in the log.
 
-**Migrations** run in a transaction when a workspace is first used after a deployment. Never edit one that was deployed: add
-`migrations/0002_….sql` and list it in `MIGRATIONS` in [`db.rs`](../crates/worker/src/db.rs). Older code refuses a newer database, so
-a deployment with a migration cannot be rolled back to the version before it.
+**Migrations** run in a transaction when a workspace is first used after a deployment. Leave deployed
+migrations intact. Give the next SQL file its own number and list it in `MIGRATIONS` in
+[`db.rs`](../crates/worker/src/db.rs). Older code refuses a newer database, so a deployment with
+a migration cannot be rolled back to the version before it.
+
+### File storage
+
+**Deploy the Worker before distributing file-enabled clients.** Migration 2 adds the
+`file_parts` table and two indexes. The previous Worker refuses a workspace after it migrates.
+There is no public download route. [The transfer protocol](contract.md#links-and-attachments)
+uses the same authenticated socket as task commands.
+
+- Each file can hold 16 MiB. A workspace can hold 4,096 files and 256 MiB of raw bytes.
+  Base64 and SQLite indexes add storage overhead.
+- Unfinished uploads share a separate 64 MiB and 512-part limit per workspace. A staged
+  part expires after one hour. The next staging request removes expired parts.
+- Reads and staging cost 10 request tokens per part. The Worker checks permissions on each
+  request. Publishing verifies one chunk at a time inside the command transaction.
 
 ## Logs
 

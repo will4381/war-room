@@ -10,7 +10,8 @@ pub struct AgentPrompt {
 }
 
 impl AgentPrompt {
-    fn validate(workspace: &str, endpoint: &Endpoint) -> Result<(), String> {
+    /// Check the exact arguments before placing them in a copyable CLI command.
+    pub fn validate(workspace: &str, endpoint: &Endpoint) -> Result<(), String> {
         if !war_core::is_valid_op_id(workspace) {
             return Err("Choose a workspace with a valid ID before copying the prompt.".into());
         }
@@ -22,6 +23,23 @@ impl AgentPrompt {
             return Err("This server name cannot be used in a setup command.".into());
         }
         Ok(())
+    }
+
+    /// A foreground listener must run in a checkout chosen by the operator on
+    /// the agent's own machine. Only the public fingerprint leaves Settings.
+    pub fn wake_command(
+        workspace: &str,
+        endpoint: &Endpoint,
+        id: &str,
+        runner: &str,
+    ) -> Result<String, String> {
+        Self::validate(workspace, endpoint)?;
+        if !war_core::is_fingerprint(id) || !matches!(runner, "codex" | "claude" | "gemini") {
+            return Err("Choose a valid agent and runner.".into());
+        }
+        Ok(format!(
+            "war --workspace={workspace} --endpoint='{endpoint}' agent wake --id={id} {runner}"
+        ))
     }
 
     /// Only the agent's machine knows its profile name. Pin the already approved
@@ -126,6 +144,15 @@ mod tests {
         let endpoint = Endpoint::parse("wss://example.org").unwrap();
         let id = format!("-{}", "a".repeat(42));
         let prompt = AgentPrompt::reconnect(WORKSPACE, &endpoint, &id).unwrap();
+        for runner in ["codex", "claude", "gemini"] {
+            assert_eq!(
+                AgentPrompt::wake_command(WORKSPACE, &endpoint, &id, runner).unwrap(),
+                format!(
+                    "war --workspace={WORKSPACE} --endpoint='wss://example.org' agent wake --id={id} {runner}"
+                )
+            );
+        }
+        assert!(AgentPrompt::wake_command(WORKSPACE, &endpoint, &id, "codex; true").is_err());
         let lines = prompt
             .lines()
             .filter(|line| line.starts_with("war --json"))
@@ -144,6 +171,7 @@ mod tests {
             &format!("{};", "a".repeat(42)),
         ] {
             assert!(AgentPrompt::reconnect(WORKSPACE, &endpoint, bad).is_err());
+            assert!(AgentPrompt::wake_command(WORKSPACE, &endpoint, bad, "codex").is_err());
         }
     }
 

@@ -1,5 +1,7 @@
 //! One task or project in full, and the reading view for its texts.
 
+mod attachments;
+
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
@@ -92,6 +94,7 @@ pub struct Detail {
     loading: Option<Task<()>>,
     shown_at: Option<Instant>,
     reading: Option<Reading>,
+    preview: Option<attachments::Preview>,
     live: HashSet<Id>,
 }
 
@@ -124,6 +127,7 @@ impl Detail {
             loading: None,
             shown_at: None,
             reading: None,
+            preview: None,
             live: HashSet::new(),
         }
     }
@@ -158,12 +162,21 @@ impl Detail {
         }
         (self.subject, self.about, self.arriving) = (subject, about, true);
         (self.reading, self.older) = (None, None);
+        self.preview = None;
         self.entries.clear();
         self.readers.clear();
         self.live.clear();
         self.list.reset(0);
         self.sync(cx);
         self.load(cx);
+    }
+
+    pub fn reveal_link(&mut self, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        self.arrive(cx);
     }
 
     fn arrive(&mut self, cx: &mut Context<Self>) {
@@ -187,7 +200,10 @@ impl Detail {
             .map(|review| &review.submission_id)
             .or(self.about.as_ref());
         let index = self.entries.iter().position(|entry| match entry {
-            Entry::Submission(id) | Entry::Review(id) | Entry::Question(id) => Some(id) == about,
+            Entry::Submission(id)
+            | Entry::Review(id)
+            | Entry::Question(id)
+            | Entry::Comment(id) => Some(id) == about,
             _ => false,
         });
         if let Some(index) = index {
@@ -456,7 +472,11 @@ impl Detail {
         cx.notify();
     }
 
-    fn read(&mut self, id: Id, cx: &mut Context<Self>) {
+    pub fn reading_id(&self) -> Option<&str> {
+        self.reading.as_ref().map(|r| r.id.as_str())
+    }
+
+    pub fn read(&mut self, id: Id, cx: &mut Context<Self>) {
         let state = self.session.read(cx).state();
         if state.submissions.contains_key(&id) {
             self.fetch(id.clone(), cx);
@@ -571,68 +591,74 @@ impl Detail {
             return div().into_any_element();
         };
         let last = index + 1 == self.entries.len();
-        let content =
-            match &entry {
-                Entry::Head => match &self.subject {
-                    Subject::Project(id) => state.projects.get(id).map(|p| self.project_head(p)),
-                    _ => self
-                        .task_id()
-                        .and_then(|id| state.tasks.get(id))
-                        .map(|task| {
-                            div()
-                                .pt(px(16.))
-                                .pb(px(12.))
-                                .child(div().type_display().child(task.title.clone()))
-                        }),
-                },
-                Entry::Brief => self
-                    .task_id()
-                    .map(str::to_owned)
-                    .and_then(|id| Some((self.text(&id, &state)?, id)))
-                    .map(|(reader, id)| div().pb(px(24.)).child(self.preview(reader, id, 0., cx))),
-                Entry::Date(at) => Some(div().py(px(4.)).child(date_line("date", *at))),
-                Entry::Earlier => Some(
-                    div().pb(px(12.)).flex().child(
-                        Button::new("earlier", "Show earlier entries")
-                            .quiet()
-                            .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx))),
-                    ),
-                ),
-                Entry::Submission(id) => state
-                    .submissions
-                    .get(id)
-                    .map(|s| self.submission(s, &state, cx)),
-                Entry::Review(id) => state
-                    .reviews
-                    .get(id)
-                    .map(|r| self.review(r, &state, now, cx)),
-                Entry::Question(id) => state
-                    .questions
-                    .contains_key(id)
-                    .then(|| self.question(id, &state, cx)),
-                Entry::Comment(id) => state.comments.get(id).map(|comment| {
-                    let reader = self.reader(id, &comment.body);
-                    record()
-                        .child(
-                            self.line(color::MUTED, &comment.author, "", &state, cx)
-                                .child(stamp(time::clock(comment.created_at))),
-                        )
-                        .child(self.preview(reader, id.clone(), INDENT, cx))
-                }),
-                Entry::Closing => self
+        let content = match &entry {
+            Entry::Head => match &self.subject {
+                Subject::Project(id) => state.projects.get(id).map(|p| self.project_head(p)),
+                _ => self
                     .task_id()
                     .and_then(|id| state.tasks.get(id))
-                    .map(|t| self.closing(t, &state, cx)),
-                Entry::Heading(title) => Some(
-                    div()
-                        .pt(px(20.))
-                        .pb(px(6.))
-                        .type_label()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color::FAINT)
-                        .child(title.clone()),
+                    .map(|task| {
+                        div()
+                            .pt(px(16.))
+                            .pb(px(12.))
+                            .child(div().type_display().child(task.title.clone()))
+                    }),
+            },
+            Entry::Brief => self
+                .task_id()
+                .map(str::to_owned)
+                .and_then(|id| Some((self.text(&id, &state)?, id)))
+                .map(|(reader, id)| div().pb(px(24.)).child(self.preview(reader, id, 0., cx))),
+            Entry::Date(at) => Some(div().py(px(4.)).child(date_line("date", *at))),
+            Entry::Earlier => Some(
+                div().pb(px(12.)).flex().child(
+                    Button::new("earlier", "Show earlier entries")
+                        .quiet()
+                        .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx))),
                 ),
-                Entry::Work(id) => state.tasks.get(id).map(|task| {
+            ),
+            Entry::Submission(id) => state
+                .submissions
+                .get(id)
+                .map(|s| self.submission(s, &state, cx)),
+            Entry::Review(id) => state
+                .reviews
+                .get(id)
+                .map(|r| self.review(r, &state, now, cx)),
+            Entry::Question(id) => state
+                .questions
+                .contains_key(id)
+                .then(|| self.question(id, &state, cx)),
+            Entry::Comment(id) => state.comments.get(id).map(|comment| {
+                if let Some(file) = &comment.attachment {
+                    let head = self
+                        .line(color::MUTED, &comment.author, "attached a file", &state, cx)
+                        .child(self.link_time(time::clock(comment.created_at), id, &state, cx));
+                    return record().child(head).child(self.attachment(id, file, cx));
+                }
+                let reader = self.reader(id, &comment.body);
+                record()
+                    .child(
+                        self.line(color::MUTED, &comment.author, "", &state, cx)
+                            .child(self.link_time(time::clock(comment.created_at), id, &state, cx)),
+                    )
+                    .child(self.preview(reader, id.clone(), INDENT, cx))
+            }),
+            Entry::Closing => self
+                .task_id()
+                .and_then(|id| state.tasks.get(id))
+                .map(|t| self.closing(t, &state, cx)),
+            Entry::Heading(title) => Some(
+                div()
+                    .pt(px(20.))
+                    .pb(px(6.))
+                    .type_label()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color::FAINT)
+                    .child(title.clone()),
+            ),
+            Entry::Work(id) => {
+                state.tasks.get(id).map(|task| {
                     let id = id.clone();
                     let scene = Scene {
                         session: self.session.read(cx),
@@ -653,8 +679,9 @@ impl Detail {
                                 .update(cx, |_, cx| cx.emit(SessionEvent::Show(id)));
                         },
                     )))
-                }),
-            };
+                })
+            }
+        };
         let subject = match &entry {
             Entry::Submission(id)
             | Entry::Review(id)
@@ -706,7 +733,7 @@ impl Detail {
         let latest = self.latest(state).as_ref() == Some(&id);
         let phrase = format!("submitted revision {}", submission.version);
         let head = self.line(color::MUTED, &submission.author, &phrase, state, cx);
-        let head = head.child(stamp(time::clock(submission.created_at)));
+        let head = head.child(self.link_time(time::clock(submission.created_at), &id, state, cx));
         let text = match self.bodies.get(&id) {
             Some(Body::Ready(reader)) if latest => {
                 let reader = reader.clone();
@@ -754,7 +781,7 @@ impl Detail {
         if let Some(outcome) = &review.outcome {
             let phrase = format!("{} revision {revision}", verdict_phrase(review));
             let head = self.line(verdict_tint(review), &outcome.reviewer, &phrase, state, cx);
-            let head = head.child(stamp(time::clock(outcome.at)));
+            let head = head.child(self.link_time(time::clock(outcome.at), &review.id, state, cx));
             let reader = self.reader(&review.id, &outcome.body);
             let text =
                 (!reader.is_empty()).then(|| self.preview(reader, review.id.clone(), INDENT, cx));
@@ -784,7 +811,7 @@ impl Detail {
             div()
                 .pl(px(INDENT))
                 .text_color(color::MUTED)
-                .child(review.instructions.clone())
+                .child(Reader::parse(&review.instructions).render())
         });
         record()
             .child(
@@ -795,7 +822,7 @@ impl Detail {
                     .gap(px(10.))
                     .child(face.draw(session, SMALL))
                     .child(one_line("words", words).flex_1().text_color(color::MUTED))
-                    .child(stamp(time::clock(review.created_at))),
+                    .child(self.link_time(time::clock(review.created_at), &review.id, state, cx)),
             )
             .children(text)
     }
@@ -816,7 +843,7 @@ impl Detail {
         };
         let head = self
             .line(color::MUTED, &question.asker, &phrase, state, cx)
-            .child(stamp(time::clock(question.created_at)));
+            .child(self.link_time(time::clock(question.created_at), id, state, cx));
         let reader = self.reader(id, &question.body);
         let body = self.preview(reader, id.to_owned(), INDENT, cx);
         let answer = question.answer.as_ref().map(|answer| {
@@ -832,7 +859,7 @@ impl Detail {
                 .pt(px(12.))
                 .child(
                     self.line(color::MUTED, &answer.by, "answered", state, cx)
-                        .child(stamp(at)),
+                        .child(self.link_time(at, id, state, cx)),
                 )
                 .child(div().pl(px(INDENT)).type_prose().child(reader.render()))
         });
@@ -877,6 +904,39 @@ impl Detail {
                 div().pl(px(INDENT)).type_prose().child(reader.render())
             });
         record().child(head).children(note)
+    }
+
+    /// A timestamp doubles as the permalink for this part of the conversation.
+    fn link_time(&self, time: String, id: &str, state: &State, cx: &App) -> AnyElement {
+        use war_client::Destination;
+        let Some(task) = self.task_id().and_then(|t| state.tasks.get(t)) else {
+            return stamp(time).into_any_element();
+        };
+        let (destination, action) = if let Some(revision) = state.submissions.get(id) {
+            (
+                Destination::Revision(task.number, revision.version),
+                "Copy revision link",
+            )
+        } else {
+            (
+                Destination::Entry(task.number, id.into()),
+                "Copy entry link",
+            )
+        };
+        let Some(link) = self.session.read(cx).location(destination) else {
+            return stamp(time).into_any_element();
+        };
+        stamp(time.clone())
+            .id("copy-time")
+            .role(Role::Button)
+            .aria_label(format!("{action} · {time}"))
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|s| s.text_color(color::LINK).underline())
+            .focus_visible(|s| s.text_color(color::LINK).underline())
+            .tooltip(war_ui::tooltip(action))
+            .on_click(move |_, _, cx| copy_link(&link, cx))
+            .into_any_element()
     }
 
     /// The first line of an entry: who did what, in `tint`. A `stamp` goes at its end.
@@ -1172,6 +1232,13 @@ fn dated(mut history: Vec<(Millis, u8, Entry)>) -> Vec<Entry> {
     entries
 }
 
+pub(crate) fn copy_link(link: &war_client::Location, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(link.to_string()));
+    Session::global(cx).update(cx, |s, cx| {
+        s.set_notice(Some(Notice::info("Link copied.")), cx)
+    });
+}
+
 /// The time at the end of a line.
 fn stamp(time: String) -> Div {
     div()
@@ -1220,9 +1287,20 @@ impl Render for Detail {
                 .into_any_element()
         };
         div()
+            .id("file-target")
             .size_full()
             .flex()
             .flex_col()
+            .when_some(self.task_id().map(str::to_owned), |el, task| {
+                el.drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(color::FRAME))
+                    .on_drop(
+                        cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                            this.session.update(cx, |session, cx| {
+                                session.dropped_files(task.clone(), paths, window, cx)
+                            });
+                        }),
+                    )
+            })
             .child(self.bar(margin, window, cx))
             .child(div().flex_1().min_h_0().child(content))
     }

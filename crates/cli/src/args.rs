@@ -104,8 +104,21 @@ pub enum Cmd {
     Tasks(Tasks),
     /// Show everything about one task, with the submissions that matter now
     Task {
-        /// Task number or ID
+        /// Task number, ID or War Room link
         task: String,
+    },
+    /// Copyable link to a task, revision, timeline entry or project
+    Link {
+        /// Task number or ID, or the project name or ID with --project
+        target: String,
+        #[arg(long, conflicts_with_all = ["revision", "entry"])]
+        project: bool,
+        /// Revision number on this task
+        #[arg(long, conflicts_with = "entry")]
+        revision: Option<u32>,
+        /// Question, comment, attachment, review or submission ID on this task
+        #[arg(long)]
+        entry: Option<String>,
     },
     /// Show or save one submission revision
     Submission {
@@ -146,6 +159,21 @@ pub enum Cmd {
     Withdraw {
         /// Question ID
         question: String,
+    },
+    /// Share one file with the workspace on this task (up to 16 MiB)
+    Attach {
+        /// Task number, ID or task link
+        task: String,
+        /// A regular file on this computer
+        file: PathBuf,
+    },
+    /// Download a verified attachment to a new file
+    Download {
+        /// Attachment ID or its War Room entry link
+        file: String,
+        /// Destination path, never overwritten
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
     },
     /// Comment on a task
     Comment {
@@ -462,8 +490,42 @@ pub enum CapabilityArg {
     Discuss,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Runner {
+    Codex,
+    Claude,
+    Gemini,
+}
+
+#[derive(Args)]
+pub struct Wake {
+    /// Find this delegated key locally instead of specifying --profile (requires --endpoint)
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub id: Option<String>,
+    /// Start this local runner in the current directory. Its normal permissions apply
+    #[arg(value_enum, required_unless_present_any = ["exec", "dry_run"], conflicts_with = "exec")]
+    pub runner: Option<Runner>,
+    /// Absolute path to a trusted local runner. Receives one prompt argument, without a shell
+    #[arg(long, value_name = "PATH")]
+    pub exec: Option<PathBuf>,
+    /// Also process pending direct requests from before startup
+    #[arg(long)]
+    pub existing: bool,
+    /// Exit when the first run finishes
+    #[arg(long, conflicts_with = "dry_run")]
+    pub once: bool,
+    /// List current direct requests and exit without starting a process or recording them
+    #[arg(long, conflicts_with = "existing")]
+    pub dry_run: bool,
+}
+
 #[derive(Subcommand)]
 pub enum AgentCmd {
+    /// Listen for direct work and run one local agent at a time until Ctrl-C (JSON lines)
+    #[command(
+        after_help = "Requires --workspace ID and an explicit --profile NAME or --id FINGERPRINT with --endpoint. Start in a trusted checkout. Each run can use model credits. Only new direct requests run unless --existing is set."
+    )]
+    Wake(Wake),
     /// Print instructions to paste into an agent. Does not create keys or grant access
     Prompt {
         /// Agent's own profile, independent of your --profile [default: a fresh name]

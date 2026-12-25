@@ -3,6 +3,7 @@
 //!
 //! Sockets, signing and the Keychain never run on the UI thread. This entity only awaits their answers.
 
+mod files;
 #[cfg(all(test, feature = "live-test"))]
 mod live_test;
 #[cfg(all(test, feature = "demo"))]
@@ -321,6 +322,7 @@ pub struct Session {
     pub prefs: Prefs,
 
     phase: Phase,
+    destination: Option<war_client::Destination>,
     /// Counts workspaces opened since the start, so that views know when to begin again.
     epoch: usize,
     link: Option<Link>,
@@ -371,6 +373,7 @@ impl Session {
             waiting: Arc::new(Mutex::new(waiting)),
             prefs: Prefs::default(),
             phase: Phase::Starting,
+            destination: None,
             epoch: 0,
             link: None,
             status: Status::Connecting { error: None },
@@ -440,6 +443,90 @@ impl Session {
     pub fn endpoint(&self) -> Option<&Endpoint> {
         self.endpoint.as_ref()
     }
+    pub fn location(&self, destination: war_client::Destination) -> Option<war_client::Location> {
+        let active = self.profile.as_ref();
+        let endpoint = self.endpoint.clone().or_else(|| {
+            #[cfg(feature = "demo")]
+            if self.demo().is_some() {
+                return Endpoint::parse("wss://demo.invalid").ok();
+            }
+            self.config.endpoint(Some(active?)).ok()
+        })?;
+        let state = self.state();
+        let workspace = state
+            .workspace
+            .as_ref()
+            .map(|w| &w.id)
+            .or_else(|| active.map(|p| &p.workspace_id))?;
+        Some(war_client::Location::new(&endpoint, workspace, destination))
+    }
+
+    pub fn take_destination(&mut self) -> Option<war_client::Destination> {
+        self.destination.take()
+    }
+
+    pub fn navigate(&mut self, destination: war_client::Destination, cx: &mut Context<Self>) {
+        if Arc::strong_count(&self.editing) > 1 {
+            return self.set_notice(
+                Some(Notice::info("Finish editing before opening a link.")),
+                cx,
+            );
+        }
+        self.destination = Some(destination);
+        cx.notify();
+    }
+
+    /// External links can only address an existing membership. A different workspace
+    /// always requires a click, and the link can never supply a key or a new server.
+    pub fn open_location(&mut self, link: war_client::Location, cx: &mut Context<Self>) {
+        if self.location(link.destination.clone()).as_ref() == Some(&link) {
+            return self.navigate(link.destination, cx);
+        }
+        let saved = self.profiles().iter().find(|p| {
+            self.profile
+                .as_ref()
+                .is_some_and(|current| current.identity == p.identity)
+                && self
+                    .config
+                    .endpoint(Some(p))
+                    .is_ok_and(|e| link.matches(&e, &p.workspace_id))
+        });
+        let Some(profile) = saved.cloned() else {
+            return self.set_notice(
+                Some(Notice::error(
+                    "This link is for a workspace you haven’t opened with this identity.",
+                )),
+                cx,
+            );
+        };
+        let notice = Notice::info(format!("Open this link in {}?", profile.name)).action(
+            "Open",
+            move |session, cx| {
+                if Arc::strong_count(&session.editing) > 1 {
+                    return session.set_notice(
+                        Some(Notice::info("Finish editing before switching workspaces.")),
+                        cx,
+                    );
+                }
+                if session.profiles().contains(&profile)
+                    && session
+                        .config
+                        .endpoint(Some(&profile))
+                        .is_ok_and(|e| link.matches(&e, &profile.workspace_id))
+                {
+                    session.open(profile.clone(), cx);
+                    session.navigate(link.destination.clone(), cx);
+                } else {
+                    session.set_notice(
+                        Some(Notice::error("That workspace is no longer available.")),
+                        cx,
+                    );
+                }
+            },
+        );
+        self.set_notice(Some(notice), cx);
+    }
+
     pub fn identity(&self) -> Option<&Arc<PrivateIdentity>> {
         self.identity.as_ref()
     }
@@ -973,6 +1060,7 @@ impl Session {
     }
 
     fn close(&mut self) {
+        self.destination = None;
         (self.opening, self.pump, self.expiry) = (None, None, None);
         // Dropping the last handle closes the socket.
         self.link = None;

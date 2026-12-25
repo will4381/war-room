@@ -259,6 +259,22 @@ pub fn task(d: &TaskDetail, bodies: &BTreeMap<Id, String>, people: &People, now:
         }
     }
     for c in &d.comments {
+        if let Some(file) = &c.attachment {
+            section(
+                format!(
+                    "file by {}, {}",
+                    people.actor(&c.author),
+                    when(c.created_at, now)
+                ),
+                &format!(
+                    "{} ({} bytes)\nwar download {} --output PATH",
+                    line(&file.name),
+                    file.bytes,
+                    c.id
+                ),
+            );
+            continue;
+        }
         section(
             format!(
                 "comment by {}, {}",
@@ -351,8 +367,15 @@ pub fn activity(rows: &[Activity], people: &People, now: Millis) -> String {
                 a.seq.to_string(),
                 when(a.at, now),
                 people.actor(&a.actor),
-                word(a.kind),
-                snippet(&a.detail, 80),
+                if a.attachment_name.is_some() {
+                    "attached".into()
+                } else {
+                    word(a.kind)
+                },
+                match &a.attachment_name {
+                    Some(name) => snippet(&format!("{name} · {}", a.detail), 80),
+                    None => snippet(&a.detail, 80),
+                },
             ]
         })
         .collect();

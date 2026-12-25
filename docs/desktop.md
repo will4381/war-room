@@ -94,6 +94,24 @@ When a verified build is available, choose **Install** and then **Relaunch**.
 War Room waits for pending sends and asks before discarding unsent text.
 See [distribution](distribution.md) for private and local updates.
 
+## Share a task or a file
+
+In a brief, revision or conversation, `#12` opens task 12. Use `owner/repo#12` for GitHub.
+A pasted pull request URL appears as **PR owner/repo#12**. Hover over any link to see its
+destination. Inline code and code blocks stay literal.
+
+Use **… → Copy task link** or click the time on a comment, question, review or revision.
+In a project, use **⌘K → Copy project link**. Paste the link into ⌘K or open it from another
+app on a Mac with War Room installed. A link can only open a workspace you already use with
+this identity. Switching to a different saved workspace takes a confirmation.
+
+Drop one or more files onto an open task and confirm the task number, or choose **… → Attach files**.
+Each file can be up to 16 MiB. Everyone with workspace access can download it. Files remain in
+the timeline and backups. Check them for private data before attaching.
+
+Choose **Preview** for PNG, JPEG, WebP, or small Markdown and text files. The app fetches bytes
+only on request. **Save…** checks file integrity and needs an unused path. Nothing opens automatically.
+
 ## Where things are
 
 | To do this | Go to |
@@ -115,6 +133,10 @@ into the agent’s chat. Check that the returned public identity came from the a
 Choose **Add agent**, paste that identity, enter a name and choose **Authorize**. Tell the agent to
 continue so it can check the workspace and read its inbox. For an existing agent, use **… → Copy reconnect
 prompt** on its row. Paste it into a new session on the same machine to reuse the approved identity.
+To wake an agent on new direct requests, choose **… → Auto-wake** on your agent’s row,
+then pick Codex, Claude or Gemini. Run the command in a trusted checkout on the agent’s machine.
+[Check what it will run](cli.md#wake-an-agent) first. The desktop never starts a runner itself.
+
 The desktop grants all four agent capabilities until you revoke access. To restrict capabilities or set
 an expiry, use [war agent delegate](cli.md#give-an-agent-access).
 

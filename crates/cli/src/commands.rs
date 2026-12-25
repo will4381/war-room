@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use war_client::{Ack, Endpoint, Mode, Start, Status, Update, doctor, new_id};
+use war_client::{Ack, Destination, Endpoint, Mode, Start, Status, Update, doctor, new_id};
 use war_core::*;
 use war_identity::{
     PrivateIdentity, ProfileName, decode_identity, decode_invitation, encode_identity,
@@ -17,6 +17,7 @@ use war_identity::{
 use war_protocol::{Query, QueryResult};
 
 mod inbox;
+mod wake;
 
 /// Far above any real workspace, and still a limit.
 const EXPORT_MAX: usize = 1 << 30;
@@ -50,7 +51,10 @@ pub fn run(cli: Cli) -> Result<()> {
                             count,
                             limit,
                             ..
-                        } => inbox::wait(&ctx, all, limit, count).await,
+                        } => inbox::wait(&ctx, all, limit, count, None).await,
+                        Cmd::Agent(AgentCmd::Wake(args)) => {
+                            inbox::wait(&ctx, false, None, None, Some(args)).await
+                        }
                         command => dispatch(&ctx, command).await?.print(json),
                     }
                 });
@@ -234,6 +238,35 @@ async fn work(ctx: &Ctx, command: Cmd) -> Result<Out> {
             )
             .await;
         }
+        Cmd::Attach { task, file } => {
+            let upload = war_client::files::File::read(&file)?;
+            let s = ctx.session().await?;
+            let detail = s.task(&task).await?;
+            let id = ctx.op_id();
+            let ack = s
+                .client
+                .attach_with_id(&id, &detail.task.id, &upload)
+                .await
+                .map_err(|e| Error {
+                    op_id: Some(id.clone()),
+                    ..e.into()
+                })?;
+            let mut out = changed(&s, &id, &ack);
+            let url = s
+                .place
+                .link(Destination::Entry(detail.task.number, id.clone()));
+            out.human = format!(
+                "Attached {} to #{}\n  id {}\n  {}\n",
+                line(&upload.metadata().name),
+                detail.task.number,
+                id,
+                url
+            );
+            out.data["url"] = json!(url);
+            out.data["file_id"] = json!(id);
+            out.data["attachment"] = json!(upload.metadata());
+            return Ok(out);
+        }
         Cmd::Comment { task, body } => {
             let body = body.read(limits::TEXT_MAX)?;
             let s = ctx.session().await?;
@@ -311,8 +344,70 @@ async fn work(ctx: &Ctx, command: Cmd) -> Result<Out> {
                 archived: Some(!undo),
             },
         },
+        Cmd::Download { file, output } => {
+            let id = match s.place.destination(&file)? {
+                Some(Destination::Entry(n, id)) => {
+                    let detail = s.whole_task(&format!("#{n}")).await?;
+                    if !detail
+                        .comments
+                        .iter()
+                        .any(|c| c.id == id && c.attachment.is_some())
+                    {
+                        return Err(Error::usage("this entry does not contain an attachment"));
+                    }
+                    id
+                }
+                None => file,
+                _ => return Err(Error::usage("expected an attachment ID or an entry link")),
+            };
+            let download = s.client.file(&id).await?;
+            download.save(&output)?;
+            return Ok(Out::new(
+                json!({"file_id":id,"output":output,"attachment":download.metadata()}),
+                format!(
+                    "Saved {} bytes to {}\n",
+                    download.metadata().bytes,
+                    output.display()
+                ),
+            ));
+        }
         Cmd::Tasks(args) => return tasks(&s, args).await,
         Cmd::Task { task } => return show_task(&s, &task).await,
+        Cmd::Link {
+            target,
+            project,
+            revision,
+            entry,
+        } => {
+            let destination = if project {
+                Destination::Project(s.project_id(&target).await?)
+            } else {
+                let original = s.place.destination(&target)?;
+                let needs_history = revision.is_some()
+                    || entry.is_some()
+                    || matches!(
+                        original,
+                        Some(Destination::Revision(..) | Destination::Entry(..))
+                    );
+                let detail = if needs_history {
+                    s.whole_task(&target).await?
+                } else {
+                    s.task(&target).await?
+                };
+                let number = detail.task.number;
+                let destination = if let Some(version) = revision {
+                    Destination::Revision(number, version)
+                } else if let Some(id) = entry {
+                    Destination::Entry(number, id)
+                } else {
+                    original.unwrap_or(Destination::Task(number))
+                };
+                linked_revision(&detail, &destination)?;
+                destination
+            };
+            let url = s.place.link(destination);
+            return Ok(Out::new(json!({"url":url}), format!("{url}\n")));
+        }
         Cmd::Submission { submission, output } => {
             return submission_body(&s, submission, output.as_deref()).await;
         }
@@ -541,9 +636,42 @@ async fn body_of(s: &Session, submission_id: Id) -> Result<(Submission, String)>
     }
 }
 
-/// Includes the text of the latest revision and of every revision that still waits for a review.
+/// Validate the requested anchor, and make its submission readable even if it is old.
+fn linked_revision(detail: &TaskDetail, dest: &Destination) -> Result<Option<Id>> {
+    match dest {
+        Destination::Revision(_, v) => detail
+            .submissions
+            .iter()
+            .find(|s| s.version == *v)
+            .map(|s| Some(s.id.clone()))
+            .ok_or_else(|| Error::usage("no such revision on this task")),
+        Destination::Entry(_, id) => {
+            if detail.submissions.iter().any(|s| s.id == *id) {
+                return Ok(Some(id.clone()));
+            }
+            if let Some(review) = detail.reviews.iter().find(|r| r.id == *id) {
+                return Ok(Some(review.submission_id.clone()));
+            }
+            if detail.comments.iter().any(|c| c.id == *id)
+                || detail.questions.iter().any(|q| q.id == *id)
+            {
+                Ok(None)
+            } else {
+                Err(Error::usage("no such entry on this task"))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Include the latest revision, pending reviews and the specific revision requested by a link.
 async fn show_task(s: &Session, reference: &str) -> Result<Out> {
     let detail = s.whole_task(reference).await?;
+    let destination = s
+        .place
+        .destination(reference)?
+        .unwrap_or(Destination::Task(detail.task.number));
+    let linked = linked_revision(&detail, &destination)?;
     let latest = detail
         .submissions
         .iter()
@@ -555,14 +683,26 @@ async fn show_task(s: &Session, reference: &str) -> Result<Out> {
         .filter(|r| r.status == ReviewStatus::Pending)
         .map(|r| r.submission_id.clone());
     let mut bodies = BTreeMap::new();
-    for id in latest.into_iter().chain(pending) {
+    for id in latest.into_iter().chain(pending).chain(linked) {
         if let Entry::Vacant(slot) = bodies.entry(id.clone()) {
             slot.insert(body_of(s, id).await?.1);
         }
     }
     let human = render::task(&detail, &bodies, &s.people, s.now());
     let mut data = present(s, &detail);
+    let number = detail.task.number;
+    data["url"] = json!(s.place.link(destination));
+    for collection in ["reviews", "comments", "questions"] {
+        for item in data[collection].as_array_mut().into_iter().flatten() {
+            if let Some(id) = item["id"].as_str() {
+                item["url"] = json!(s.place.link(Destination::Entry(number, id.to_owned())));
+            }
+        }
+    }
     for submission in data["submissions"].as_array_mut().into_iter().flatten() {
+        if let Some(version) = submission["version"].as_u64() {
+            submission["url"] = json!(s.place.link(Destination::Revision(number, version as u32)));
+        }
         if let Some(markdown) = submission["id"].as_str().and_then(|id| bodies.get(id)) {
             submission["markdown"] = json!(markdown);
         }
@@ -1136,7 +1276,10 @@ async fn restore(ctx: &Ctx, file: &Path, who: Option<&str>, device: String) -> R
     }
     let export: WorkspaceExport = serde_json::from_str(&input::read(file, EXPORT_MAX)?)
         .map_err(|e| Error::usage(format!("this is not a workspace export: {e}")))?;
-    if export.format != WorkspaceExport::FORMAT {
+    if !matches!(
+        export.format,
+        WorkspaceExport::FORMAT | WorkspaceExport::FILES_FORMAT
+    ) {
         return Err(Error::usage(format!(
             "export format {} is not supported; run `war update`",
             export.format
@@ -1184,6 +1327,7 @@ async fn restore(ctx: &Ctx, file: &Path, who: Option<&str>, device: String) -> R
         identity: identity.clone(),
         endpoint: ctx.endpoint(None)?,
     };
+    let restore = war_client::files::Restore::prepare(export)?;
     let mut out = enter(ctx, place, start, &base, ErrorCode::WorkspaceExists).await?;
 
     let place = Place {
@@ -1199,17 +1343,11 @@ async fn restore(ctx: &Ctx, file: &Path, who: Option<&str>, device: String) -> R
             Mode::Once,
         )
         .await?;
-    let commands = war_protocol::restore_commands(export)?;
-    let count = commands.len();
-    for (n, command) in commands.into_iter().enumerate() {
-        // Dropping the step's own ID: the caller repeats the whole command with the base ID.
-        let sent = client.command_with_id(format!("{base}-{n}"), command).await;
-        sent.map_err(|e| Error {
-            op_id: Some(base.clone()),
-            retryable: true,
-            ..e.into()
-        })?;
-    }
+    let count = restore.apply(&client, &base).await.map_err(|e| Error {
+        op_id: Some(base.clone()),
+        retryable: true,
+        ..e.into()
+    })?;
     out.data["restored_batches"] = json!(count);
     out.data["workspace"]["restoring"] = json!(false);
     out.human += "The export was restored. Invite people again with their identities if they were not in it.\n";
@@ -1399,7 +1537,7 @@ fn me(s: &Session) -> Value {
 
 /// The local profile can differ from the display name. Never sign a request
 /// until both the local key kind and the approved public fingerprint match.
-async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
+fn agent_key(ctx: &Ctx, id: &str) -> Result<(Place, PrivateIdentity)> {
     if !is_fingerprint(id) {
         return Err(Error::usage("expected the agent's full fingerprint"));
     }
@@ -1433,30 +1571,7 @@ async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
             endpoint,
             identity: profile,
         };
-        let client = ctx
-            .connect(&place, key, Start::Authenticate, Mode::Once)
-            .await?;
-        let s = Session::new(client, place).await?;
-        if s.welcome.identity.kind != ActorKind::Agent
-            || s.welcome.identity.public.id != id
-            || s.welcome.workspace.id != workspace
-        {
-            return Err(Error::new(
-                Code::Denied,
-                "this connection is not the requested agent",
-            ));
-        }
-        let mut out = inbox::show(&s, false, None, None).await?;
-        out.data["me"] = me(&s);
-        out.data["profile"] = json!(s.place.identity.as_str());
-        out.data["workspace"] = json!(s.welcome.workspace);
-        out.human = format!(
-            "Connected as {} in {}.\n{}",
-            s.place.identity,
-            line(&s.welcome.workspace.name),
-            out.human
-        );
-        return Ok(out);
+        return Ok((place, key));
     }
     Err(Error::new(
         Code::NotConfigured,
@@ -1464,8 +1579,37 @@ async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
     ))
 }
 
+async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
+    let (place, key) = agent_key(ctx, id)?;
+    let client = ctx
+        .connect(&place, key, Start::Authenticate, Mode::Once)
+        .await?;
+    let s = Session::new(client, place).await?;
+    if s.welcome.identity.kind != ActorKind::Agent
+        || s.welcome.identity.public.id != id
+        || s.welcome.workspace.id != s.place.workspace_id
+    {
+        return Err(Error::new(
+            Code::Denied,
+            "this connection is not the requested agent",
+        ));
+    }
+    let mut out = inbox::show(&s, false, None, None).await?;
+    out.data["me"] = me(&s);
+    out.data["profile"] = json!(s.place.identity.as_str());
+    out.data["workspace"] = json!(s.welcome.workspace);
+    out.human = format!(
+        "Connected as {} in {}.\n{}",
+        s.place.identity,
+        line(&s.welcome.workspace.name),
+        out.human
+    );
+    Ok(out)
+}
+
 async fn agent(ctx: &Ctx, action: AgentCmd) -> Result<Out> {
     match action {
+        AgentCmd::Wake(_) => unreachable!("wake streams its own output"),
         AgentCmd::Guide => Ok(agent_guide()),
         AgentCmd::Resume { id } => resume_agent(ctx, &id).await,
         AgentCmd::Prompt {

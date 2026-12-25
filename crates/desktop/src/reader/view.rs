@@ -390,13 +390,13 @@ impl RenderOnce for InlineView {
                 .child(text.with_highlights(inline.highlights.iter().cloned()));
         }
         let count = inline.links.len();
-        let focus = window.use_keyed_state("links", cx, |_, cx| {
+        let focus = window.use_keyed_state(("links", count), cx, |_, cx| {
             (0..count)
                 .map(|_| cx.focus_handle())
                 .collect::<Vec<FocusHandle>>()
         });
         let focus = focus.read(cx).clone();
-        // `zip` also covers a document that changed under the same element.
+        // A new count gets the right number of tab stops when a document changes.
         let links = || inline.links.iter().zip(&focus).enumerate();
         let focused = links().find(|(_, (_, focus))| focus.is_focused(window));
         let mark = focused.map(|(_, ((range, _), _))| {
@@ -424,7 +424,7 @@ impl RenderOnce for InlineView {
                     .track_focus(&focus.clone().tab_index(0).tab_stop(true))
                     .absolute()
                     .size(px(1.))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(move |_, _, cx| super::links::activate(&url, cx))
             }))
             .child(
                 InteractiveText::new("body", text.with_highlights(highlights))
@@ -434,7 +434,7 @@ impl RenderOnce for InlineView {
                             .iter()
                             .map(|(range, _)| range.clone())
                             .collect(),
-                        move |ix, _, cx| cx.open_url(&on_click.links[ix].1),
+                        move |ix, _, cx| super::links::activate(&on_click.links[ix].1, cx),
                     )
                     // The address, so a link cannot pose as another.
                     .tooltip(move |at, _, cx| {

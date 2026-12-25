@@ -58,16 +58,23 @@ Files: [multiplayer.rs](../tests/multiplayer.rs), [cli.rs](../tests/cli.rs), [ha
 | `copied_agent_prompt_sets_up_a_separate_profile_without_switching` | Set up and reconnect an agent under a separate profile, even after renaming it. Check missing, personal and revoked keys and preserve the current workspace. |
 | `inbox_wait_catches_up_and_follows_the_right_agent` | Reject impossible handoffs, put a blocker ahead of a newer assignment, follow one-row pages, remove a resolved question and deliver the next one. |
 | `a_listening_agent_tracks_permissions_until_its_key_is_revoked` | Remove and restore the agent's work permission during the same stream. Revoking the key ends the process with a refusal. |
+| `communication_attachments_links_and_restore_are_portable` | Share a file between keys, follow scoped links, verify retries, back up and restore bytes, and refuse a damaged backup. |
+| `communication_wake_hands_direct_requests_to_each_runner` | Put temporary stand-ins for Codex, Claude and Gemini on an isolated PATH. Check a review request, an answer and requested changes. The runner gets IDs and fixed instructions, with no workspace prose. |
+| `communication_wake_is_direct_and_runs_only_once_per_request` | Run a harmless local test executable for a direct question and assignment. Check the preview, duplicate listener lock, restart history, shared items and key revocation. No model or external service is called. |
 | `a_release_is_private_and_leaves_the_workspace_unchanged` | Agent refusal, path validation, latest version, full release download and cleanup without changing workspace history |
 
 Every client also checks that its event sequence has no gap, repeat or swap, and that its derived inbox equals the server's.
 
 ## Results
 
-All 21 cases passed on December 24, 2026 with the compiled Rust Worker in local Alchemy on Apple silicon
-and the signed 0.1.3 releases staged. For 100 commands, the median acknowledgement took 1.9 ms
-and the 95th percentile took 3.2 ms. Across 300 deliveries to the other participants, the median
-was 2.0 ms and the 95th percentile was 3.3 ms. These measurements cover loopback only.
+All 24 cases passed on December 24, 2026 with the compiled Rust Worker in local Alchemy on Apple
+silicon and the 0.1.7 releases staged. With desktop rendering tests running concurrently, the
+median acknowledgement was 2.7 ms and the 95th percentile was 14.7 ms over 100 commands.
+For 300 deliveries the median was 2.9 ms and the 95th percentile was 12.9 ms. These measurements
+cover loopback only.
+
+A separate CLI check transferred empty and 16 MiB files byte for byte to another identity.
+A file one byte over the limit was refused without leaving a comment.
 
 Run `scripts/test-live.sh idle_sockets` against a fresh development instance. During the two
 16-second idle periods, the real runtime hibernated both connections. On each wake the constructor

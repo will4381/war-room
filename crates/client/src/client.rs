@@ -20,7 +20,7 @@ use war_core::{
 use war_identity::PrivateIdentity;
 use war_protocol::{
     ClientMessage, MAX_MESSAGE_BYTES, PresenceEntry, PresenceUpdate, Query, QueryResult, Welcome,
-    encode, restore_commands,
+    encode,
 };
 
 use crate::{
@@ -277,6 +277,14 @@ impl Client {
             request_id: request_id.clone(),
             query,
         };
+        self.reply(request_id, message).await
+    }
+
+    pub(crate) async fn reply(
+        &self,
+        request_id: Id,
+        message: ClientMessage,
+    ) -> Result<QueryResult, Error> {
         match self.request(request_id, message, false).await? {
             Answer::Reply(result) => Ok(*result),
             Answer::Ack(_) => Err(Error::Protocol("a query was answered as a command".into())),
@@ -398,6 +406,7 @@ impl Client {
     async fn try_export(&self) -> Result<Option<WorkspaceExport>, Error> {
         let mut export = WorkspaceExport {
             format: WorkspaceExport::FORMAT,
+            files: BTreeMap::new(),
             exported_at: self.server_now(),
             seq: 0,
             changes: vec![],
@@ -407,7 +416,13 @@ impl Client {
         let mut cursor = None;
         loop {
             let first = cursor.is_none();
-            let QueryResult::Export(page) = self.query(Query::Export { cursor }).await? else {
+            let QueryResult::Export(page) = self
+                .query(Query::Export {
+                    cursor,
+                    files: true,
+                })
+                .await?
+            else {
                 return Err(Error::Protocol("unexpected answer to an export".into()));
             };
             if first {
@@ -420,7 +435,10 @@ impl Client {
             export.activity.extend(page.activity);
             match page.next {
                 Some(next) => cursor = Some(next),
-                None => return Ok(Some(export)),
+                None => {
+                    self.export_files(&mut export).await?;
+                    return Ok(Some(export));
+                }
             }
         }
     }
@@ -428,10 +446,10 @@ impl Client {
     /// Replays a backup into this workspace, which must have been created with `restore: true`.
     /// See "Recovery" in `docs/contract.md`.
     pub async fn restore(&self, export: WorkspaceExport) -> Result<(), Error> {
-        for command in restore_commands(export)? {
-            self.command(command).await?;
-        }
-        Ok(())
+        crate::files::Restore::prepare(export)?
+            .apply(self, &new_id())
+            .await
+            .map(drop)
     }
 
     fn closed(&self) -> Error {

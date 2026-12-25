@@ -15,6 +15,7 @@ fn comment(n: usize, bytes: usize) -> Comment {
         id: format!("c{n:04}"),
         task_id: "t".into(),
         author: actor(),
+        attachment: None,
         body: "x".repeat(bytes),
         created_at: (n / 2) as i64, // pairs share a timestamp
     }
@@ -256,6 +257,7 @@ fn backups_become_bounded_parent_first_commands() {
     };
     let export = WorkspaceExport {
         format: WorkspaceExport::FORMAT,
+        files: Default::default(),
         exported_at: 0,
         seq: 9,
         changes: (1..=6)

@@ -24,6 +24,28 @@ pub struct Place {
     pub endpoint: Endpoint,
 }
 
+impl Place {
+    pub fn link(&self, destination: war_client::Destination) -> String {
+        war_client::Location::new(&self.endpoint, &self.workspace_id, destination).to_string()
+    }
+
+    /// A pasted link never changes where the CLI authenticates.
+    pub fn destination(&self, reference: &str) -> Result<Option<war_client::Destination>> {
+        if !reference.contains("://") {
+            return Ok(None);
+        }
+        let Some(link) = war_client::Location::parse(reference) else {
+            return Err(Error::usage("invalid War Room link"));
+        };
+        if !link.matches(&self.endpoint, &self.workspace_id) {
+            return Err(Error::usage(
+                "this link belongs to a different workspace or server",
+            ));
+        }
+        Ok(Some(link.destination))
+    }
+}
+
 impl Ctx {
     pub fn new(global: Global) -> Result<Self> {
         if global
@@ -269,13 +291,13 @@ impl Session {
 
     /// The task with its newest entries only. Long histories have more; see [`Session::whole_task`].
     pub async fn task(&self, reference: &str) -> Result<TaskDetail> {
-        match self
-            .client
-            .query(Query::Task {
-                task: reference.to_owned(),
-            })
-            .await?
-        {
+        use war_client::Destination::*;
+        let task = match self.place.destination(reference)? {
+            None => reference.to_owned(),
+            Some(Task(n) | Revision(n, _) | Entry(n, _)) => format!("#{n}"),
+            Some(Project(_)) => return Err(Error::usage("expected a task link")),
+        };
+        match self.client.query(Query::Task { task }).await? {
             QueryResult::Task(detail) => Ok(detail),
             _ => Err(unexpected()),
         }
@@ -311,6 +333,12 @@ impl Session {
 
     /// A project by ID, or by name if exactly one project has it. Active projects win over archived ones.
     pub async fn project_id(&self, reference: &str) -> Result<Id> {
+        let destination = self.place.destination(reference)?;
+        let reference = match &destination {
+            None => reference,
+            Some(war_client::Destination::Project(id)) => id.as_str(),
+            Some(_) => return Err(Error::usage("expected a project link")),
+        };
         let QueryResult::Projects { projects } = self
             .client
             .query(Query::Projects {
@@ -322,6 +350,9 @@ impl Session {
         };
         if projects.iter().any(|p| p.id == reference) {
             return Ok(reference.to_owned());
+        }
+        if destination.is_some() {
+            return Err(Error::usage("project not found"));
         }
         let named = |archived: bool| {
             let same = |name: &str| name.to_lowercase() == reference.to_lowercase();

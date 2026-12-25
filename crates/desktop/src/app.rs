@@ -104,6 +104,13 @@ impl Root {
                     window.focus(&room.focus_handle(cx), cx);
                 }
                 self.onboarding = None;
+                if let Some((_, room)) = &self.room
+                    && let Some(destination) = self
+                        .session
+                        .update(cx, |session, _| session.take_destination())
+                {
+                    room.update(cx, |room, cx| room.navigate(destination, window, cx));
+                }
             }
             Phase::Onboarding => {
                 if self.onboarding.is_none() {

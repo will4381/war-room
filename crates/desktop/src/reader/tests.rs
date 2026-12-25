@@ -8,7 +8,8 @@ use gpui::{
 use super::{
     Reader,
     highlight::highlight,
-    parse::{Block, Inline, opens, parse},
+    links::opens,
+    parse::{Block, Inline, parse},
 };
 
 /// The structure of a document, without its styles.
@@ -115,6 +116,68 @@ fn only_web_and_mail_links_open() {
     let text = inline("[safe](file:///etc/passwd)");
     assert!(text.links.is_empty());
     assert_eq!(&*text.text, "safe (file:///etc/passwd)");
+}
+
+#[test]
+fn pasted_links_have_short_labels_and_keep_their_actual_destination() {
+    let text = inline(
+        "See **#12** or https://github.com/lo/room/pull/88, org/notes#23 and (https://example.org/a_(b)).",
+    );
+    let links = text
+        .links
+        .iter()
+        .map(|(range, url)| (&text.text[range.clone()], url.as_ref()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        links,
+        [
+            ("#12", "#12"),
+            ("PR lo/room#88", "https://github.com/lo/room/pull/88"),
+            ("org/notes#23", "https://github.com/org/notes/issues/23"),
+            ("https://example.org/a_(b)", "https://example.org/a_(b)"),
+        ]
+    );
+    assert!(text.highlights.iter().all(|(_, s)| s.underline.is_some()));
+    let text = inline(
+        "💡 warroom://example.org/myteam/task/12/revision/2. [tests](https://github.com/example/tests/pull/1)",
+    );
+    assert_eq!(&*text.text, "💡 Task #12 · revision 2. tests");
+    assert_eq!(text.links.len(), 2);
+    assert_eq!(
+        &*text.links[0].1,
+        "warroom://example.org/myteam/task/12/revision/2"
+    );
+    let link = inline("https://github.com/owner/repo/pull/5#discussion_r123");
+    assert_eq!(link.text, link.links[0].1);
+    assert_eq!(
+        inline("www.example.com github.com/org/notes/pull/6")
+            .links
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn autolinks_leave_code_and_unsafe_targets_alone() {
+    let text = inline(
+        "Use `#12 https://example.org` A#45 #27a #0 #10001 #1234567 or https://me:pass@example.org/",
+    );
+    assert!(text.links.is_empty(), "{text:?}");
+    let text = inline("[#22 / https://example.org](https://example.com)");
+    assert_eq!(text.links.len(), 1);
+    assert_eq!(&*text.links[0].1, "https://example.com");
+    for url in [
+        "warroom://evil/x/create/1",
+        "https:///etc/passwd",
+        "https://a:b@x.dev",
+        "mailto:a%0D%0Ab@example.org",
+        "warroom://x/w/task/1?body=hello",
+    ] {
+        assert!(!opens(url), "{url}");
+    }
+    let many = inline(&"#15 ".repeat(1000));
+    assert_eq!(many.links.len(), super::links::MAX_LINKS);
+    assert_eq!(many.text.matches("#15").count(), 1000);
 }
 
 #[test]

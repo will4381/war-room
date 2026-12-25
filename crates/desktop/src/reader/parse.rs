@@ -10,6 +10,7 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEn
 
 use war_ui::color;
 
+use super::links::{self, opens};
 use crate::input::is_unsafe;
 
 /// Deeper quotes and lists join their parent, so hostile nesting cannot overflow the stack.
@@ -64,7 +65,7 @@ pub fn parse(markdown: &str) -> Vec<Rc<Block>> {
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut builder = Builder::default();
     builder.stack.push(Frame::default());
-    for event in Parser::new_ext(markdown, options) {
+    for event in pulldown_cmark::TextMergeStream::new(Parser::new_ext(markdown, options)) {
         builder.event(event);
     }
     builder.flush();
@@ -117,6 +118,9 @@ impl Builder {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
+            Event::Text(text) if self.code.is_none() && self.targets.is_empty() => {
+                self.prose(&text)
+            }
             Event::Text(text) => self.push(&text, false),
             Event::Code(text) => self.push(&text, true),
             // Shown as written, never interpreted. Line breaks are the one exception.
@@ -267,6 +271,22 @@ impl Builder {
         }
     }
 
+    fn prose(&mut self, text: &str) {
+        let mut offset = 0;
+        for (at, shown, href) in
+            links::references(text).take(links::MAX_LINKS.saturating_sub(self.links.len()))
+        {
+            self.push(&text[offset..at], false);
+            self.targets.push((self.text.len(), href.to_string()));
+            // A written owner/repo#N already has the desired label.
+            let label = links::label(&href);
+            self.push(label.as_deref().unwrap_or(shown), false);
+            self.end_link();
+            offset = at + shown.len();
+        }
+        self.push(&text[offset..], false);
+    }
+
     fn end_link(&mut self) {
         let Some((start, url)) = self.targets.pop() else {
             return;
@@ -299,11 +319,11 @@ impl Builder {
         };
         let linked = self.targets.first().is_some_and(|(_, url)| opens(url));
         let style = HighlightStyle {
-            color: linked.then(|| color::WORKING.into()),
+            color: linked.then(|| color::LINK.into()),
             font_weight: (self.bold > 0).then_some(FontWeight::SEMIBOLD),
             font_style: (self.italic > 0).then_some(FontStyle::Italic),
             background_color: code.then(|| color::FRAME.into()),
-            underline: linked.then(|| line(color::WORKING.into())),
+            underline: linked.then(|| line(color::LINK.into())),
             strikethrough: (self.strike > 0).then(|| StrikethroughStyle {
                 thickness: px(1.),
                 color: None,
@@ -361,14 +381,4 @@ impl Builder {
 
 fn visible(text: &str) -> String {
     text.replace(is_unsafe, "")
-}
-
-/// Whether a link may be opened: web and mail only, so a document cannot launch files or other apps.
-pub fn opens(url: &str) -> bool {
-    let has = |scheme: &str| {
-        url.get(..scheme.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-    };
-    (has("https://") || has("http://") || has("mailto:"))
-        && !url.contains(|c: char| c.is_whitespace() || c.is_control() || is_unsafe(c))
 }

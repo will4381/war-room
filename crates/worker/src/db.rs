@@ -1,5 +1,7 @@
 //! One workspace in SQLite: schema, records, the transaction of a command, and catching up.
 
+mod files;
+
 use std::cell::Cell;
 
 use serde::de::DeserializeOwned;
@@ -15,7 +17,10 @@ use war_protocol::{
 use crate::host::{Row, Sql, Value};
 
 /// In order. The position, counted from 1, is the version.
-const MIGRATIONS: &[&str] = &[include_str!("../../../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../../migrations/0001_init.sql"),
+    include_str!("../../../migrations/0002_files.sql"),
+];
 
 /// Newest events kept in full. Older ones keep their activity row, which is enough to recognise a
 /// repeated operation, and whoever is that far behind takes a snapshot.
@@ -196,6 +201,11 @@ impl<S: Sql> Db<S> {
         };
         let Decision { mut event, bodies } = decide(&op)?;
         for change in &event.changes {
+            if let Change::Comment(comment) = change
+                && let Some(file) = &comment.attachment
+            {
+                self.publish_file(identity_id, &comment.id, file, now)?;
+            }
             self.put(change, &bodies)?;
         }
         let (activity, changes) = (encode(&event.activity)?, encode(&event.changes)?);

@@ -533,7 +533,11 @@ impl Scene<'_> {
     fn event(&self, base: Stateful<Div>, event: &Activity) -> Stateful<Div> {
         let who = self.session.who(self.state, &event.actor);
         let what = self.phrase(event);
-        base.aria_label(format!("{who} {what} {}", event.detail))
+        let detail = match &event.attachment_name {
+            Some(name) => format!("{name} to {}", event.detail),
+            None => event.detail.clone(),
+        };
+        base.aria_label(format!("{who} {what} {detail}"))
             .gap(px(5.))
             .child(
                 Face::actor(&event.actor)
@@ -561,7 +565,7 @@ impl Scene<'_> {
                     .min_w_0()
                     .truncate()
                     .text_color(color::MUTED)
-                    .child(event.detail.clone()),
+                    .child(detail),
             )
             .child(
                 div()
@@ -626,6 +630,7 @@ impl Scene<'_> {
             K::QuestionAsked => "asked about",
             K::QuestionAnswered => "answered about",
             K::QuestionWithdrawn => "withdrew a question about",
+            K::CommentAdded if event.attachment_name.is_some() => "attached",
             K::CommentAdded => "commented on",
             K::InboxAcked => "cleared the inbox",
         }
@@ -851,6 +856,7 @@ mod tests {
             project_id: None,
             task_id: Some("task".into()),
             detail: "Draft".into(),
+            attachment_name: None,
         };
         let created = |seq, at| event(seq, at, ActivityKind::TaskCreated);
         let mut state = State::default();

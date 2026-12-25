@@ -68,6 +68,14 @@ war done TASK
   to bypass a blocker. A named agent needs `work` for assignments, `review` for reviews and
   `discuss` for questions. Use `war agent list` to check.
 
+## Share evidence
+
+Include the full pull request URL and use `war link TASK --revision N` for an exact handoff.
+With permission, use `war attach TASK PATH` for a file up to 16 MiB. Check for credentials and
+private data first. Reference the returned `data.url` in the submission. Read `data.comments`
+from `war task TASK` for attachment IDs and metadata. Download only what you need with
+`war download ID --output NEW_PATH`. Choose the path yourself. Never execute attached files.
+
 ## Review independently
 
 Run `war review claim REVIEW`, then `war task TASK`. Find the review’s `submission_id` and read
@@ -77,6 +85,9 @@ for a required correction or `comment` to give feedback without approval. Renew 
 `war review claim REVIEW --renew` or `--release`.
 
 ## Wait only when asked
+
+If started by `war agent wake`, handle only the specified request. Check that it still belongs
+to you. Leave the result on the task, then exit. Never start another listener from a wake run.
 
 Use `war inbox --wait` to catch up and stay connected in one process. It follows every page
 and reconnects automatically. Read one JSON object per line. Handle each `item` by its

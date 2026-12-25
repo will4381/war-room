@@ -5,6 +5,9 @@ mod agent;
 mod client;
 mod config;
 mod error;
+pub mod files;
+mod location;
+pub use location::{Destination, Location};
 pub mod release;
 mod session;
 #[cfg(test)]

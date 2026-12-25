@@ -260,6 +260,49 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
         assert_eq!(desktop.reads(submission), research, "{}", desktop.name);
         desktop.missed_nothing();
     }
+
+    // A file travels over the same two authenticated desktop connections. Land
+    // on its exact row even though the task is closed and hidden from the list.
+    let path = env::temp_dir().join(format!("war-notes-{}.md", new_id()));
+    std::fs::write(&path, RESEARCH).unwrap();
+    will.session.update(&mut will.app, |session, cx| {
+        session.upload(task.clone(), vec![path.clone()], cx);
+    });
+    let (file_id, link) = until(&mut will.app, "publishing the file", |app| {
+        will.session.read_with(app, |s, _| {
+            let state = s.state();
+            let comment = state
+                .comments
+                .values()
+                .find(|c| c.task_id == *task && c.attachment.is_some())
+                .ok_or_else(|| s.notice().map(|n| n.text.to_string()).unwrap_or_default())?;
+            let entry =
+                war_client::Destination::Entry(state.tasks[task].number, comment.id.clone());
+            Ok((comment.id.clone(), s.location(entry).unwrap()))
+        })
+    });
+    std::fs::remove_file(&path).unwrap();
+    until(&mut alex.app, "receiving the file metadata", |app| {
+        alex.session.read_with(app, |s, _| {
+            s.state()
+                .comments
+                .contains_key(&file_id)
+                .then_some(())
+                .ok_or_else(|| "waiting for the comment".into())
+        })
+    });
+    let link = war_client::Location::parse(&link.to_string()).unwrap();
+    alex.session
+        .update(&mut alex.app, |s, cx| s.open_location(link, cx));
+    let name = path.file_name().unwrap().to_str().unwrap();
+    alex.sees_attachment(name);
+    let download = alex
+        .session
+        .read_with(&alex.app, |s, cx| s.get_file(file_id, cx));
+    let file = finish(&mut alex.app, "downloading the file", download).unwrap();
+    assert_eq!(file.metadata().name, name);
+    assert_eq!(file.data(), RESEARCH.as_bytes());
+    alex.picture("alex-attachment");
 }
 
 /// `Session::open`, the picker and a file that the CLI shares: from one workspace to another and back, with keys only.
@@ -351,6 +394,46 @@ fn the_keyboard_switches_between_two_workspaces() {
             Err(format!("{titles:?}"))
         }
     });
+    // Comment bodies are absent from a snapshot. This entry must be fetched
+    // after reconnect, and only after the switch has been approved.
+    let target = cli
+        .state()
+        .tasks
+        .values()
+        .find(|t| t.number == 1)
+        .unwrap()
+        .id
+        .clone();
+    let file =
+        war_client::files::File::new("Second.md".into(), b"Second workspace".to_vec()).unwrap();
+    let id = new_id();
+    place
+        .runtime
+        .block_on(cli.attach_with_id(&id, &target, &file))
+        .unwrap();
+    let link = war_client::Location::new(
+        &place.endpoint,
+        second,
+        war_client::Destination::Entry(1, id),
+    );
+    will.session.update(&mut will.app, |session, cx| {
+        session.open_location(link, cx);
+        assert_eq!(session.profile().unwrap().workspace_id, *first);
+        assert!(
+            session
+                .notice()
+                .is_some_and(|n| n.text.contains("Second") && n.action.is_some())
+        );
+        session.run_notice_action(cx);
+    });
+    will.has_titles(&["Late", "Of the second"]);
+    will.sees_attachment("Second.md");
+    will.session
+        .update(&mut will.app, |session, _| session.flush());
+    assert_eq!(
+        store.load().unwrap().profile(None).unwrap().workspace_id,
+        *second
+    );
     std::fs::remove_dir_all(&folder).ok();
 }
 
@@ -772,6 +855,18 @@ impl Desktop {
                 }
             },
         );
+    }
+
+    fn sees_attachment(&mut self, name: &str) {
+        until(&mut self.app, "opening the linked attachment", |app| {
+            let tree = app
+                .update_window(self.window, |_, window, _| window.debug_a11y_tree_json())
+                .unwrap()
+                .unwrap();
+            tree.contains(&format!("Attachment · {name}"))
+                .then_some(())
+                .ok_or_else(|| "the attachment is not visible".into())
+        });
     }
 
     /// The window as Metal draws it now. `WAR_UI_SHOTS` names a directory to keep it in, as for `war-ui`.

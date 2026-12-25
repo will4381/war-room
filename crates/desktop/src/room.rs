@@ -1,5 +1,7 @@
 //! The open workspace: four lists, the detail beside them, and the keys that move between the two.
 
+mod navigation;
+
 use std::collections::HashSet;
 
 use gpui::{
@@ -88,6 +90,7 @@ pub struct Room {
     earlier: Vec<Activity>,
     more: bool,
     loading_earlier: Option<Task<()>>,
+    navigation: Option<Task<()>>,
     /// Carries one view into the next.
     wave: Wave,
 }
@@ -152,6 +155,7 @@ impl Room {
             earlier: vec![],
             more: true,
             loading_earlier: None,
+            navigation: None,
             wave: Wave::default(),
         };
         this.sync(cx);
@@ -248,6 +252,7 @@ impl Room {
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.navigation = None;
         let pane = self.pane();
         let Some(index) = pane.closest(index) else {
             let end = index.min(pane.rows.len().saturating_sub(1));
@@ -303,6 +308,7 @@ impl Room {
     }
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation = None;
         self.palette = None;
         if self.settings.is_none() && self.view != view {
             self.wave
@@ -774,6 +780,7 @@ impl Room {
                     }),
                 );
 
+                items.extend(self.link_commands(cx));
                 let menu = cx.new(|cx| Palette::document(None, items, cx));
                 self.present_palette(menu, window, cx);
             }
@@ -787,11 +794,19 @@ impl Room {
                     task,
                     about: detail.about(),
                 };
-                let items = Self::task_commands(&case, cx);
+                let mut items = Self::task_commands(&case, cx);
+                items.push(Self::attach_item(task.id.clone()));
+                items.extend(self.link_commands(cx));
                 let menu = cx.new(|cx| Palette::document(Some(task.id.clone()), items, cx));
                 self.present_palette(menu, window, cx);
             }
         }
+    }
+
+    fn attach_item(id: Id) -> Item {
+        Item::new("Attach files…", move |_, cx| {
+            Session::global(cx).update(cx, |session, cx| session.choose_files(id.clone(), cx));
+        })
     }
 
     fn task_commands(case: &Case<'_>, cx: &Context<Self>) -> Vec<Item> {
@@ -827,6 +842,10 @@ impl Room {
             items.push(action("Read", Read).key("space"));
             items.push(action("Copy as Markdown", CopyMarkdown).key("⇧⌘C"));
             items.extend(Self::task_commands(&case, cx));
+            items.push(Self::attach_item(task.id.clone()));
+        }
+        if viewing {
+            items.extend(self.link_commands(cx));
         }
         let pane = &self.panes[self.view as usize];
         if viewing

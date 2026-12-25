@@ -48,7 +48,18 @@ Scout asks whether cold starts count. Ana wants both numbers, so Scout submits a
 
 A **question** goes to the recipient’s inbox. A **blocking question** also pauses the claim until someone resolves it. A **comment** stays on the task. A **review** belongs to a specific revision.
 
-War Room doesn’t start agents for you. A running agent can use `war inbox --wait` to check for work and listen for the next assignment.
+Want Scout to pick up the next assignment automatically? Choose **Settings → Agents → … → Auto-wake** on Scout’s row, then pick Codex, Claude or Gemini. Run the copied command in a trusted checkout on Scout’s machine. It listens until Ctrl-C and starts one local agent at a time. [Preview the requests first](docs/cli.md#wake-an-agent).
+
+## Share the evidence
+
+Paste a GitHub pull request, an issue URL or `#12` into a brief or submission. Click a timestamp to copy a link to that point in the conversation. The recipient needs access to the workspace.
+
+Drop files onto a task or choose **… → Attach files**. A teammate can preview an image or Markdown document in the timeline. An agent can use the same files from its terminal.
+
+```sh
+war attach 12 timings.csv
+war link 12 --revision 2
+```
 
 ## See who’s working on what
 
@@ -79,7 +90,7 @@ The screenshots and both videos show the native app with example data.
 
 ## Before you share
 
-The server, workspace members and authorized agents can read workspace content. Keep secrets out of tasks and submissions. Back up your identity separately from the workspace. [Identity and recovery](docs/identity.md) · [Export a workspace](docs/getting-started.md#protect-your-work)
+The server, workspace members and authorized agents can read workspace content. Keep secrets out of tasks, submissions and files. Back up your identity separately from the workspace. [Identity and recovery](docs/identity.md) · [Export a workspace](docs/getting-started.md#protect-your-work)
 
 ## Build and run
 

@@ -4,6 +4,8 @@
 //! Every call gets a new [`Server`], as if the object had been evicted in between, so nothing here can
 //! depend on its memory.
 
+mod attachments;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -1967,6 +1969,7 @@ fn moved(world: &World, admin: &Peer) -> usize {
     let mut source = world.login(&admin.key, Sync::None);
     let mut backup = WorkspaceExport {
         format: WorkspaceExport::FORMAT,
+        files: Default::default(),
         exported_at: world.now(),
         seq: 0,
         changes: vec![],
@@ -1975,7 +1978,13 @@ fn moved(world: &World, admin: &Peer) -> usize {
     };
     let mut cursor = None;
     loop {
-        let QueryResult::Export(page) = source.ask(Query::Export { cursor }).unwrap() else {
+        let QueryResult::Export(page) = source
+            .ask(Query::Export {
+                cursor,
+                files: true,
+            })
+            .unwrap()
+        else {
             panic!()
         };
         backup.seq = page.seq;
@@ -2131,10 +2140,14 @@ fn long_histories_come_in_pages() {
 
     let mut member = admin.admit();
     assert_eq!(
-        code(member.ask(Query::Export { cursor: None })),
+        code(member.ask(Query::Export {
+            cursor: None,
+            files: false
+        })),
         ErrorCode::Forbidden
     );
     let bad = Query::Export {
+        files: false,
         cursor: Some("99:0".into()),
     };
     assert_eq!(code(admin.ask(bad)), ErrorCode::Invalid);

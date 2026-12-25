@@ -17,7 +17,7 @@ WAR_TEST_ENDPOINT=ws://127.0.0.1:18787 nice -n10 \
   cargo test --locked -j1 -p war-desktop --features live-test live_test -- --ignored --nocapture --test-threads=1
 ```
 
-`WAR_UI_SHOTS=<directory>` keeps the two pictures that Metal draws. On macOS the test constructs
+`WAR_UI_SHOTS=<directory>` keeps the pictures that Metal draws. On macOS the test constructs
 the Apple text backend directly, so these frames include the same glyphs and fonts as the app.
 
 Run these tests separately with `live-test` and `--ignored`. Omit `demo` because that feature redirects
@@ -25,7 +25,9 @@ Run these tests separately with `live-test` and `--ignored`. Omit `demo` because
 
 `the_keyboard_switches_between_two_workspaces` is one desktop on two workspaces of the same Worker. The second one is
 added to the shared file while the app runs, as the CLI does. ⇧⌘O leads there and back through `Session::open`. Tasks,
-drafts and late answers stay in the workspace that they belong to, and no draft reaches the file. Do not set
+drafts and late answers stay in the workspace that they belong to, and no draft reaches the file.
+A link to an attachment in the second workspace stays on the first until the user accepts the switch.
+The app must then find the linked row, even though the initial snapshot omits comments. Do not set
 `WAR_ENDPOINT`: the test refuses to run with it.
 
 The rest of this page is about `both_desktops_show_the_work_of_both_agents_as_it_happens`.
@@ -55,6 +57,11 @@ After every step, both desktops must show, without asking for it:
 
 At the end, both activity lists tell the same story, the research is still byte for byte what was submitted, and each session
 has announced every event of the others once, in order and without a second snapshot.
+
+Will then attaches a small Markdown file to the completed task. Alex opens the link to the file
+in the timeline, checks that the attachment is visible in the accessibility tree and downloads
+the same bytes through a separate session. This exercises the app’s link handler and file transfer
+without invoking the system file picker or macOS Launch Services.
 
 ## Safety
 

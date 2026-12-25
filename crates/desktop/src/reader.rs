@@ -1,10 +1,12 @@
 //! Native Markdown for long-form reading. See `docs/controls.md`.
 //!
 //! `parse` turns the source into a tree of blocks and `view` draws it. The source is untrusted: HTML is
-//! shown as text, nothing is fetched, and only web and mail links open.
+//! shown as text, nothing is fetched, and only validated web, mail and War Room links open.
 
 mod highlight;
+mod links;
 mod parse;
+pub(crate) use links::{activate, task_number};
 #[cfg(test)]
 mod tests;
 mod view;

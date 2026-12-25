@@ -247,9 +247,21 @@ impl<S: Sql> Db<S> {
             Query::Search { text, limit } => QueryResult::Search {
                 hits: self.search(&text, query_limit(limit))?,
             },
-            Query::Export { cursor } => {
+            Query::FilePart { file_id, index } => self.file_part(&file_id, index)?,
+            Query::Export { cursor, files } => {
                 if !access.is_admin() {
                     return Err(DomainError::forbidden("administrators only"));
+                }
+                if !files
+                    && self.number(
+                        "SELECT EXISTS (SELECT 1 FROM file_parts WHERE owner = '')",
+                        vec![],
+                    )? != 0
+                {
+                    return Err(DomainError::new(
+                        ErrorCode::UnsupportedVersion,
+                        "update War Room to include attachments in this export",
+                    ));
                 }
                 QueryResult::Export(self.export(cursor.as_deref())?)
             }

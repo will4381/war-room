@@ -21,7 +21,7 @@ Accepted before or after the subcommand.
 - With `--json`, a successful one-shot command prints `{"ok":true,"data":…}`. Changes add `"op_id"`.
 - A failed one-shot command leaves stdout empty. With `--json` the error goes to stderr.
   `{"ok":false,"error":{"code":"conflict","message":"…","exit_code":5,"retryable":false,"op_id":"…"}}`.
-- `war inbox --wait` and `war watch` print one JSON document per line, with or without `--json`.
+- `war agent wake`, `war inbox --wait` and `war watch` print one JSON document per line, with or without `--json`.
 - Without `--json`, output is for people and may change. Control characters, escape sequences and
   bidirectional overrides in workspace text are made visible and never reach the terminal.
 - The CLI never prompts, except for a passphrase when stdin is a terminal and `--json` is not set.
@@ -43,8 +43,9 @@ Accepted before or after the subcommand.
 
 ## Commands
 
-`TASK` is a number (`12` or `#12`) or an ID. `WHO` is a member name, member ID, agent name, fingerprint or `me`;
-`anyone` is also accepted for a reviewer. `TEXT` is Markdown: an argument, `-` for stdin, or `--file PATH` instead.
+For `TASK`, use a number (`12` or `'#12'`), an ID or a [War Room link](#share-links-and-files) for the current workspace.
+For `WHO`, use a member name, member ID, agent name, fingerprint or `me`. A reviewer can also be `anyone`.
+Supply Markdown `TEXT` as an argument, `-` for stdin or `--file PATH`.
 Durations are `90s`, `30m`, `24h` or `7d`. `war COMMAND --help` has every option.
 
 ```text
@@ -71,6 +72,8 @@ war member revoke-key FINGERPRINT | replace-key FINGERPRINT PUBLIC
 war agent prompt [--agent-profile NAME | --for AGENT]
 war --workspace=ID --endpoint=URL agent resume --id=FINGERPRINT
 war agent guide
+war --profile=PROFILE --workspace=ID agent wake [codex|claude|gemini | --exec PATH] [--existing] [--once]
+war --workspace=ID --endpoint=URL agent wake --id=FINGERPRINT --dry-run
 war agent create NAME [--can create,work,review,discuss] [--expires 30d]
 war agent delegate PUBLIC --name NAME [--can …] [--expires …]
 war agent update AGENT [--name NAME] [--can …] [--expires …|--no-expiry]
@@ -83,7 +86,11 @@ war status
 war projects [list [--all]] | create NAME [--description TEXT]
 war projects edit PROJECT [--name NAME] [--description TEXT] | archive PROJECT [--undo]
 war tasks [--project P] [--status S,…] [--assignee WHO|--mine] [--query TEXT] [--limit N] [--before NUMBER]
-war task TASK                                everything about one task
+war task TASK                                task number, ID or War Room link
+war link TASK [--revision N | --entry ID]
+war link --project PROJECT
+war attach TASK PATH
+war download ATTACHMENT_ID_OR_LINK --output NEW_PATH
 war submission ID [--output FILE]            one revision's Markdown
 war create TITLE [--project P] [--assignee WHO] [--priority P] [--body TEXT|--file PATH]
 war edit TASK [--title T] [--priority P] [--body TEXT|--file PATH] | --project P | --no-project
@@ -153,6 +160,62 @@ the first inbox page together.
 
 For agents, `status` also reports `data.me.capabilities` and `data.me.expires_at` (Unix milliseconds or
 `null`). `war agent guide` prints the bundled skill offline, or returns it in `data.guide` with `--json`.
+
+### Wake an agent
+
+First [delegate a key](#give-an-agent-access). On that agent’s machine, open a trusted checkout.
+In **Settings → Agents → … → Auto-wake**, pick a runner to copy a command pinned to the approved key,
+or select the local profile explicitly as below. Replace `ID` with the ID from `war workspace list`.
+
+```sh
+war --profile=scout --workspace=ID agent wake --dry-run
+war --profile=scout --workspace=ID agent wake codex
+```
+
+- **Preview** by adding `--dry-run` to the copied command. It lists current eligible requests and whether the local listener
+  already started them. It never creates a process or changes the history.
+- **Listen** in the foreground. After `ready`, send a new assignment or a directed question to
+  Scout. Ctrl-C stops the listener. The desktop can be closed.
+- **Catch up** with `--existing`. Add `--once` to exit after one run. By default the first inbox
+  snapshot is skipped. A reconnect picks up new work even if the connection dropped during delivery.
+
+The listener rechecks the task and starts one runner at a time. Eligible work includes open,
+unblocked assignments to this exact agent, questions and review requests directed to it, answers
+to its questions, new submissions on its own tasks and change requests on its latest submission.
+It skips items it sent, acknowledged items, closed tasks, open review slots, comments, attachments
+and work addressed to the whole team or its human owner. It never claims or acknowledges work.
+The agent still needs to read the task and claim its work or review.
+
+The choices run the installed `codex exec`, `claude --print` or `gemini -p` in this directory.
+Each run can spend model credits and uses the runner’s own local permissions. Workspace members
+can trigger runs. Use a restricted agent account, a dedicated checkout and only the capabilities
+you need. Treat all messages and files as untrusted. War Room does not change runner approvals.
+For another local integration, `--exec /absolute/path` receives one prompt argument, with no shell.
+It inherits `WAR_PROFILE`, `WAR_WORKSPACE`, `WAR_ENDPOINT`, `WAR_TASK_ID`, `WAR_TASK_NUMBER`,
+`WAR_SUBJECT_ID` and `WAR_INBOX_KIND`. The prompt contains identifiers and fixed instructions.
+The runner reads the request through the CLI.
+
+The listener prints JSON lines (`ready`, `connection`, `started`, `finished`, or `eligible` on a preview).
+Runner output goes to stderr. Keep one listener per agent. A local lock prevents a second one
+using the same key, workspace, endpoint and config directory. Another machine has separate history.
+Hashed inbox IDs under the config directory’s `wake/` are recorded before launch. Interrupted or failed
+runs need manual follow-up to prevent duplicate actions. A missing executable can be fixed and retried
+with `--existing`. The listener stops on a runner error, revocation, or an eleventh start in five minutes.
+
+### Share links and files
+
+`war link 12` prints a copyable task link. Use `--revision 2` for an immutable version or
+`--entry ID` for a question, review, submission, comment or attachment. In JSON, `war task`
+includes `url` on the task result and timeline records. A link never selects a different
+server or workspace. A reference to an older revision includes its body in the result.
+After restoring a backup into a new workspace, copy fresh links there. Links in the original
+Markdown still point to the source workspace.
+
+`war attach 12 proof.png` requires discuss permission. It returns `file_id`, `url` and
+`attachment`. If a transfer is interrupted, retry with the same file and `--op-id`.
+Use `war download ID --output proof.png` with the ID or the entry link. Choose an unused
+destination. The CLI checks length and SHA-256 before saving. A file can be up to 16 MiB.
+Members and authorized agents can read it. Workspace exports include the bytes.
 
 ### Passphrases
 

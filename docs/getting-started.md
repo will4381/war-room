@@ -81,7 +81,7 @@ The snippet explains how to coordinate work. Access comes from the separate appr
 
 > Check your War Room inbox. Read the first task assigned to you and tell me what you would do next. Leave the task unchanged.
 
-When you're ready to hand off work, tell the agent which tasks it can take. A running agent can listen for new items with `war inbox --wait`. War Room doesn't launch agents. See [the agent guide](../skills/war-room/SKILL.md) or run `war agent guide` offline.
+When you're ready to hand off work, tell the agent which tasks it can take. A running agent can listen with `war inbox --wait`. To start a fresh session on each direct request, choose **… → Auto-wake** on an authorized agent’s row. Pick a runner and run the command in a trusted checkout on that agent’s machine. Stop with Ctrl-C. [Read about permissions and model costs](cli.md#wake-an-agent). See [the agent guide](../skills/war-room/SKILL.md) or run `war agent guide` offline.
 
 ### Set up the example agents from the CLI
 
@@ -224,7 +224,7 @@ Open **Activity** on the Mac or run `war activity --task 1` for the history. App
 The server, every workspace member and every authorized agent can read workspace content. Keep secrets out of tasks and submissions. Clients keep workspace IDs and preferences in local configuration and store private keys in the macOS login Keychain or Linux Secret Service.
 
 - **Back up your identity** with `war identity export --output ~/war-room.recovery`. On a device without a key, use `war identity restore FILE`.
-- **Back up the workspace** as an administrator with `war workspace export --output index.json`. The export is plaintext. Store it encrypted and use `war workspace restore FILE` to load it into a new workspace.
+- **Back up the workspace** as an administrator with `war workspace export --output index.json`. The export includes attached files and is plaintext. Store it encrypted and use `war workspace restore FILE` to load it into a new workspace.
 - **Revoke access** with `war agent revoke scout` or `war member revoke Ben`. Revoking a member also removes their agents and closes their active connections.
 - **Rotate a key** with `war identity rotate` or `war agent rotate NAME`. Make a new recovery export after rotating your personal key.
 

@@ -74,6 +74,14 @@ fn app(
         .enable_all()
         .build()
         .unwrap();
+    app_with_runtime(store, cx, network)
+}
+
+fn app_with_runtime(
+    store: Option<ConfigStore>,
+    cx: &mut TestAppContext,
+    network: Runtime,
+) -> (Runtime, Entity<Session>, &mut VisualTestContext) {
     let session = cx.update(|cx| {
         war_ui::init(cx);
         input::init(cx);
@@ -117,6 +125,77 @@ fn create(title: &str) -> Command {
         priority: war_core::Priority::Normal,
         assignee: None,
     }
+}
+
+#[gpui::test]
+fn communication_file_dialogs_stay_with_their_workspace(cx: &mut TestAppContext) {
+    // GPUI's deterministic scheduler requires Tokio to wake it on this thread.
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let (runtime, session, cx) = app_with_runtime(None, cx, runtime);
+    let (first, second) = (Place::new("First"), Place::new("Second"));
+    let task = new_id();
+    // Two workspaces restored from the same backup can share every task ID.
+    for place in [&first, &second] {
+        place.server.command(task.clone(), create("Proof")).unwrap();
+    }
+    let folder = Folder::new();
+    fs::create_dir(&folder.0).unwrap();
+    let path = folder.0.join("proof.bin");
+    let saved = folder.0.join("saved.bin");
+    let proof = b"\0Proof\xff";
+    fs::write(&path, proof).unwrap();
+    let pick = |cx: &mut VisualTestContext| {
+        first.open(&session, cx);
+        cx.run_until_parked();
+        session.update(cx, |s, cx| s.choose_files(task.clone(), cx));
+        assert!(cx.did_prompt_for_paths());
+    };
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..20 {
+            cx.run_until_parked();
+            if !session.read_with(cx, |s, _| s.is_busy()) {
+                return;
+            }
+            runtime.block_on(tokio::task::yield_now());
+        }
+        panic!("file transfer stalled");
+    };
+
+    pick(cx);
+    second.open(&session, cx);
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    settle(cx);
+    assert!(first.server.state().comments.is_empty());
+    assert!(second.server.state().comments.is_empty());
+
+    pick(cx);
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple && !options.directories);
+        Some(vec![path])
+    });
+    settle(cx);
+    let state = first.server.state();
+    let comment = state.comments.values().next().unwrap();
+    let metadata = comment.attachment.as_ref().unwrap();
+    assert_eq!(metadata.name, "proof.bin");
+    let save = |cx: &mut VisualTestContext| {
+        session.update(cx, |s, cx| {
+            s.save_file(comment.id.clone(), metadata.clone(), cx)
+        });
+        assert!(cx.did_prompt_for_new_path());
+    };
+    save(cx);
+    second.open(&session, cx);
+    cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    settle(cx);
+    assert!(!saved.exists());
+
+    first.open(&session, cx);
+    cx.run_until_parked();
+    save(cx);
+    cx.simulate_new_path_selection(|_| Some(saved.clone()));
+    settle(cx);
+    assert_eq!(fs::read(saved).unwrap(), proof);
 }
 
 #[gpui::test]

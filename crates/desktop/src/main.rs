@@ -58,6 +58,13 @@ fn main() {
     let platform = wave::platform(gpui_platform::current_platform(false));
     let app = gpui::Application::with_platform(platform).with_assets(war_ui::Assets);
     app.on_reopen(|cx| app::show(cx).detach());
+    // Launch Services can deliver URLs before the first window or connection exists.
+    let (locations, mut incoming) = tokio::sync::mpsc::channel(8);
+    app.on_open_urls(move |urls| {
+        if let Some(link) = urls.iter().find_map(|url| war_client::Location::parse(url)) {
+            let _ = locations.try_send(link);
+        }
+    });
     app.run(move |cx| {
         #[cfg(feature = "measure")]
         measure::attach(cx);
@@ -90,7 +97,16 @@ fn main() {
         session.update(cx, |session, cx| session.start(cx));
         updates::start(&session, cx);
         app::watch_menu_bar(&session, cx);
-        app::show(cx).detach();
+        let opening = app::show(cx);
+        cx.spawn(async move |cx| {
+            // A cold launch from a URL should reuse the initial window, even while it opens.
+            opening.await;
+            while let Some(link) = incoming.recv().await {
+                cx.update(app::show).await;
+                cx.update(|cx| session.update(cx, |session, cx| session.open_location(link, cx)));
+            }
+        })
+        .detach();
     });
 }
 
