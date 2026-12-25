@@ -468,7 +468,7 @@ pub enum MemberCmd {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Grant {
     /// What the agent may do; repeat or separate with commas [default: everything an agent can do]
     #[arg(long = "can", value_enum, value_delimiter = ',')]
@@ -521,6 +521,30 @@ pub struct Wake {
 
 #[derive(Subcommand)]
 pub enum AgentCmd {
+    /// Add one or more local agents to a named workspace using its signed-in owner
+    #[command(
+        after_help = "Example: war agent add claude codex gemini --workspace Studio. Reuses local agent keys and verifies each connection. Already connected agents keep their existing access."
+    )]
+    Add {
+        /// Local agent profiles, for example claude, codex or gemini
+        #[arg(required = true, num_args = 1..)]
+        profiles: Vec<String>,
+        /// Fail before granting access if any named agent key is missing on this machine
+        #[arg(long)]
+        existing_only: bool,
+        #[command(flatten)]
+        grant: Grant,
+    },
+    /// Authorize one remote agent. The private prompt is valid for ten minutes
+    Invite {
+        /// Pin the suggested profile on the agent machine
+        #[arg(long)]
+        agent_profile: Option<String>,
+        #[command(flatten)]
+        grant: Grant,
+    },
+    /// Join as an agent with a private setup code on stdin. Uses only the named agent profile
+    Connect,
     /// Listen for direct work and run one local agent at a time until Ctrl-C (JSON lines)
     #[command(
         after_help = "Requires --workspace ID and an explicit --profile NAME or --id FINGERPRINT with --endpoint. Start in a trusted checkout. Each run can use model credits. Only new direct requests run unless --existing is set."

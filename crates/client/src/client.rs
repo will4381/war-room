@@ -49,6 +49,10 @@ pub enum Mode {
 pub enum Start {
     #[default]
     Authenticate,
+    EnrollAgent {
+        pass: Box<war_core::SignedAgentPass>,
+        label: String,
+    },
     CreateWorkspace {
         /// Becomes the founding member's ID.
         op_id: Id,
@@ -70,6 +74,7 @@ impl Start {
     pub(crate) fn op_id(&self) -> Option<&Id> {
         match self {
             Self::Authenticate => None,
+            Self::EnrollAgent { pass, .. } => Some(&pass.grant.id),
             Self::CreateWorkspace { op_id, .. } | Self::JoinWorkspace { op_id, .. } => Some(op_id),
         }
     }
@@ -113,6 +118,19 @@ impl ConnectOptions {
         }
         if self.start.op_id().is_some_and(|id| !is_valid_op_id(id)) {
             return invalid("invalid operation ID");
+        }
+        if let Start::EnrollAgent { pass, .. } = &self.start {
+            if self.identity.kind() != war_core::ActorKind::Agent {
+                return invalid("agent setup requires a separate agent key");
+            }
+            // Check the intended host before connecting. The Worker decides expiry on server time.
+            war_identity::verify_agent_pass(
+                pass,
+                &self.workspace_id,
+                self.endpoint.authority(),
+                pass.grant.issued_at,
+            )
+            .map_err(DomainError::from)?;
         }
         Ok(())
     }

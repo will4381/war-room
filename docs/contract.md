@@ -29,6 +29,7 @@ Both crates are pure: no I/O, clock, randomness or cryptography, native and `was
 | Fingerprint (`PublicIdentity.id`) | base64url(SHA-256(`identity.fingerprint_bytes()`)), 43 characters |
 | Challenge response (`AuthProof.signature`) | sign `challenge.signing_bytes(identity.id, purpose, authority)` |
 | Invitation (`SignedInvitation.signature`) | sign `invitation.signing_bytes()` |
+| Agent setup (`SignedAgentPass.signature`) | sign `grant.signing_bytes()` under `war-room/agent-pass/v1` |
 
 `signing_bytes(domain, fields)` prefixes each part with its u32 big-endian length, domain first. The challenge fields are, in
 order: `"war-room/auth/v1"`, session ID, workspace ID, nonce, `expires_at` in decimal, identity ID, purpose, authority.
@@ -48,6 +49,7 @@ S→C challenge { protocol, challenge { session_id, workspace_id, nonce, expires
 C→S authenticate { proof, sync }
   | create_workspace { proof, op_id, workspace_name, member_name, device_label, restore, sync }
   | join_workspace   { proof, op_id, invitation, member_name, device_label, sync }
+  | enroll_agent    { proof, pass, label, sync }
 S→C welcome { session_id, workspace, member, identity, seq, server_time, presence }
 S→C snapshot… | events…        (per `sync`)
 ```
@@ -59,6 +61,16 @@ S→C snapshot… | events…        (per `sync`)
   `resync { sync }` changes it later and restarts delivery from there.
 - Workspace creation needs no extra secret: the Worker checks the **proven** fingerprint against its allow-list.
 - Create or join whose welcome was lost: retrying returns `workspace_exists` / `already_member`; then `authenticate`.
+
+### One-time agent enrollment
+
+A signed setup code is a bearer grant for one agent. It contains the operator's public key and
+member ID, workspace ID, server authority, operation ID, issue time, capabilities and optional agent
+expiry. The code expires after ten minutes. The Worker verifies the joining key's `enroll_agent`
+challenge proof and the owner's signature, then checks that the owner is still an active human
+in that workspace. It commits a normal `AuthorizeAgent` using the signed operation ID. Only the
+first proven agent key may retry the same grant. Success, replay and rejection never expose
+the code in activity, presence or a snapshot. An agent cannot authorize another agent.
 
 ## Commands, acks, events
 

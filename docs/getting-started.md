@@ -66,12 +66,18 @@ Open the workspace menu and choose **Settings**, or press **⌘,**. Scroll to **
 
 ![The Agents section in Settings with Copy agent prompt, Add agent and two authorized agents](media/agents-setup.webp)
 
-1. Choose **Copy agent prompt**. The CLI equivalent is `war agent prompt`.
-2. Paste the prompt into your agent's chat on the machine where it will work. It creates a separate key and returns its public identity.
-3. Verify the identity came from that agent. Choose **Add agent**, paste the identity, give the agent a name and choose **Authorize**.
-4. Tell the agent to continue. It checks its permissions and inbox, then waits for instructions.
+**On your machine**, ask “Add Claude to the Index workspace” or use the CLI. It uses your saved sign-in to authorize the named agent, verifies its connection with its own key and leaves your selected workspace alone.
 
-The Mac app grants all four agent capabilities until revoked. For limited permissions or a time limit, use the [CLI delegation options](cli.md#give-an-agent-access) in place of step 3. For an existing agent on the same machine, use **… → Copy reconnect prompt** on its row or `war agent prompt --for NAME`.
+```sh
+war agent add claude --workspace Index
+war agent add codex gemini --workspace Index --existing-only
+```
+
+The first command reuses Claude’s local agent profile or creates one if needed. The second requires both profiles to exist. On Mac you can also choose **Add agent**, then pick a local agent or **Add all**.
+
+**On another machine**, choose **Copy agent prompt → Copy one-time prompt**. Paste it only into the intended agent’s private chat. The first agent to use the code within ten minutes gets access. The agent verifies the connection and reads its inbox. There’s no key to paste back.
+
+The Mac app grants all four agent capabilities until revoked. For limited access, use the [CLI options](cli.md#give-an-agent-access). To reconnect an approved agent, use **… → Copy reconnect prompt** or `war agent prompt --for NAME`.
 
 ### Give the agent a standing workflow
 
@@ -104,23 +110,13 @@ Each command creates a local agent profile with a workspace entry. Use that prof
 <details>
 <summary>Authorize Scout on a different machine</summary>
 
-On the agent's machine, create the key and return only the public identity to Ben.
+Ben creates a one-time prompt and sends it privately to Scout.
 
 ```sh
-war init --agent --profile scout
+war agent invite --agent-profile scout --can work,discuss --expires 30d
 ```
 
-Ben runs the following on his own machine, substituting that identity.
-
-```sh
-war agent delegate 'warid1.…' --name scout --can work,discuss --expires 30d
-```
-
-Use the returned workspace ID and the approved server on the agent's machine.
-
-```sh
-war workspace add WORKSPACE_ID --profile scout --endpoint wss://war-room.on-lucra-inc.workers.dev
-```
+Scout runs the supplied command on its own machine. Its key can work and discuss for thirty days. The setup prompt itself expires after ten minutes.
 
 </details>
 

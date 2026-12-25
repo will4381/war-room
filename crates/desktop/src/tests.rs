@@ -17,7 +17,7 @@ use image::RgbaImage;
 use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
 use war_client::new_id;
-use war_core::{ActorKind, Command, Invitation, Priority, Role};
+use war_core::{ActorKind, Capability, Command, Invitation, Priority, Role};
 use war_identity::{
     PrivateIdentity, decode_identity, decode_invitation, encode_identity, encode_invitation,
 };
@@ -1505,23 +1505,77 @@ fn settings_keep_management_in_the_same_row_and_hide_device_details() {
     assert!(desk.has("Heading", "Settings"));
 }
 
+pub(super) struct LocalAgents(pub Vec<(String, war_core::PublicIdentity)>);
+impl gpui::Global for LocalAgents {}
+
+#[test]
+fn add_local_agents_together_and_hide_keys_already_connected() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    let before = desk.act(|session, _| session.state().seq);
+    let keys: Vec<_> = ["claude", "gemini", "codex"]
+        .into_iter()
+        .map(|name| {
+            let key = PrivateIdentity::ephemeral(ActorKind::Agent).unwrap();
+            (name.to_owned(), key.public().clone())
+        })
+        .collect();
+    desk.app
+        .update(|cx| cx.set_global(LocalAgents(keys.clone())));
+    desk.choose("cmd-k", "Add agent");
+    assert!(desk.has("Button", "Add Claude"));
+    desk.press("Add all");
+    desk.act(|session, _| {
+        let state = session.state();
+        assert_eq!(state.seq, before + keys.len() as i64);
+        for (profile, key) in &keys {
+            let saved = &state.identities[&key.id];
+            assert_eq!(saved.label, war_client::agent_label(profile));
+            assert_eq!(saved.member_id, session.me().member_id);
+            assert_eq!(saved.kind, ActorKind::Agent);
+            assert_eq!(saved.capabilities, Capability::all());
+        }
+    });
+    desk.press("Add agent");
+    assert!(!desk.has("Button", "Add all"));
+    assert!(!desk.has("Button", "Add Claude"));
+    assert!(desk.says("No other agent keys on this Mac."));
+}
+
 #[test]
 fn copy_prompt_and_authorize_the_agents_public_identity() {
     let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
     let before = desk.act(|session, _| session.state().seq);
     desk.choose("cmd-k", "Copy agent prompt");
+    assert!(desk.has("Button", "Copy one-time prompt"));
+    desk.press("Copy one-time prompt");
     let first = desk.clipboard();
     assert!(first.contains("--workspace=demo-workspace-research"));
     assert!(!first.contains("warid1.ed25519."));
     desk.choose("cmd-k", "Agents");
     desk.press("Copy agent prompt");
+    assert_eq!(desk.clipboard(), first);
+    desk.press("Copy one-time prompt");
     let again = desk.clipboard();
     assert_ne!(first, again);
     assert!(again.contains("--endpoint='wss://demo.invalid'"));
-    assert!(again.contains("init --agent"));
+    assert!(again.contains("agent connect <<'WAR_ROOM_SETUP'"));
+    let pass = war_identity::decode_agent_pass(
+        again.lines().find(|s| s.starts_with("waragent1.")).unwrap(),
+    )
+    .unwrap();
+    war_identity::verify_agent_pass(
+        &pass,
+        "demo-workspace-research",
+        "demo.invalid",
+        pass.grant.issued_at,
+    )
+    .unwrap();
+    assert_eq!(pass.grant.capabilities, Capability::all());
+    assert!(!again.contains("init --agent"));
     assert_eq!(before, desk.act(|session, _| session.state().seq));
 
     desk.press("Add agent");
+    desk.press("Use public key");
     assert_eq!(desk.focused(), "Public identity");
     one_setting_row(desk.bounds("settings-form"));
     let agent = PrivateIdentity::ephemeral(ActorKind::Agent).unwrap();

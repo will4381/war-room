@@ -2098,8 +2098,9 @@ impl Render for Room {
                 drop(this.show_settings(window, cx))
             }))
             .on_action(cx.listener(|this, _: &Invite, window, cx| this.invite(window, cx)))
-            .on_action(cx.listener(|this, _: &CopyAgentPrompt, _, cx| {
-                Settings::copy_agent_prompt(&this.session, cx);
+            .on_action(cx.listener(|this, _: &CopyAgentPrompt, window, cx| {
+                this.show_settings(window, cx)
+                    .update(cx, |settings, cx| settings.offer_agent_prompt(window, cx));
             }))
             .on_action(cx.listener(|this, _: &AddAgent, window, cx| {
                 this.show_settings(window, cx)

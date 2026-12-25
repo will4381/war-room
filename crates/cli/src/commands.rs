@@ -16,6 +16,7 @@ use war_identity::{
 };
 use war_protocol::{Query, QueryResult};
 
+mod enrollment;
 mod inbox;
 mod wake;
 
@@ -1585,6 +1586,10 @@ async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
         .connect(&place, key, Start::Authenticate, Mode::Once)
         .await?;
     let s = Session::new(client, place).await?;
+    connected_agent(&s, id).await
+}
+
+async fn connected_agent(s: &Session, id: &str) -> Result<Out> {
     if s.welcome.identity.kind != ActorKind::Agent
         || s.welcome.identity.public.id != id
         || s.welcome.workspace.id != s.place.workspace_id
@@ -1594,8 +1599,8 @@ async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
             "this connection is not the requested agent",
         ));
     }
-    let mut out = inbox::show(&s, false, None, None).await?;
-    out.data["me"] = me(&s);
+    let mut out = inbox::show(s, false, None, None).await?;
+    out.data["me"] = me(s);
     out.data["profile"] = json!(s.place.identity.as_str());
     out.data["workspace"] = json!(s.welcome.workspace);
     out.human = format!(
@@ -1609,6 +1614,16 @@ async fn resume_agent(ctx: &Ctx, id: &str) -> Result<Out> {
 
 async fn agent(ctx: &Ctx, action: AgentCmd) -> Result<Out> {
     match action {
+        AgentCmd::Add {
+            profiles,
+            grant,
+            existing_only,
+        } => enrollment::add(ctx, profiles, grant, existing_only).await,
+        AgentCmd::Invite {
+            agent_profile,
+            grant,
+        } => enrollment::invite(ctx, agent_profile.as_deref(), grant).await,
+        AgentCmd::Connect => enrollment::connect(ctx).await,
         AgentCmd::Wake(_) => unreachable!("wake streams its own output"),
         AgentCmd::Guide => Ok(agent_guide()),
         AgentCmd::Resume { id } => resume_agent(ctx, &id).await,

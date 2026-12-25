@@ -3,14 +3,17 @@ use std::fmt;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use war_core::{
-    ActorKind, AuthProof, AuthPurpose, Challenge, Invitation, PublicIdentity, SignedInvitation,
+    ActorKind, AgentPass, AuthProof, AuthPurpose, Challenge, Invitation, PublicIdentity,
+    SignedAgentPass, SignedInvitation,
 };
 use zeroize::Zeroizing;
 
 use crate::{
     IdentityError,
     store::StoreError,
-    verify::{check_authority, check_challenge, public_identity, verify_invitation},
+    verify::{
+        check_authority, check_challenge, public_identity, verify_agent_pass, verify_invitation,
+    },
 };
 
 /// kind ‖ Ed25519 seed
@@ -102,6 +105,20 @@ impl PrivateIdentity {
             &invitation.recipient_id,
             invitation.issued_at,
         )?;
+        Ok(signed)
+    }
+
+    /// Approve one agent in one workspace. The receiving machine provides its own key.
+    pub fn sign_agent_pass(&self, grant: AgentPass) -> Result<SignedAgentPass, IdentityError> {
+        if self.kind != ActorKind::Human || grant.owner != self.public {
+            return Err(IdentityError::WrongInviter);
+        }
+        let signed = SignedAgentPass {
+            signature: self.sign(&grant.signing_bytes()),
+            grant,
+        };
+        let g = &signed.grant;
+        verify_agent_pass(&signed, &g.workspace_id, &g.authority, g.issued_at)?;
         Ok(signed)
     }
 

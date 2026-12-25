@@ -14,7 +14,7 @@ mod session;
 mod tests;
 mod transport;
 
-pub use agent::AgentPrompt;
+pub use agent::{AgentPrompt, agent_label};
 pub use client::{Ack, Client, ConnectOptions, Mode, Start, Status, Update, Updates};
 pub use config::{Config, ConfigStore, DEFAULT_ENDPOINT, Preferences, Profile};
 pub use error::Error;

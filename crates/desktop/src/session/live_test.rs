@@ -489,6 +489,23 @@ impl<'a> Agent<'a> {
         hands.simulate_keystrokes("cmd-k");
         hands.simulate_input("Copy agent prompt");
         hands.simulate_keystrokes("enter");
+        let mut clicked = false;
+        for _ in 0..120 {
+            hands.simulate_keystrokes("tab");
+            let tree = hands.update(|w, _| w.debug_a11y_tree_json()).unwrap();
+            let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+            if tree["gpui_focus"].as_str().is_some_and(|focused| {
+                tree["nodes"][focused]["aria"]["label"] == "Copy one-time prompt"
+            }) {
+                hands.simulate_keystrokes("enter");
+                hands.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                });
+                clicked = true;
+                break;
+            }
+        }
+        assert!(clicked, "the owner can approve one agent");
         let prompt = owner
             .app
             .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
@@ -498,13 +515,23 @@ impl<'a> Agent<'a> {
             place.workspace, place.endpoint
         )));
         assert!(!prompt.contains(KEY));
-        hands.simulate_keystrokes("cmd-k");
-        hands.simulate_input("Add agent");
-        hands.simulate_keystrokes("enter");
-        hands.simulate_input(&war_identity::encode_identity(key.public()));
-        hands.simulate_keystrokes("enter");
-        hands.simulate_input(label);
-        hands.simulate_keystrokes("enter");
+        let pass = war_identity::decode_agent_pass(
+            prompt
+                .lines()
+                .find(|s| s.starts_with("waragent1."))
+                .expect("one-time setup code"),
+        )
+        .unwrap();
+        let mut options =
+            ConnectOptions::new(place.endpoint.clone(), &*place.workspace, key.clone());
+        options.start = Start::EnrollAgent {
+            pass: Box::new(pass),
+            label: label.to_owned(),
+        };
+        let client = place
+            .runtime
+            .block_on(Client::connect(options))
+            .unwrap_or_else(|e| panic!("{label} could not enroll: {e:?}"));
         until(&mut owner.app, "the desktop authorizes the agent", |app| {
             owner.session.read_with(app, |session, _| {
                 let state = session.state();
@@ -523,9 +550,6 @@ impl<'a> Agent<'a> {
             })
         });
         owner.hands().simulate_keystrokes("escape");
-        let options = ConnectOptions::new(place.endpoint.clone(), &*place.workspace, key);
-        let client = place.runtime.block_on(Client::connect(options));
-        let client = client.unwrap_or_else(|e| panic!("{label} could not connect: {e:?}"));
         let actor = client
             .welcome()
             .expect("a connected client has a welcome")

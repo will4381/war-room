@@ -1,5 +1,8 @@
 //! One scrolling Settings page. Palette shortcuts jump directly to a section.
 
+mod setup;
+use setup::Setup;
+
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, Pixels, ScrollHandle, SharedString, Stateful, Task, Window, div, prelude::*, px,
@@ -89,6 +92,7 @@ pub struct Settings {
     /// At most one person, agent or invitation shows its management actions.
     managing: Option<SharedString>,
     choosing_runner: bool,
+    setup: Option<Setup>,
 }
 
 impl Settings {
@@ -104,6 +108,7 @@ impl Settings {
             asked: None,
             managing: None,
             choosing_runner: false,
+            setup: None,
         }
     }
 
@@ -111,6 +116,7 @@ impl Settings {
         // The title is child zero. Opening another section preserves an unfinished form.
         self.asked = None;
         self.managing = None;
+        self.setup = None;
         self.scroll.scroll_to_top_of_item(1 + section as usize);
         cx.notify();
     }
@@ -137,12 +143,8 @@ impl Settings {
         }
     }
 
-    pub fn add_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.turn_to(Section::Agents, cx);
-        self.open(Kind::Agent, window, cx);
-    }
-
     fn open(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup = None;
         if let Some(form) = &self.form {
             if form.sending.is_some() {
                 return;
@@ -501,11 +503,6 @@ impl Settings {
             .on_click(cx.listener(move |this, _, window, cx| this.open(kind, window, cx)))
     }
 
-    /// Generate at click time so that two agents on the same machine get different profiles.
-    pub fn copy_agent_prompt(session: &Entity<Session>, cx: &mut App) {
-        Self::copy_prompt(session, None, None, cx)
-    }
-
     fn copy_prompt(
         session: &Entity<Session>,
         existing: Option<&str>,
@@ -531,7 +528,7 @@ impl Settings {
                         }
                     }
                     Some(_) => Err("This agent is no longer active.".to_owned()),
-                    None => AgentPrompt::new(&workspace.id, &endpoint, None).map(|p| p.text),
+                    None => Self::one_time_prompt(session, &workspace.id, &endpoint),
                 },
                 _ => Err("Open a workspace as a person to set up an agent.".to_owned()),
             }
@@ -543,6 +540,8 @@ impl Settings {
                     Notice::info(
                         "Command copied. Run it in a trusted repo. Ctrl-C stops listening.",
                     )
+                } else if existing.is_none() {
+                    Notice::info("Private prompt copied. It works once, for 10 minutes.")
                 } else {
                     Notice::info("Prompt copied. Paste it into your agent’s chat.")
                 }
@@ -666,18 +665,27 @@ impl Settings {
         }
         match section {
             Section::Members if admin => head.child(self.open_button(Kind::Invite, "Invite", cx)),
+            Section::Agents if self.setup.is_some() => head.child(
+                Button::new("setup-close", "Cancel")
+                    .quiet()
+                    .text()
+                    .on_click(cx.listener(|this, _, window, cx| this.collapse(window, cx))),
+            ),
             Section::Agents if session.me().is_human() => head
                 .child(
                     Button::new("agent-prompt", "Copy agent prompt")
                         .quiet()
                         .text()
                         .on_click(
-                            cx.listener(|this, _, _, cx| {
-                                Self::copy_agent_prompt(&this.session, cx)
-                            }),
+                            cx.listener(|this, _, window, cx| this.offer_agent_prompt(window, cx)),
                         ),
                 )
-                .child(self.open_button(Kind::Agent, "Add agent", cx)),
+                .child(
+                    Button::new("add-agent", "Add agent")
+                        .quiet()
+                        .text()
+                        .on_click(cx.listener(|this, _, window, cx| this.add_agent(window, cx))),
+                ),
             _ => head,
         }
     }
@@ -685,6 +693,7 @@ impl Settings {
     fn collapse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.managing = None;
         self.asked = None;
+        self.setup = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -855,14 +864,18 @@ impl Settings {
             )
         });
         div()
+            .children(self.setup_rows(state, cx))
             .children(self.form(Kind::Agent, cx))
-            .when(agents.is_empty() && !self.editing(Kind::Agent), |el| {
-                el.child(
-                    setting_row()
-                        .text_color(color::MUTED)
-                        .child("No agents yet"),
-                )
-            })
+            .when(
+                agents.is_empty() && self.setup.is_none() && !self.editing(Kind::Agent),
+                |el| {
+                    el.child(
+                        setting_row()
+                            .text_color(color::MUTED)
+                            .child("No agents yet"),
+                    )
+                },
+            )
             .children(agents.into_iter().enumerate().map(|(index, key)| {
                 self.agent(state, key, cx)
                     .when(index == 0, |row| row.layout_probe("first-agent-row"))
@@ -1211,7 +1224,7 @@ impl Render for Settings {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .on_action(cx.listener(|this, _: &crate::keys::Back, window, cx| {
-                if this.managing.is_some() {
+                if this.managing.is_some() || this.setup.is_some() {
                     this.collapse(window, cx);
                 } else if let Some(form) = &this.form {
                     if form.sending.is_none() {

@@ -59,7 +59,7 @@ pub enum Sync {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientMessage {
-    // Exactly one of these three answers the challenge.
+    // Exactly one of these messages answers the challenge.
     Authenticate {
         proof: AuthProof,
         #[serde(default)]
@@ -85,6 +85,14 @@ pub enum ClientMessage {
         invitation: SignedInvitation,
         member_name: String,
         device_label: String,
+        #[serde(default)]
+        sync: Sync,
+    },
+
+    EnrollAgent {
+        proof: AuthProof,
+        pass: Box<war_core::SignedAgentPass>,
+        label: String,
         #[serde(default)]
         sync: Sync,
     },

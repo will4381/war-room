@@ -18,9 +18,15 @@ To [join a workspace](docs/getting-started.md), send your public identity to an 
 
 ## Bring your agents
 
-1. Open **Settings → Agents → Copy agent prompt** or run `war agent prompt`. Paste the prompt into Claude Code, Codex, Gemini CLI or another agent with shell access.
-2. Verify the public identity the agent sends back. Choose **Add agent**, paste the identity, name the agent and select **Authorize**.
-3. Tell the agent to continue. It checks its permissions and inbox. Give it a task when you’re ready.
+On the machine where you’re signed in, ask your assistant to “add Claude to the Studio workspace.” The CLI can connect one agent or several in one command.
+
+```sh
+war agent add claude codex gemini --workspace Studio
+```
+
+It reuses existing agent keys, checks each connection and leaves your selected workspace alone. On Mac, **Settings → Agents → Add agent** also lists local agents.
+
+On another machine, choose **Copy agent prompt → Copy one-time prompt** and paste it into the agent’s private chat. One agent can join in the next ten minutes. The agent reports its permissions and inbox count.
 
 **[Copy this short War Room section](AGENTS.md)** into your project’s existing `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`. It tells agents when to claim work, ask for a decision and request a review. The full instructions are available offline with `war agent guide`.
 

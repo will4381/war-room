@@ -695,6 +695,12 @@ async fn establish(
             proof.map_err(|e| Error::Protocol(e.to_string()))
         };
         let message = match start {
+            Start::EnrollAgent { pass, label } => ClientMessage::EnrollAgent {
+                proof: prove(AuthPurpose::EnrollAgent)?,
+                pass,
+                label,
+                sync,
+            },
             Start::Authenticate => ClientMessage::Authenticate {
                 proof: prove(AuthPurpose::Authenticate)?,
                 sync,

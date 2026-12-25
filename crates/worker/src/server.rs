@@ -235,6 +235,7 @@ impl<H: Host, S: Sql> Server<H, S> {
             ClientMessage::Authenticate { proof, .. } => (proof, AuthPurpose::Authenticate),
             ClientMessage::CreateWorkspace { proof, .. } => (proof, AuthPurpose::CreateWorkspace),
             ClientMessage::JoinWorkspace { proof, .. } => (proof, AuthPurpose::JoinWorkspace),
+            ClientMessage::EnrollAgent { proof, .. } => (proof, AuthPurpose::EnrollAgent),
             _ => {
                 let why = "answer the challenge first";
                 return Err(DomainError::new(ErrorCode::Unauthenticated, why));
@@ -304,6 +305,55 @@ impl<H: Host, S: Sql> Server<H, S> {
                     )
                 })?;
                 (Some(committed), sync)
+            }
+            ClientMessage::EnrollAgent {
+                pass, label, sync, ..
+            } => {
+                war_identity::verify_agent_pass(&pass, workspace_id, authority, now)?;
+                let unavailable = || {
+                    DomainError::new(
+                        ErrorCode::InviteUnavailable,
+                        "this agent setup code is no longer available",
+                    )
+                };
+                if !self.db.open(now)? {
+                    return Err(unavailable());
+                }
+                let grant = pass.grant;
+                // The signed command's actor is the person, never the joining key.
+                // Check their membership on every attempt, including a retry after a lost welcome.
+                let owner = authorize(&self.db, &grant.owner.id, now).map_err(|_| unavailable())?;
+                if !owner.actor.is_human() || owner.actor.member_id != grant.member_id {
+                    return Err(unavailable());
+                }
+                let committed = self.db.command(grant.id, &grant.owner.id, now, |op| {
+                    decide(
+                        &self.db,
+                        op,
+                        Command::AuthorizeAgent {
+                            identity: key.clone(),
+                            label,
+                            capabilities: grant.capabilities,
+                            expires_at: grant.agent_expires_at,
+                        },
+                    )
+                })?;
+                // Reusing the same operation ID is safe only for the first agent key.
+                // This check also works after the event's changes have been compacted.
+                let event = &committed.event.activity;
+                if event.kind != war_core::ActivityKind::IdentityAuthorized
+                    || event.subject_id != key.id
+                    || event.actor.member_id != grant.member_id
+                    || !self.db.identity(&key.id)?.is_some_and(|identity| {
+                        identity.kind == war_core::ActorKind::Agent
+                            && identity.member_id == grant.member_id
+                    })
+                {
+                    return Err(unavailable());
+                }
+                // A lost welcome can lead to another proof for the same pass.
+                // Existing live sessions already observed its authorization.
+                ((!committed.duplicate).then_some(committed), sync)
             }
             ClientMessage::Authenticate { sync, .. } => (None, sync),
             _ => (None, Sync::None),
@@ -500,7 +550,8 @@ impl<H: Host, S: Sql> Server<H, S> {
             }
             ClientMessage::Authenticate { .. }
             | ClientMessage::CreateWorkspace { .. }
-            | ClientMessage::JoinWorkspace { .. } => {
+            | ClientMessage::JoinWorkspace { .. }
+            | ClientMessage::EnrollAgent { .. } => {
                 self.end(socket, id, close::BAD_MESSAGE, "already authenticated", now);
                 return None;
             }

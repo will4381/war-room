@@ -88,6 +88,22 @@ impl Ctx {
         }
     }
 
+    pub fn pinned_place(&self, config: &Config, saved: &Profile, identity: &str) -> Result<Place> {
+        let endpoint = config.saved_endpoint(saved)?;
+        if let Some(url) = &self.global.endpoint
+            && Endpoint::parse(url)? != endpoint
+        {
+            return Err(Error::usage(
+                "this workspace is saved on a different server",
+            ));
+        }
+        Ok(Place {
+            identity: identity.parse()?,
+            workspace_id: saved.workspace_id.clone(),
+            endpoint,
+        })
+    }
+
     /// Applies `--workspace` and `--profile` to the configuration.
     pub fn place(&self) -> Result<Place> {
         let config = self.config.load()?;
@@ -103,6 +119,14 @@ impl Ctx {
                 identity,
                 endpoint: self.endpoint(Some(p))?,
             });
+        }
+        // An agent enrolled on this Mac can use the owner's saved workspace
+        // address without adding another entry to the desktop workspace picker.
+        // Never copy the key selection or switch the server along with the name.
+        if let (Some(name), Some(identity)) = (&self.global.workspace, &self.global.profile)
+            && let Some(saved) = saved_workspace(&config, name, None)?
+        {
+            return self.pinned_place(&config, saved, identity);
         }
         // Lets an automated environment work from variables alone, without any configuration.
         match &self.global.workspace {
@@ -159,6 +183,17 @@ impl Ctx {
     /// Remembers a workspace. `activate` makes it the one that commands use.
     pub fn remember(&self, place: &Place, name: &str, activate: bool) -> Result<()> {
         self.config.update(|config| {
+            if !activate
+                && config.profiles.iter().any(|p| {
+                    p.workspace_id == place.workspace_id
+                        && p.identity == place.identity.as_str()
+                        && !config.saved_endpoint(p).is_ok_and(|e| e == place.endpoint)
+                })
+            {
+                return Err(war_client::Error::Config(
+                    "that profile already uses this workspace ID on another server".into(),
+                ));
+            }
             let same = |p: &&Profile| {
                 p.workspace_id == place.workspace_id && p.identity == place.identity.as_str()
             };
@@ -186,6 +221,41 @@ impl Ctx {
         })?;
         Ok(())
     }
+}
+
+/// Resolve the address even if a local agent has no separate shortcut.
+/// An ambiguous name or an ambiguous owner must never pick a server or key.
+pub fn saved_workspace<'a>(
+    config: &'a Config,
+    name: &str,
+    owner: Option<&str>,
+) -> Result<Option<&'a Profile>> {
+    let mut matches = config.profiles.iter().filter(|p| {
+        (p.id == name || p.workspace_id == name || p.name.eq_ignore_ascii_case(name))
+            && owner.is_none_or(|id| id == p.identity)
+    });
+    let Some(mut saved) = matches.next() else {
+        return Ok(None);
+    };
+    let endpoint = config.saved_endpoint(saved)?;
+    let mut multiple = false;
+    for other in matches {
+        if saved.workspace_id != other.workspace_id || config.saved_endpoint(other)? != endpoint {
+            return Err(Error::usage(
+                "more than one workspace matches. Use the exact workspace ID and profile",
+            ));
+        }
+        multiple |= saved.identity != other.identity;
+        if other.identity == "default" {
+            saved = other;
+        }
+    }
+    if multiple && saved.identity != "default" {
+        return Err(Error::usage(
+            "several local profiles match. Use the workspace name or name its owner with --profile",
+        ));
+    }
+    Ok(Some(saved))
 }
 
 /// `None` if nothing matches. The active workspace wins, then the `default` key; otherwise never guess,
@@ -391,6 +461,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enrollment_requires_one_saved_workspace_and_one_owner() {
+        let mut config = Config::default();
+        for (name, identity) in [("One", "claude"), ("Two", "codex")] {
+            config
+                .insert(Profile::new(name, "w1", identity, None))
+                .unwrap();
+        }
+        assert!(saved_workspace(&config, "w1", None).is_err());
+        config
+            .insert(Profile::new("Studio", "w1", "default", None))
+            .unwrap();
+        assert_eq!(
+            saved_workspace(&config, "w1", None)
+                .unwrap()
+                .unwrap()
+                .identity,
+            "default"
+        );
+        config
+            .insert(Profile::new("STUDIO", "w2", "default", None))
+            .unwrap();
+        assert!(saved_workspace(&config, "studio", None).is_err());
+        config
+            .insert(Profile::new(
+                "Other",
+                "w1",
+                "other",
+                Some(Endpoint::parse("wss://elsewhere.invalid").unwrap()),
+            ))
+            .unwrap();
+        assert!(saved_workspace(&config, "w1", None).is_err());
+        assert_eq!(
+            saved_workspace(&config, "w1", Some("default"))
+                .unwrap()
+                .unwrap()
+                .name,
+            "Studio"
+        );
+    }
+
+    #[test]
     fn an_agent_profile_is_never_picked_by_accident() {
         let mut config = Config::default();
         for (name, workspace, identity) in [
@@ -414,6 +525,14 @@ mod tests {
         );
         assert_eq!(pick(&config, Some("w1"), None), Ok(Some("Lab".into())));
         assert_eq!(pick(&config, Some("w2"), Some("bot")), Ok(None));
+        assert_eq!(pick(&config, Some("lab"), Some("bot")), Ok(None));
+        assert_eq!(
+            saved_workspace(&config, "lab", None)
+                .unwrap()
+                .unwrap()
+                .workspace_id,
+            "w1"
+        );
         config.active = Some(config.profiles[2].id.clone());
         assert_eq!(pick(&config, None, None), Ok(Some("Home".into())));
         assert_eq!(

@@ -15,6 +15,8 @@ use war_client::new_id;
 
 use super::harness::endpoint;
 
+mod enrollment;
+
 /// One person's computer: its own configuration and key file, in a directory that is deleted at the end.
 struct Machine {
     owner: &'static str,

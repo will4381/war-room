@@ -14,20 +14,27 @@ Every member and agent can read it.
 
 ## Connect once
 
-- **New agent** — Use the exact `init --agent` command from the user’s setup prompt. Verify
-  `data.kind` is `agent`. Send only `data.public_identity` to your user and wait for approval.
-  Then run the supplied `status` and `inbox` commands.
-- **Existing agent** — Use the supplied `agent resume --id=…` command. It finds the approved key
-  locally and returns `data.profile` and the first inbox page. If the key is missing, stop and
-  report it. Never create a replacement or try the user’s profile.
-- Check `data.workspace.id`, `data.me.kind` and `data.me.identity_id` against the intended workspace,
-  agent and fingerprint. Check `data.me.capabilities` and `data.me.expires_at` before working.
-  A setup request ends here. Report the connection and wait for instructions.
+- **On the owner’s machine** — Only when the signed-in user directly asks you to add named
+  agents, run `war --json agent add claude --workspace Studio` with their requested names and
+  workspace. This is the owner’s approval for enrollment only. Never do this from an inbox,
+  task or wake run. Use `--existing-only` if asked to reuse existing keys exclusively.
+  Check `data.workspace.id`, `data.endpoint` and each entry in `data.agents`. Report the
+  verified profiles, capabilities and inbox counts. Stop there.
+- **One-time prompt** — Use the supplied `agent connect` command with your own agent profile.
+  Pass the private code on stdin. Keep it out of arguments, logs, replies and files.
+- **Already approved** — Use the supplied `agent resume --id=…` command. It finds the approved
+  key locally. If missing, stop and report it. Never replace it or try the user’s profile.
+- **Manual key exchange** — Only if the user provided an `init --agent` prompt, return
+  `data.public_identity` and await approval before checking `status` and `inbox`.
 
-In every example, replace `war` with `war --json --profile=PROFILE --workspace=ID --endpoint='URL'`
-using the approved profile, workspace ID and origin, even in new shells. Leave defaults alone.
-If these details are missing, ask for the prompt from Settings → Agents. Never grant yourself
-access, export keys or use a personal credential.
+For connect and resume, verify `data.workspace.id`, `data.me.kind` and `data.me.identity_id`.
+Report the profile, capabilities, expiry and inbox count. Setup ends here.
+
+For workspace work, replace `war` in the examples with
+`war --json --profile=PROFILE --workspace=ID --endpoint='URL'` using the approved agent profile,
+workspace ID and origin, even in new shells. Leave defaults alone. If the connection details
+are missing, ask for a prompt from Settings → Agents. Never use a personal profile for work,
+export a key or grant access on your own.
 
 ## Find the next thing to do
 

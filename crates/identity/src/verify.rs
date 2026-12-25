@@ -3,11 +3,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use war_core::{
     Algorithm, AuthProof, AuthPurpose, Challenge, DomainError, ErrorCode, Millis, PublicIdentity,
-    SignedInvitation, is_valid_id, is_valid_op_id, limits,
+    SignedAgentPass, SignedInvitation, is_valid_id, is_valid_op_id, limits,
 };
 
 const IDENTITY_PREFIX: &str = "warid1.";
 const INVITATION_PREFIX: &str = "warinvite1.";
+const AGENT_PASS_PREFIX: &str = "waragent1.";
 /// Above the largest valid invitation, whose text fields are bounded by `war_core::limits`.
 const INVITATION_CODE_MAX: usize = 4096;
 /// How far an inviter's clock may run ahead of the verifier's.
@@ -42,6 +43,12 @@ pub enum IdentityError {
     WrongRecipient,
     #[error("the invitation names another inviter")]
     WrongInviter,
+    #[error("invalid agent setup code")]
+    MalformedAgentPass,
+    #[error("this setup code is for another server")]
+    WrongAuthority,
+    #[error("the agent setup code has expired. Ask for a new one-time prompt")]
+    AgentPassExpired,
 }
 
 impl From<IdentityError> for DomainError {
@@ -49,10 +56,11 @@ impl From<IdentityError> for DomainError {
         use IdentityError::*;
         let code = match error {
             BadSignature | ChallengeExpired => ErrorCode::Unauthenticated,
-            InvitationExpired => ErrorCode::InviteExpired,
-            WrongWorkspace | WrongRecipient | WrongInviter => ErrorCode::Forbidden,
+            InvitationExpired | AgentPassExpired => ErrorCode::InviteExpired,
+            WrongWorkspace | WrongRecipient | WrongInviter | WrongAuthority => ErrorCode::Forbidden,
             MalformedIdentity | UnsupportedAlgorithm | InvalidKey | FingerprintMismatch
-            | MalformedChallenge | MalformedAuthority | MalformedInvitation => ErrorCode::Invalid,
+            | MalformedChallenge | MalformedAuthority | MalformedInvitation
+            | MalformedAgentPass => ErrorCode::Invalid,
         };
         Self::new(code, error.to_string())
     }
@@ -285,4 +293,55 @@ pub fn decode_invitation(code: &str) -> Result<SignedInvitation, IdentityError> 
         // fields, which the signature would not cover.
         .filter(|signed| encode_invitation(signed) == code)
         .ok_or(IdentityError::MalformedInvitation)
+}
+
+/// A setup code is a secret until redeemed. Keep it off command lines, logs and activity.
+pub fn encode_agent_pass(signed: &SignedAgentPass) -> String {
+    let json = serde_json::to_vec(signed).expect("an agent pass contains only scalar fields");
+    format!("{AGENT_PASS_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
+}
+
+/// Parse the exact canonical encoding. Verify against the *intended* server and workspace next.
+pub fn decode_agent_pass(code: &str) -> Result<SignedAgentPass, IdentityError> {
+    let code = code.trim_ascii();
+    if code.len() > INVITATION_CODE_MAX {
+        return Err(IdentityError::MalformedAgentPass);
+    }
+    code.strip_prefix(AGENT_PASS_PREFIX)
+        .and_then(|body| URL_SAFE_NO_PAD.decode(body).ok())
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .filter(|pass| encode_agent_pass(pass) == code)
+        .ok_or(IdentityError::MalformedAgentPass)
+}
+
+/// Authorizes only the enrollment operation. The Worker also checks the signing
+/// member's current authority and consumes the operation ID in the grant transaction.
+pub fn verify_agent_pass(
+    signed: &SignedAgentPass,
+    workspace: &str,
+    authority: &str,
+    now: Millis,
+) -> Result<(), IdentityError> {
+    let g = &signed.grant;
+    check_authority(authority)?;
+    if g.workspace_id != workspace {
+        return Err(IdentityError::WrongWorkspace);
+    }
+    if g.authority != authority {
+        return Err(IdentityError::WrongAuthority);
+    }
+    if !is_valid_op_id(&g.id)
+        || !is_valid_id(&g.member_id)
+        || !is_valid_id(workspace)
+        || g.authority.len() > limits::ENDPOINT_MAX
+        || g.capabilities.is_empty()
+        || g.issued_at < 0
+        || g.issued_at > now.saturating_add(30_000)
+    {
+        return Err(IdentityError::MalformedAgentPass);
+    }
+    if now >= g.valid_until() || g.agent_expires_at.is_some_and(|expiry| expiry <= now) {
+        return Err(IdentityError::AgentPassExpired);
+    }
+    verify(&g.owner, &g.signing_bytes(), &signed.signature)
 }

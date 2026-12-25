@@ -39,6 +39,8 @@ pub mod limits {
     pub const WORKSPACE_FILE_BYTES: u32 = 256 * 1024 * 1024;
     pub const WORKSPACE_FILES: usize = 4096;
     pub const ACKS_PER_COMMAND: usize = 100;
+    /// A setup prompt is a one-use bearer grant. This limits redemption, not the lifetime of the key.
+    pub const AGENT_PASS_MS: i64 = 10 * 60_000;
     pub const RESTORE_RECORDS: usize = 500;
 
     // Revoking a member writes all their keys and claimed records into one
@@ -195,6 +197,7 @@ pub enum AuthPurpose {
     Authenticate,
     CreateWorkspace,
     JoinWorkspace,
+    EnrollAgent,
 }
 
 impl AuthPurpose {
@@ -203,6 +206,7 @@ impl AuthPurpose {
             Self::Authenticate => "authenticate",
             Self::CreateWorkspace => "create_workspace",
             Self::JoinWorkspace => "join_workspace",
+            Self::EnrollAgent => "enroll_agent",
         }
     }
 }
@@ -293,6 +297,75 @@ impl Invitation {
 pub struct SignedInvitation {
     pub invitation: Invitation,
     pub signature: String,
+}
+
+/// Permission to enroll exactly one agent under the signing member. The key is
+/// chosen on the receiving machine. No bearer credential enters the activity log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPass {
+    /// The single-use operation ID in the workspace's activity log.
+    pub id: Id,
+    pub workspace_id: Id,
+    pub authority: String,
+    pub owner: PublicIdentity,
+    pub member_id: Id,
+    pub issued_at: Millis,
+    pub capabilities: BTreeSet<Capability>,
+    pub agent_expires_at: Option<Millis>,
+}
+
+impl AgentPass {
+    pub fn valid_until(&self) -> Millis {
+        self.issued_at.saturating_add(limits::AGENT_PASS_MS)
+    }
+
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        // A new capability must have an explicit wire representation before it can be granted.
+        let mut permissions: Vec<&str> = self
+            .capabilities
+            .iter()
+            .map(|cap| match cap {
+                Capability::Create => "create",
+                Capability::Work => "work",
+                Capability::Review => "review",
+                Capability::Discuss => "discuss",
+            })
+            .collect();
+        permissions.sort_unstable();
+        signing_bytes(
+            "war-room/agent-pass/v1",
+            &[
+                &self.id,
+                &self.workspace_id,
+                &self.authority,
+                &self.owner.id,
+                self.owner.algorithm.as_str(),
+                &self.owner.public_key,
+                &self.member_id,
+                &self.issued_at.to_string(),
+                &self.valid_until().to_string(),
+                &permissions.join(","),
+                &self
+                    .agent_expires_at
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+            ],
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAgentPass {
+    pub grant: AgentPass,
+    pub signature: String,
+}
+
+impl fmt::Debug for SignedAgentPass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignedAgentPass([redacted])")
+    }
 }
 
 // ---------------------------------------------------------------- people

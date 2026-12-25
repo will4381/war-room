@@ -122,6 +122,11 @@ impl Config {
         self.endpoint_from(env::var("WAR_ENDPOINT").ok().as_deref(), profile)
     }
 
+    /// For local enrollment, a process environment must not redirect the owner's connection.
+    pub fn saved_endpoint(&self, profile: &Profile) -> Result<Endpoint, Error> {
+        self.endpoint_from(None, Some(profile))
+    }
+
     fn endpoint_from(
         &self,
         env: Option<&str>,

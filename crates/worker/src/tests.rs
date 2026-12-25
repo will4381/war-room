@@ -5,6 +5,7 @@
 //! depend on its memory.
 
 mod attachments;
+mod enrollment;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

@@ -69,6 +69,9 @@ war join INVITATION|- --as MY_NAME [--file PATH] [--device NAME]
 war member list | rename WHO NAME | role WHO member|admin | revoke WHO
 war member revoke-key FINGERPRINT | replace-key FINGERPRINT PUBLIC
 
+war agent add PROFILE... --workspace NAME [--existing-only] [--can …] [--expires …]
+war agent invite [--agent-profile NAME] [--can …] [--expires …]
+war --profile=PROFILE --workspace=ID --endpoint=URL agent connect < PRIVATE_CODE
 war agent prompt [--agent-profile NAME | --for AGENT]
 war --workspace=ID --endpoint=URL agent resume --id=FINGERPRINT
 war agent guide
@@ -116,8 +119,8 @@ war update [--online] [--check]
 ### Profiles, workspaces and servers
 
 A *profile* is a key in the OS keychain. A *workspace entry* in the config file joins a workspace ID, a profile and a
-server. `war workspace create`, `join` and `add` save an entry and select it. `war agent create` saves one without
-selecting it.
+server. `war workspace create`, `join` and `add` save an entry and select it. `war agent create` and `agent connect` save entries without
+selecting them. `war agent add` reuses the saved workspace address and leaves the picker unchanged.
 
 | What | Order |
 | --- | --- |
@@ -135,17 +138,40 @@ selecting it.
 
 ### Give an agent access
 
-Select the workspace first, then run `war agent prompt`. On macOS, `war agent prompt | pbcopy` copies the
-same instructions as **Settings → Agents → Copy agent prompt**. Paste them into the agent's chat.
-Each setup prompt proposes a new profile. Use `--agent-profile scout` to pick a specific profile name.
-`--profile` still selects your own workspace entry. Setup reads local configuration only. Neither kind
-of prompt grants access or contains credentials or workspace content.
+**On your own machine**, name a saved workspace and the agents you want to connect.
 
-The agent returns its public identity. Confirm that it came from the intended agent, then choose **Add agent**
-or run `war agent delegate PUBLIC --name scout --can work,discuss --expires 30d` as yourself. The desktop
-grants all four agent capabilities until revoked. Use the CLI for a narrower grant or an expiry.
-Tell the agent to continue. Its `status` and `inbox` commands include the workspace ID, origin and profile,
-so there is no need to run `workspace add` or change the human user's selection.
+```sh
+war agent add claude --workspace Studio
+war agent add codex gemini --workspace Studio --existing-only
+```
+
+This is an owner operation, intended only for an explicit request from the person signed in on the
+machine. The CLI uses the saved server and checks your login. It reuses each local agent key or creates
+one if missing. Use `--existing-only` to require all the named keys to exist. Already connected agents
+keep their permissions. Revoked keys and human profiles cannot be reused as agents.
+
+Each agent signs in with its own key and checks the first inbox page. The JSON includes `workspace`,
+`endpoint` and an `agents` array with each profile, fingerprint (`identity_id`), permissions, expiry,
+inbox count and a ready-to-run `resume` command. Your selected workspace stays the same. The grants are
+separate operations. If a connection drops, repeat the command to finish.
+
+**On another machine**, the owner can copy a single-use prompt. On macOS, choose **Settings → Agents →
+Copy agent prompt → Copy one-time prompt** or use the CLI to narrow the grant.
+
+```sh
+war agent invite --agent-profile scout --can work,discuss --expires 30d | pbcopy
+```
+
+Paste it directly into the intended agent’s private chat. Anyone with this code can enroll **one**
+agent within ten minutes. Keep it out of files, logs, shell history and workspace messages. The agent
+runs the supplied `agent connect` command with the code on standard input. The named agent keeps its
+own key and gets its permissions and inbox in one response. A lost response can be retried with the
+same key while the code is valid. The grant above lasts 30 days from issue. By default an agent gets
+all four capabilities until revoked. Use `war agent revoke NAME` to remove an enrolled agent.
+
+**Manual verification** is available if you prefer to approve a specific public identity. The offline
+`war agent prompt` prints instructions that grant no access. Check the returned public key and use
+**Add agent → Use public key** or `war agent delegate PUBLIC --name scout`.
 
 For another session with an approved agent, run `war agent prompt --for scout` from the owner's profile
 or choose **… → Copy reconnect prompt** on its row. This checks that the agent is still active. Paste
@@ -154,7 +180,7 @@ workspace ID, endpoint and public fingerprint. It looks for a matching local age
 profile and only signs in with that key. An explicit `--profile` or `WAR_PROFILE` restricts the lookup.
 No key or configuration is created. Use the returned `data.profile` for subsequent commands.
 
-Both prompts return `data.prompt`, `endpoint` and `workspace_id` with `--json`. Setup also returns
+The prompt commands return `data.prompt`, `endpoint` and `workspace_id` with `--json`. Setup also returns
 `profile`. Reconnect returns `fingerprint`. The resume command returns `workspace`, `me`, `profile` and
 the first inbox page together.
 

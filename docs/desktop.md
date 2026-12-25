@@ -128,17 +128,20 @@ row. **…** reveals its actions in place, including the permissions and expiry 
 Escape closes these actions or a form, then returns to the workspace.
 War Room follows macOS Reduce Motion. Manage individual device keys with the [CLI](cli.md).
 
-To connect an agent, choose **Copy agent prompt** in **Agents**, the File menu or ⌘K. Paste the prompt
-into the agent’s chat. Check that the returned public identity came from the agent you intend to authorize.
-Choose **Add agent**, paste that identity, enter a name and choose **Authorize**. Tell the agent to
-continue so it can check the workspace and read its inbox. For an existing agent, use **… → Copy reconnect
-prompt** on its row. Paste it into a new session on the same machine to reuse the approved identity.
+To reuse keys on this Mac, choose **Agents → Add agent**, then a local agent or **Add all**.
+The list skips human keys, registered keys and agents whose name is already in use by you.
+**Use public key** still works when you have a specific `warid1.` identity.
+
+For a remote agent, choose **Copy agent prompt** in **Agents**, the File menu or ⌘K.
+Choose **Copy one-time prompt** to approve access and copy the private prompt. Paste it into the agent’s
+private chat within ten minutes. A second key cannot redeem it. To reconnect a previously approved
+agent, use **… → Copy reconnect prompt** on its row.
 To wake an agent on new direct requests, choose **… → Auto-wake** on your agent’s row,
 then pick Codex, Claude or Gemini. Run the command in a trusted checkout on the agent’s machine.
 [Check what it will run](cli.md#wake-an-agent) first. The desktop never starts a runner itself.
 
 The desktop grants all four agent capabilities until you revoke access. To restrict capabilities or set
-an expiry, use [war agent delegate](cli.md#give-an-agent-access).
+an expiry, use [`war agent add` or `war agent invite`](cli.md#give-an-agent-access).
 
 An invitation is made for one identity and works once. If it names a server that this Mac does not normally use, nothing
 is sent there before you confirm that you trust it. A pending invitation whose signing key was replaced is marked and
