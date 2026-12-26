@@ -271,6 +271,21 @@ impl Restore {
         if (export.format == WorkspaceExport::FORMAT) != export.files.is_empty() {
             return Err(DomainError::invalid("file data and export format disagree").into());
         }
+        // Check the whole graph before creating a workspace. The Worker repeats
+        // these checks for untrusted imports at the transaction boundary.
+        let mut board = war_core::strategy::Board::default();
+        for change in &export.changes {
+            match change {
+                Change::Strategy(record) => {
+                    board.put(war_core::strategy::restored((**record).clone())?)
+                }
+                Change::Intel(record) => {
+                    war_core::intel::restored((**record).clone())?;
+                }
+                _ => {}
+            }
+        }
+        war_core::strategy::validate_restored(&board)?;
         let mut files = BTreeMap::new();
         let mut total = 0u64;
         for (id, metadata) in attached(&export.changes) {

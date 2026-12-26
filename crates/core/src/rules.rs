@@ -22,6 +22,8 @@ pub struct Decision {
     pub event: Event,
     /// Store these; they are never broadcast.
     pub bodies: Vec<SubmissionBody>,
+    /// Never included in the public event, replay, snapshot or export.
+    pub sealed: Vec<Sealed>,
 }
 
 /// Current authority of an identity.
@@ -182,6 +184,27 @@ pub fn join_workspace(
 /// Authorizes and evaluates one command against current state. Pure: the caller
 /// deduplicates `op.op_id` first and commits the decision atomically.
 pub fn decide(store: &impl Store, op: &Op, command: Command) -> Result<Decision> {
+    let restoring = matches!(&command, Command::Restore { .. } | Command::FinishRestore);
+    let deployment = matches!(&command, Command::Strategy(a) if matches!(**a, crate::strategy::Action::DeployInvestigator { .. }));
+    let mut decision = evaluate(store, op, command, true)?;
+    if !restoring {
+        crate::ops::after(store, op, &mut decision)?;
+        // An explicit deployment promises a reservation opportunity. Roll back
+        // the task as well if owner opt-in or routing prevented its dispatch.
+        if deployment && !decision.event.changes.iter().any(|c| matches!(c,
+            Change::Ops(record) if matches!(&**record, crate::ops::Record::Run(r) if r.task_id == op.op_id)
+        )) {
+            return Err(DomainError::conflict("no run queued; check the operator's work opt-in, projects and routing"));
+        }
+    }
+    Ok(decision)
+}
+
+pub(crate) fn base(store: &impl Store, op: &Op, command: Command) -> Result<Decision> {
+    evaluate(store, op, command, false)
+}
+
+fn evaluate(store: &impl Store, op: &Op, command: Command, extensions: bool) -> Result<Decision> {
     check_op_id(op)?;
     let access = authorize(store, &op.identity_id, op.now)?;
     let workspace = store
@@ -195,6 +218,16 @@ pub fn decide(store: &impl Store, op: &Op, command: Command) -> Result<Decision>
             "workspace is not being restored"
         }));
     }
+    if extensions {
+        match command {
+            Command::Ops(a) => return crate::ops::decide(store, op, &access, *a),
+            Command::Strategy(a) => return crate::strategy::decide(store, op, &access, *a),
+            Command::Intel(a) => return crate::intel::decide(store, op, &access, *a),
+            _ => {}
+        }
+    }
+    crate::strategy::guard_assignment(store, &command, &access.actor, extensions)?;
+    crate::strategy::guard(store, &command, op.now)?;
     let actor = access.actor.clone();
     let draft = Cx { store, op, access }.run(workspace, command)?;
     Ok(draft.commit(op, actor))
@@ -260,6 +293,7 @@ impl Draft {
                 changes: self.changes,
             },
             bodies: self.bodies,
+            sealed: Vec::new(),
         }
     }
 }
@@ -654,6 +688,7 @@ impl<S: Store> Cx<'_, S> {
     fn run(&self, workspace: Workspace, command: Command) -> Result<Draft> {
         use Command as C;
         match command {
+            C::Ops(_) | C::Strategy(_) | C::Intel(_) => Err(DomainError::invalid("nested command")),
             C::RenameWorkspace { name } => self.rename_workspace(workspace, &name),
             C::CreateInvite { invitation } => self.create_invite(&workspace, invitation),
             C::RevokeInvite { invite_id } => self.revoke_invite(&invite_id),
@@ -959,6 +994,7 @@ impl<S: Store> Cx<'_, S> {
             C::Restore { changes, bodies } => self.restore(&workspace, changes, bodies),
             C::FinishRestore => {
                 self.admin()?;
+                crate::strategy::validate_restored(&self.store.strategy()?)?;
                 let workspace = Workspace {
                     restoring: false,
                     ..workspace
@@ -1385,6 +1421,7 @@ impl<S: Store> Cx<'_, S> {
             closed_by: None,
             closed_at: None,
             resolution: None,
+            work_type: None,
         };
         Ok(Draft::of_task(ActivityKind::TaskCreated, task))
     }
@@ -1945,6 +1982,8 @@ impl<S: Store> Cx<'_, S> {
             match change {
                 Change::Task(task) => release(task),
                 Change::Review(review) => review.claim = None,
+                Change::Strategy(r) => **r = crate::strategy::restored((**r).clone())?,
+                Change::Intel(r) => **r = crate::intel::restored((**r).clone())?,
                 _ => {}
             }
         }
@@ -1969,12 +2008,27 @@ impl<S: Store> Cx<'_, S> {
 
         // Accepted so far, layered over the store.
         let mut batch = State::default();
+        let strategic = changes.iter().any(|c| matches!(c, Change::Strategy(_)));
+        if strategic {
+            batch.strategy = self.store.strategy()?;
+        }
+        if changes.iter().any(|c| matches!(c, Change::Intel(_))) {
+            batch.intel = self.store.intel()?;
+        }
         let mut accepted = Vec::with_capacity(changes.len());
         for change in changes {
             if self.restorable(&batch, &change)? {
                 batch.put(change.clone());
                 accepted.push(change);
             }
+        }
+        if strategic {
+            let data = serde_json::to_vec(&batch.strategy)
+                .map_err(|_| DomainError::invalid("malformed strategy records"))?;
+            limit(
+                data.len() <= crate::strategy::bounds::BOARD,
+                "strategy records",
+            )?;
         }
         bodies.retain(|b| batch.submissions.contains_key(&b.submission_id));
         if !batch.identities.is_empty() {
@@ -2005,6 +2059,15 @@ impl<S: Store> Cx<'_, S> {
 
     /// `false`: an identical record is already stored.
     fn restorable(&self, batch: &State, change: &Change) -> Result<bool> {
+        fn fresh<T: PartialEq>(stored: Option<&T>, incoming: &T) -> Result<bool> {
+            match stored {
+                Some(r) if r != incoming => {
+                    Err(DomainError::conflict("conflicting restored record"))
+                }
+                Some(_) => Ok(false),
+                None => Ok(true),
+            }
+        }
         let missing = |what: &str| DomainError::invalid(format!("restored {what} is missing"));
         // Finds a record in this batch, then in the store.
         macro_rules! find {
@@ -2036,7 +2099,28 @@ impl<S: Store> Cx<'_, S> {
         };
         let (id, new) = match change {
             // Filtered out by the caller.
-            Change::Workspace(_) | Change::Invite(_) => return Ok(false),
+            // Restoring a backup must never enable a runner, import a live
+            // credential binding or forge permission to execute.
+            Change::Workspace(_) | Change::Invite(_) | Change::Ops(_) => return Ok(false),
+            Change::Strategy(record) => {
+                use crate::strategy::Record;
+                let board = &batch.strategy;
+                return match &**record {
+                    Record::Objective(r) => fresh(board.objectives.get(&r.id), r),
+                    Record::Plan(r) => fresh(board.plans.get(&r.task_id), r),
+                    Record::Discovery(r) => fresh(board.discoveries.get(&r.id), r),
+                    Record::Decision(r) => fresh(board.decisions.get(&r.id), r),
+                    Record::Investigation(r) => fresh(board.investigations.get(&r.id), r),
+                };
+            }
+            Change::Intel(record) => {
+                use crate::intel::Record;
+                let board = &batch.intel;
+                return match &**record {
+                    Record::PullRequest(r) => fresh(board.pull_requests.get(&r.slot), r),
+                    Record::Briefing(r) => fresh(board.briefings.get(&r.slot), r),
+                };
+            }
             Change::Member(m) => {
                 if !is_valid_member_id(&m.id) {
                     return Err(DomainError::invalid("invalid member ID"));
@@ -2070,6 +2154,7 @@ impl<S: Store> Cx<'_, S> {
                         return Err(DomainError::invalid("only closed tasks have a note"));
                     }
                 }
+                crate::ops::check_work_type(t.work_type.as_ref())?;
                 let others = [&t.assigned_by, &t.worker, &t.closed_by];
                 check_ids(
                     others.into_iter().flatten().chain([&t.creator]),

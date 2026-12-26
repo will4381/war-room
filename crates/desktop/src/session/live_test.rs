@@ -32,10 +32,7 @@ const TITLE: &str = "Find the slow sign-in";
 const RESEARCH: &str =
     "# Findings\n\nCold cache: 1.8 s. Warm: *90 ms*.\n\n| n | p95 |\n|---|---|\n| 200 | 1.9 s |\n";
 
-#[test]
-#[ignore = "needs a local Worker: see docs/live-desktop.md"]
-fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
-    let place = Place::from_env();
+fn open_pair(place: &Place) -> (Desktop, Desktop) {
     let (wills_key, alexs_key) = (key(ActorKind::Human), key(ActorKind::Human));
 
     // Will founds a workspace and Alex joins it, both with the code behind the onboarding form.
@@ -43,7 +40,7 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
         id: place.workspace.clone(),
         name: "Live desktop".into(),
     };
-    let mut will = Desktop::enter(&place, "Will", &wills_key, found);
+    let mut will = Desktop::enter(place, "Will", &wills_key, found);
     let now = will
         .session
         .read_with(&will.app, |session, _| session.now());
@@ -69,7 +66,164 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
         op_id: new_id(),
         invitation: Box::new(invitation),
     };
-    let mut alex = Desktop::enter(&place, "Alex", &alexs_key, join);
+    let alex = Desktop::enter(place, "Alex", &alexs_key, join);
+    (will, alex)
+}
+
+#[test]
+#[ignore = "needs a local Worker: see docs/live-desktop.md"]
+fn an_objective_is_shared_live_but_a_sealed_vote_is_not() {
+    use war_core::{
+        Target,
+        strategy::{Action, Choice, DecisionDraft, ObjectiveDraft},
+    };
+    let place = Place::from_env();
+    let (mut will, mut alex) = open_pair(&place);
+    let member = |d: &Desktop| d.session.read_with(&d.app, |s, _| s.me().member_id.clone());
+    let (w, a) = (member(&will), member(&alex));
+    let plan = |action| Command::Strategy(Box::new(action));
+    let goal = new_id();
+    will.commits(
+        "set the objective",
+        &goal,
+        plan(Action::CreateObjective(ObjectiveDraft {
+            title: "Prove offline access".into(),
+            outcome: "Notes survive a lost connection".into(),
+            criteria: vec!["Recover the last edit in airplane mode".into()],
+            responsible: vec![Target::member(w.clone()), Target::member(a.clone())],
+            ..Default::default()
+        })),
+    );
+    until(&mut alex.app, "Alex sees Will's objective", |app| {
+        alex.session
+            .read_with(app, |s, _| {
+                s.state().strategy.objectives.contains_key(&goal)
+            })
+            .then_some(())
+            .ok_or_else(|| "the objective is missing".into())
+    });
+
+    // Focus is transient. A key press in one window should move a real portrait
+    // in the other window without making a durable workspace event.
+    let before = alex.session.read_with(&alex.app, |s, _| s.state().seq);
+    for d in [&mut alex, &mut will] {
+        d.session
+            .update(&mut d.app, |s, cx| s.set_window_active(true, cx));
+        d.hands().simulate_keystrokes("5");
+        d.app.run_until_parked();
+    }
+    will.hands().simulate_keystrokes("down");
+    will.app.run_until_parked();
+    assert_eq!(
+        will.session
+            .read_with(&will.app, |s, _| s.focused_objective.clone()),
+        Some(goal.clone())
+    );
+    let watch = |d: &mut Desktop, on: bool| {
+        until(&mut d.app, "objective presence follows the Map", |app| {
+            let seen = d.session.read_with(app, |s, _| s.objective_viewers());
+            let found = seen
+                .iter()
+                .any(|(id, who)| *id == goal && who.member_id == w);
+            (found == on)
+                .then_some(())
+                .ok_or_else(|| format!("presence was {seen:?}"))
+        });
+    };
+    watch(&mut alex, true);
+    let with_viewer = alex.picture("alex-map-will");
+    will.hands().simulate_keystrokes("1");
+    will.app.run_until_parked();
+    watch(&mut alex, false);
+    assert_ne!(with_viewer, alex.picture("alex-map-empty"));
+    assert_eq!(
+        before,
+        alex.session.read_with(&alex.app, |s, _| s.state().seq)
+    );
+
+    let choice = |text: &str| Choice {
+        title: text.into(),
+        detail: String::new(),
+        pros: vec![],
+        cons: vec![],
+        evidence: vec![],
+    };
+    let id = new_id();
+    let title = "How should a conflict be resolved?";
+    will.commits(
+        "ask both people",
+        &id,
+        plan(Action::ProposeDecision(DecisionDraft {
+            title: title.into(),
+            context: "Two devices changed the same note offline.".into(),
+            options: vec![choice("Keep both versions"), choice("Pick the most recent")],
+            parties: vec![w, a],
+            objective_ids: vec![goal],
+            sealed: true,
+            ..Default::default()
+        })),
+    );
+    let vote = |reason: &str| {
+        plan(Action::Vote {
+            decision_id: id.clone(),
+            option: Some(1),
+            reason: reason.into(),
+        })
+    };
+    let reason = "The first edit may have additional context";
+    will.commits("vote", &new_id(), vote(reason));
+    until(&mut alex.app, "one sealed response", |app| {
+        let board = alex
+            .session
+            .read_with(app, |s, _| s.state().strategy.clone());
+        let d = board.decisions.get(&id).ok_or("no decision")?;
+        assert!(d.is_hidden() && d.votes.is_empty());
+        (d.responded.len() == 1)
+            .then_some(())
+            .ok_or_else(|| "no response".into())
+    });
+    alex.hands().simulate_keystrokes("cmd-shift-b");
+    alex.app.run_until_parked();
+    let labels = alex
+        .hands()
+        .update(|w, _| w.debug_a11y_tree_json())
+        .unwrap();
+    assert!(
+        labels.matches(&format!("{title} — ")).count() == 1
+            && labels.contains("Will voted privately")
+            && !labels.contains(reason),
+        "Catch up should show that a vote was cast without revealing the choice or reason"
+    );
+    assert!(labels.contains("Prove offline access — Will · Objective started"));
+    alex.picture("alex-shared-briefing");
+    alex.commits(
+        "agree independently",
+        &new_id(),
+        vote("Preserve authorship"),
+    );
+    for d in [&mut will, &mut alex] {
+        until(&mut d.app, "both votes revealed after agreement", |app| {
+            let decision = d
+                .session
+                .read_with(app, |s, _| s.state().strategy.decisions[&id].clone());
+            (decision.outcome == Some(1)
+                && decision.votes.len() == 2
+                && decision.votes.iter().any(|v| v.reason.note == reason))
+            .then_some(())
+            .ok_or_else(|| format!("received {} votes", decision.votes.len()))
+        });
+        assert!(
+            !d.heard.borrow().contains(&None),
+            "a snapshot replaced live delivery"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a local Worker: see docs/live-desktop.md"]
+fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
+    let place = Place::from_env();
+    let (mut will, mut alex) = open_pair(&place);
     let critic = Agent::of(&mut will, &place, "critic");
     let scout = Agent::of(&mut alex, &place, "scout");
 
@@ -108,6 +262,7 @@ fn both_desktops_show_the_work_of_both_agents_as_it_happens() {
         },
     );
     let working = PresenceUpdate {
+        objective_id: None,
         status: PresenceStatus::Working,
         task_id: Some(task.clone()),
     };
@@ -616,6 +771,7 @@ impl Desktop {
             war_motion::set_preference(MotionPreference::Reduced, cx);
             input::init(cx);
             keys::init(cx);
+            crate::strategy::init(cx);
             Session::share(session.clone(), cx);
             let heard = heard.clone();
             cx.subscribe(&session, move |_, event, _| match event {
@@ -851,25 +1007,36 @@ impl Desktop {
             .collect()
     }
 
-    /// Everything that others did since this desktop entered was announced live, once and in order.
+    /// Receipts are replicated but silent. Every visible change by another
+    /// participant must have been announced exactly once and in order.
     fn missed_nothing(&mut self) {
         until(
             &mut self.app,
-            &format!("{} heard everything", self.name),
+            &format!(
+                "{} replicated both receipts and heard the visible changes",
+                self.name
+            ),
             |app| {
-                let expected: Vec<_> = self.session.read_with(app, |session, _| {
-                    let others =
-                        |a: &&war_core::Activity| a.actor.identity_id != session.me.identity_id;
+                let expected = self.session.read_with(app, |session, _| {
                     let state = session.state();
-                    state
-                        .activity
-                        .iter()
-                        .filter(others)
-                        .map(|a| a.seq)
-                        .filter(|seq| *seq > self.since)
-                        .map(Some)
-                        .collect()
-                });
+                    let recent = || state.activity.iter().filter(|a| a.seq > self.since);
+                    let readers: BTreeSet<_> = recent()
+                        .filter(|a| a.kind == ActivityKind::InboxAcked)
+                        .map(|a| &a.actor.identity_id)
+                        .collect();
+                    if readers.len() != 2 {
+                        return Err(format!(
+                            "{} of two readers acknowledged their inbox",
+                            readers.len()
+                        ));
+                    }
+                    Ok(recent()
+                        .filter(|a| {
+                            !a.kind.is_noise() && a.actor.identity_id != session.me.identity_id
+                        })
+                        .map(|a| Some(a.seq))
+                        .collect::<Vec<_>>())
+                })?;
                 let mut heard = self.heard.borrow().clone();
                 heard.retain(|seq| seq.is_none_or(|seq| seq > self.since));
                 if heard == expected {

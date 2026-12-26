@@ -138,7 +138,7 @@ macro_rules! export {
     };
 }
 /// Parents before children, then the activity log. A cursor is a position in this list and a row ID.
-const EXPORTS: [(&str, &str); 12] = [
+const EXPORTS: [(&str, &str); 14] = [
     ("workspace", export!("data, NULL", "workspace")),
     ("member", export!("data, NULL", "members")),
     ("identity", export!("data, NULL", "identities")),
@@ -156,6 +156,10 @@ const EXPORTS: [(&str, &str); 12] = [
             "inbox_state"
         ),
     ),
+    // An export is portable. No host, opt-in, webhook, lease or sealed vote
+    // may move with a workspace. Published results live in strategy records.
+    ("strategy", export!("data, NULL", "strategy")),
+    ("intel", export!("data, NULL", "intelligence")),
     ("activity", export!("data, NULL", "activity")),
 ];
 
@@ -187,6 +191,9 @@ fn inbox_cursor(cursor: &str) -> Result<(u8, Reverse<Millis>, &str)> {
 impl<S: Sql> Db<S> {
     pub fn query(&self, access: &Access, query: Query, now: Millis) -> Result<QueryResult> {
         Ok(match query {
+            Query::Ops => QueryResult::Ops(Box::new(self.ops()?)),
+            Query::Strategy => QueryResult::Strategy(Box::new(self.strategy()?)),
+            Query::Intel => QueryResult::Intel(Box::new(self.intel()?)),
             Query::Inbox {
                 include_acked,
                 limit,
@@ -230,7 +237,10 @@ impl<S: Sql> Db<S> {
                 limit,
             } => {
                 let before = before_seq.unwrap_or(LAST).min(LAST);
-                let mut select = Select::new("SELECT data FROM activity WHERE seq < ?1", before);
+                let mut select = Select::new(
+                    "SELECT data FROM activity WHERE seq < ?1 AND data ->> '$.kind' <> 'runtime_tick'",
+                    before,
+                );
                 select.and("task_id", task_id);
                 select.and("project_id", project_id);
                 select.sql += " ORDER BY seq DESC";
@@ -471,6 +481,7 @@ impl<S: Sql> Db<S> {
             };
         }
         let detail = TaskDetail {
+            investigation: self.investigation_work(&task.id)?,
             submissions: newest!("submissions"),
             reviews: newest!("reviews"),
             questions: newest!("questions"),

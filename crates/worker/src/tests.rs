@@ -6,6 +6,8 @@
 
 mod attachments;
 mod enrollment;
+mod extensions;
+mod webhooks;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1497,6 +1499,7 @@ fn presence() {
 
     let update = |status, task_id: Option<&str>| {
         ClientMessage::Presence(PresenceUpdate {
+            objective_id: None,
             status,
             task_id: task_id.map(Into::into),
         })
@@ -1999,6 +2002,29 @@ fn moved(world: &World, admin: &Peer) -> usize {
     }
     assert_eq!(backup.activity.len() as i64, backup.seq);
 
+    // Compare what was exported to the sending client first. On restore,
+    // unverified reports and unpublished contributions are normalized.
+    let mut strategy = strategy::Board::default();
+    let mut intel = intel::Board::default();
+    let mut restored_strategy = strategy::Board::default();
+    let mut restored_intel = intel::Board::default();
+    for change in &backup.changes {
+        match change {
+            Change::Strategy(record) => {
+                strategy.put(*record.clone());
+                restored_strategy.put(strategy::restored(*record.clone()).unwrap());
+            }
+            Change::Intel(record) => {
+                intel.put(*record.clone());
+                restored_intel.put(intel::restored(*record.clone()).unwrap());
+            }
+            Change::Ops(_) => panic!("a restore must not reinstate operator authority"),
+            _ => {}
+        }
+    }
+    assert_eq!(strategy, admin.state.strategy);
+    assert_eq!(intel, admin.state.intel);
+
     let copy = World::new();
     copy.0.now.set(world.now());
     let mut target = copy.dial(&admin.key);
@@ -2019,6 +2045,10 @@ fn moved(world: &World, admin: &Peer) -> usize {
         target.run(command).unwrap();
     }
     let (old, new) = (&admin.state, &target.state);
+    assert_eq!(new.strategy, restored_strategy);
+    assert_eq!(new.intel, restored_intel);
+    assert_eq!(new.ops, ops::Board::default());
+    assert_eq!(copy.count("sealed_contributions"), 0);
     let same_text = |id: &Id| {
         let query = || Query::Submission {
             submission_id: id.clone(),
@@ -2186,13 +2216,17 @@ fn the_schema_refuses_what_core_would_never_write() {
 }
 
 /// Statements that read a whole table, each for a reason.
-const SCANS: [&str; 14] = [
+const SCANS: [&str; 17] = [
     // One row, or bounded by core to a few hundred short ones.
     "FROM sqlite_master",
     "SELECT data FROM workspace",
     "SELECT data FROM members",
     "SELECT data FROM identities",
     "SELECT data FROM projects",
+    // Complete, size-limited boards. No other reads of these tables get an exception.
+    "SELECT data FROM operators ORDER BY id",
+    "SELECT data FROM strategy ORDER BY id",
+    "SELECT data FROM intelligence ORDER BY id",
     "FROM schema_version",
     // Status counts everything, search looks at the newest rows.
     "count(*) FILTER",
@@ -2201,7 +2235,7 @@ const SCANS: [&str; 14] = [
     "LIMIT 5000",
     "LIMIT 10000",
     // Newest first until the page is full.
-    "FROM activity ORDER BY seq DESC LIMIT",
+    "FROM activity WHERE data ->> '$.kind' <> 'runtime_tick' ORDER BY seq DESC LIMIT",
     "WHERE closed ORDER BY updated_at DESC, id DESC LIMIT",
     "SELECT data FROM tasks WHERE number <",
 ];
@@ -2258,7 +2292,12 @@ fn statements_use_indexes() {
             .query_map(rusqlite::params_from_iter(params), |row| row.get(3))
             .unwrap();
         let plan: Vec<String> = plan.map(Result::unwrap).collect();
-        let scans = |step: &String| step.starts_with("SCAN") && !step.starts_with("SCAN (");
+        let scans = |step: &String| {
+            step.starts_with("SCAN")
+                && !step.starts_with("SCAN (")
+                // The bounded list of pinned task IDs, supplied as a parameter.
+                && !step.starts_with("SCAN json_each VIRTUAL TABLE")
+        };
         if plan.iter().any(scans) && !SCANS.iter().any(|known| sql.contains(known)) {
             panic!("reads a whole table: {sql}\n{plan:#?}");
         }

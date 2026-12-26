@@ -169,7 +169,15 @@ fn opening_an_existing_workspace_migrates_files_without_rewriting_history() {
     world
         .0
         .sqlite
-        .execute_batch("DROP TABLE file_parts; DELETE FROM schema_version WHERE version = 2;")
+        .execute_batch(
+            "DROP TABLE file_parts;
+                        DROP INDEX activity_timeline;
+                        DROP TABLE operators;
+                        DROP TABLE strategy;
+                        DROP TABLE intelligence;
+                        DROP TABLE sealed_contributions;
+                        DELETE FROM schema_version WHERE version > 1;",
+        )
         .unwrap();
     let mut reopened = world.login(&admin.key, Sync::Snapshot);
     assert_eq!(reopened.state.seq, seq);

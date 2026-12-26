@@ -56,16 +56,37 @@ pub enum Block {
     Rule,
 }
 
-pub fn parse(markdown: &str) -> Vec<Rc<Block>> {
+/// The full reader and one-line excerpts share the same Markdown dialect and
+/// presentation of local thread references. Leave examples in code alone.
+pub(crate) fn events(markdown: &str) -> impl Iterator<Item = Event<'_>> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut literal = false;
+    pulldown_cmark::TextMergeStream::new(Parser::new_ext(markdown, options)).map(
+        move |mut event| {
+            match &mut event {
+                Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_)) => literal = true,
+                Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => literal = false,
+                Event::Text(text) if !literal => {
+                    if let Some(label) = links::thread_text(text) {
+                        *text = label.into();
+                    }
+                }
+                _ => {}
+            }
+            event
+        },
+    )
+}
+
+pub fn parse(markdown: &str) -> Vec<Rc<Block>> {
     let mut builder = Builder::default();
     builder.stack.push(Frame::default());
-    for event in pulldown_cmark::TextMergeStream::new(Parser::new_ext(markdown, options)) {
+    for event in events(markdown) {
         builder.event(event);
     }
     builder.flush();
@@ -121,7 +142,16 @@ impl Builder {
             Event::Text(text) if self.code.is_none() && self.targets.is_empty() => {
                 self.prose(&text)
             }
-            Event::Text(text) => self.push(&text, false),
+            Event::Text(text) => {
+                // Angle brackets and Markdown links with a URL as their entire
+                // label should read like the same URL pasted into a paragraph.
+                let label = self
+                    .targets
+                    .last()
+                    .filter(|(start, url)| *start == self.text.len() && url == text.as_ref())
+                    .and_then(|(_, url)| links::label(url));
+                self.push(label.as_deref().unwrap_or(&text), false);
+            }
             Event::Code(text) => self.push(&text, true),
             // Shown as written, never interpreted. Line breaks are the one exception.
             Event::Html(html) | Event::InlineHtml(html) => {
@@ -293,6 +323,10 @@ impl Builder {
         };
         // An image inside a link: the outer link wins, since links cannot overlap.
         if !self.targets.is_empty() {
+            return;
+        }
+        if links::is_thread(&url) {
+            // The link label is the useful part. Don't append the local ID.
             return;
         }
         if !opens(&url) {

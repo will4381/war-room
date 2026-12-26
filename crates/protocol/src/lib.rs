@@ -182,6 +182,9 @@ pub enum PresenceStatus {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceUpdate {
+    /// Transient focus. Never enters an event, export or operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_id: Option<Id>,
     pub status: PresenceStatus,
     #[serde(default)]
     pub task_id: Option<Id>,
@@ -189,6 +192,8 @@ pub struct PresenceUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_id: Option<Id>,
     pub session_id: Id,
     pub actor: Actor,
     pub status: PresenceStatus,
@@ -200,6 +205,9 @@ pub struct PresenceEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Query {
+    Ops,
+    Strategy,
+    Intel,
     Inbox {
         #[serde(default)]
         include_acked: bool,
@@ -285,6 +293,15 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryResult {
+    Ops(Box<war_core::ops::Board>),
+    /// Only for a large Ops reply. All parts are read in one synchronous
+    /// operation. The client returns one Board after receiving the final part.
+    OpsPart {
+        records: Vec<war_core::ops::Record>,
+        last: bool,
+    },
+    Strategy(Box<war_core::strategy::Board>),
+    Intel(Box<war_core::intel::Board>),
     Inbox {
         items: Vec<InboxItem>,
         /// Workspace sequence at the time of this read. Zero on legacy servers.
@@ -358,6 +375,7 @@ pub fn take_page<T: Serialize>(rows: impl IntoIterator<Item = T>, limit: usize) 
 /// Bounds a complete `war_core::task_detail` to one reply, keeping the newest
 /// entries. `before` is a previous `TaskDetail::older`.
 pub fn page_task_detail(detail: TaskDetail, before: Option<&str>) -> Result<TaskDetail> {
+    let investigation = detail.investigation.clone();
     fn key(change: &Change) -> (Millis, &str) {
         match change {
             Change::Submission(r) => (r.created_at, &r.id),
@@ -385,6 +403,7 @@ pub fn page_task_detail(detail: TaskDetail, before: Option<&str>) -> Result<Task
         format!("{at}:{id}")
     });
     let mut page = TaskDetail {
+        investigation,
         task,
         submissions: vec![],
         reviews: vec![],

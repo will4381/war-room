@@ -80,7 +80,7 @@ NATIVE
 done
 MISSING=dmg refuses 'disk image needs a valid stapled Apple ticket' prepare v1.10.0 assets
 MISSING=app refuses 'app needs a valid stapled Apple ticket' prepare v1.10.0 assets
-[[ $(wc -l <calls) == 1 && ! -e published ]]
+[[ $(wc -l <calls) -eq 1 && ! -e published ]]
 rm bin/{cargo,codesign,hdiutil,xcrun}
 # Stub only native unpacking. The release signatures, manifests and feed are real.
 cat >scripts/downloads.sh <<'UNPACK'

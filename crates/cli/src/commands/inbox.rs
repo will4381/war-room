@@ -1,10 +1,7 @@
 //! Subscribe before reading the first page. The inbox is the source of truth:
 //! a reconnect, an event or an expiring lease can change it without a new assignment.
 
-use super::{
-    connection, present,
-    wake::{Listener, Next},
-};
+use super::{connection, present, wake};
 use crate::args::Wake;
 use crate::output::{Code, Error, Out, Result, json_line, print};
 use crate::render;
@@ -101,20 +98,11 @@ pub(super) async fn wait(
     count: Option<u64>,
     wake: Option<Wake>,
 ) -> Result<()> {
-    let (place, key) = if let Some(id) = wake.as_ref().and_then(|w| w.id.as_deref()) {
-        super::agent_key(ctx, id)?
-    } else {
-        if wake.is_some() {
-            Listener::validate_scope(ctx)?;
-        }
-        let place = ctx.place()?;
-        let key = keys()?.load(&place.identity)?;
-        (place, key)
-    };
-    let mut listener = wake
-        .map(|args| Listener::open(ctx, &place, &key, args))
-        .transpose()?;
-    let interruptible = listener.is_some();
+    if let Some(args) = wake {
+        return wake::run(ctx, args).await;
+    }
+    let place = ctx.place()?;
+    let key = keys()?.load(&place.identity)?;
     let client = ctx
         .connect(
             &place,
@@ -154,8 +142,7 @@ pub(super) async fn wait(
     let result = tokio::select! {
         biased;
         result = listen => result,
-        _ = tokio::signal::ctrl_c(), if interruptible => Ok(()),
-        result = follow(&client, &place, changed, all, limit, count, listener.as_mut()) => result,
+        result = follow(&client, &place, changed, all, limit, count) => result,
     };
     client.close().await;
     result
@@ -163,7 +150,7 @@ pub(super) async fn wait(
 
 // Only idempotent reads are retried. Timeouts during an outage must not stop
 // the listener. A closed or revoked session ends the other branch of select!.
-pub(super) async fn read<T>(request: impl AsyncFn() -> Result<T>) -> Result<T> {
+async fn read<T>(request: impl AsyncFn() -> Result<T>) -> Result<T> {
     loop {
         match request().await {
             Err(e) if e.code == Code::Unavailable => sleep(Duration::from_millis(500)).await,
@@ -179,7 +166,6 @@ async fn follow(
     all: bool,
     limit: Option<usize>,
     mut left: Option<u64>,
-    mut listener: Option<&mut Listener>,
 ) -> Result<()> {
     let limit = limit.or(Some(limits::QUERY_LIMIT_MAX));
     let mut current = BTreeMap::new();
@@ -195,7 +181,6 @@ async fn follow(
             announce = true;
         }
         let mut seen = BTreeSet::new();
-        let mut pending = Vec::new();
         let mut after = None;
         let mut first_seq = None;
         let mut refresh_at = None;
@@ -212,10 +197,6 @@ async fn follow(
             first_seq.get_or_insert(page.seq);
             refresh_at = refresh_at.into_iter().chain(page.refresh_at).min();
             for item in page.items {
-                if listener.is_some() {
-                    pending.push(item);
-                    continue;
-                }
                 seen.insert(item.id.clone());
                 if current.get(&item.id) == Some(&item) {
                     continue;
@@ -240,28 +221,9 @@ async fn follow(
                 emit(json!({"type": "removed", "seq": seq, "id": id}))?;
             }
             current.retain(|id, _| seen.contains(id));
-            if let Some(wake) = listener.as_mut() {
-                wake.begin(&s, &pending)?;
-            }
             if announce {
                 emit(json!({"type": "ready", "seq": seq}))?;
                 announce = false;
-            }
-            if let Some(wake) = listener.as_mut() {
-                // A write during paging can remove or redirect a request. Give
-                // the runner one item at a time, then scan again from the top.
-                if changed.has_changed().unwrap_or(true) {
-                    sleep_until(next_scan).await;
-                    continue;
-                }
-                match wake.step(&s, pending, seq, &changed).await? {
-                    Next::Stop => return Ok(()),
-                    Next::Rescan => {
-                        sleep_until(next_scan).await;
-                        continue;
-                    }
-                    Next::Wait => {}
-                }
             }
             if let Some(at) = refresh_at {
                 let delay = at.saturating_sub(client.server_now()).max(0) as u64;

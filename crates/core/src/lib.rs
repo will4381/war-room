@@ -2,8 +2,12 @@
 //! views. Pure and deterministic: no I/O, clock, randomness or cryptography.
 //! See `docs/contract.md`.
 
+mod extension;
+pub mod intel;
+pub mod ops;
 mod rules;
 mod state;
+pub mod strategy;
 mod types;
 mod views;
 

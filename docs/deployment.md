@@ -1,8 +1,31 @@
 # Deployment
 
 One Cloudflare Worker, `war-room`, with one SQLite Durable Object class. `scripts/worker.sh` builds, runs and
-deploys it. [`infra/alchemy.run.ts`](../infra/alchemy.run.ts) declares it with Alchemy 2. Nothing else is created: no
-KV, D1, R2, secrets, custom domain, or state-store Worker.
+deploys it. [`infra/alchemy.run.ts`](../infra/alchemy.run.ts) declares it with Alchemy 2.
+Hosted routines optionally use one encrypted secret. Delivery and lease alarms live in
+the existing workspace object. There is no extra service.
+
+## Upgrading a workspace
+
+Before enabling V2 dispatch, stop any 0.1.x `war agent wake` processes on **every** execution
+host. Older foreground listeners launch from the inbox and know nothing about server reservations,
+budgets or pause requests. Upgrading an executable does not stop a listener already in memory.
+Interactive 0.1.x clients can still read and edit ordinary tasks.
+
+Deploy the Worker first and verify one ordinary task on a previous client before distributing
+new clients. Each workspace migrates on first use. Keep a current workspace export and
+an identity recovery file before changing deployed versions. An older binary cannot read a
+newer schema. Roll forward with a compatible Worker if a problem appears.
+
+First test a single low-risk assignment with a simulated runner. Check its claim, submission and
+terminal status, then pause the operator and confirm no new start. The [local acceptance suite](acceptance.md#v2-handoffs)
+rehearses the handoffs without an installed service or provider credentials.
+
+Local execution needs no Worker credential beyond the existing deployment configuration.
+For [Grok Bot or another hosted routine](v2-webhooks.md), provide `WAR_WEBHOOKS` and the
+same `ALCHEMY_STATE_PASSPHRASE` on every deployment. Use the secret store of your deployment
+environment. Omitting `WAR_WEBHOOKS` removes the binding. Test on loopback with a disposable
+sink before routing a real assignment. Never commit the URL, bearer token or passphrase.
 
 | Command | Result |
 | --- | --- |

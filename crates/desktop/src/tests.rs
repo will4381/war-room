@@ -30,6 +30,8 @@ use crate::{
     session::{Prefs, Session},
 };
 
+mod operations;
+
 /// As the app opens, a small window, and the smallest.
 const SIZES: [(f32, f32); 3] = [(1180., 760.), (960., 640.), (760., 480.)];
 
@@ -450,7 +452,8 @@ fn only_the_current_view_is_filled_but_document_actions_stay_visible() {
     let y = views.center().y;
     let background = shade(&image, px(8.), y);
     let inbox = views.left() + px(5.);
-    let activity = views.right() - px(5.);
+    let activity = desk.bounds("activity-tab").right() - px(5.);
+    let map = desk.bounds("map-tab").right() - px(5.);
     assert!(shade(&image, inbox, y) > background);
     assert_eq!(shade(&image, activity, y), background);
     let workspace = desk.bounds("workspace");
@@ -478,6 +481,12 @@ fn only_the_current_view_is_filled_but_document_actions_stay_visible() {
     let image = desk.picture();
     assert_eq!(shade(&image, inbox, y), background);
     assert!(shade(&image, activity, y) > background);
+    assert_eq!(shade(&image, map, y), background);
+    desk.keys("5");
+    let image = desk.picture();
+    assert_eq!(shade(&image, inbox, y), background);
+    assert_eq!(shade(&image, activity, y), background);
+    assert!(shade(&image, map, y) > background);
 }
 
 #[test]
@@ -1480,7 +1489,13 @@ fn settings_keep_management_in_the_same_row_and_hide_device_details() {
     ] {
         assert!(!desk.says(label));
     }
-    assert!(desk.labels("RadioButton").is_empty());
+    let volumes = desk.labels("RadioButton");
+    assert_eq!(volumes.len(), 8);
+    for channel in ["Interface", "Notifications"] {
+        for level in ["Off", "Low", "Medium", "High"] {
+            assert!(volumes.contains(&format!("{channel} sounds: {level}")));
+        }
+    }
     desk.press("Manage Alex");
     assert!(desk.has("Button", "Make member"));
     assert!(desk.has("Button", "Remove"));

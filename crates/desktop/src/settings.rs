@@ -83,6 +83,7 @@ struct Form {
 }
 
 pub struct Settings {
+    operators: Entity<crate::operators::Operators>,
     session: Entity<Session>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -100,7 +101,18 @@ impl Settings {
         cx.observe_in(&session, window, |_, _, _, cx| cx.notify())
             .detach();
         let scroll = ScrollHandle::new();
+        let operators = cx.new(|cx| crate::operators::Operators::new(session.clone(), window, cx));
+        operators.update(cx, |operators, cx| operators.settings(cx));
+        cx.subscribe(&operators, |this, _, event, cx| {
+            if let crate::operators::OperatorEvent::OpenTask(task) = event {
+                this.session.update(cx, |_, cx| {
+                    cx.emit(crate::session::SessionEvent::Show(task.clone()))
+                });
+            }
+        })
+        .detach();
         Self {
+            operators,
             session,
             focus: cx.focus_handle(),
             scroll,
@@ -880,6 +892,7 @@ impl Settings {
                 self.agent(state, key, cx)
                     .when(index == 0, |row| row.layout_probe("first-agent-row"))
             }))
+            .child(self.operators.clone())
     }
 
     fn agent(&self, state: &State, key: &Identity, cx: &Context<Self>) -> Stateful<Div> {
@@ -1082,6 +1095,12 @@ impl Settings {
                     })),
                 ),
             )
+            .child(crate::audio::controls(&session.prefs.audio, {
+                let session = self.session.clone();
+                move |settings, _, cx| {
+                    session.update(cx, |s, cx| s.edit_prefs(|p| p.audio = settings, cx));
+                }
+            }))
             .child(
                 line("Version")
                     .child(value(env!("CARGO_PKG_VERSION")).flex_none())

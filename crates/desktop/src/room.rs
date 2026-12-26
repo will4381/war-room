@@ -1,6 +1,9 @@
 //! The open workspace: four lists, the detail beside them, and the keys that move between the two.
 
+mod briefing;
 mod navigation;
+mod operations;
+use operations::{MAP, Surface};
 
 use std::collections::HashSet;
 
@@ -76,6 +79,7 @@ pub struct Room {
     panes: [Pane; 4],
     /// Things in the inbox that nobody has set aside.
     waiting: usize,
+    catch_up: Option<briefing::Shortcut>,
     /// Nothing in the list on screen has a document to show beside it.
     solo: bool,
     detail: Entity<Detail>,
@@ -85,6 +89,8 @@ pub struct Room {
     /// The list on top of everything, and what had the focus before.
     palette: Option<(Entity<Palette>, Option<FocusHandle>)>,
     settings: Option<Entity<Settings>>,
+    surface: Option<Surface>,
+    under_operators: Option<Surface>,
     live: HashSet<Id>,
     /// Activity from before the state, newest first.
     earlier: Vec<Activity>,
@@ -145,12 +151,15 @@ impl Room {
             view: View::Inbox,
             panes,
             waiting: 0,
+            catch_up: None,
             solo: false,
             detail,
             in_detail: false,
             composer: None,
             palette: None,
             settings: None,
+            surface: None,
+            under_operators: None,
             live: HashSet::new(),
             earlier: vec![],
             more: true,
@@ -172,6 +181,7 @@ impl Room {
         let handle = match (&self.palette, &self.composer, &self.settings) {
             (Some((palette, _)), _, _) => palette.focus_handle(cx),
             (None, Some(composer), _) => composer.focus_handle(cx),
+            (None, None, _) if self.surface.is_some() => self.surface_focus(cx),
             (None, None, Some(settings)) => settings.focus_handle(cx),
             (None, None, None) => self.focus.clone(),
         };
@@ -180,13 +190,22 @@ impl Room {
 
     /// Rebuilds the list on screen after a change, and keeps the selection where it was.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.refresh_viewers(cx);
         let session = self.session.read(cx);
         let (state, view) = (session.state(), self.view);
+        for surface in [&mut self.surface, &mut self.under_operators] {
+            if let Some(Surface::Briefing { recap, .. }) = surface {
+                *recap = briefing::recap(session, &state);
+            }
+        }
         let pane = &self.panes[view as usize];
         let more = self.more && state.activity.front().is_some_and(|a| a.seq > 1);
         let rows = lists::rows(view, session, &state, &pane.filter, &self.earlier, more);
         let inbox = war_core::inbox(&state, session.me(), session.now(), false);
         self.waiting = inbox.iter().filter(|item| !item.acked).count();
+        if view == View::Inbox {
+            self.catch_up = briefing::shortcut(session, &state);
+        }
         self.solo = view == View::Activity && rows.iter().all(|row| row.key().is_none());
 
         let pane = self.pane();
@@ -263,8 +282,12 @@ impl Room {
         let heading = index < pane.index && index > 0 && pane.rows[index - 1].key().is_none();
         pane.scroll
             .scroll_to_item(index - usize::from(heading), ScrollStrategy::Nearest);
+        let moved = pane.index != index;
         pane.index = index;
         pane.selected = pane.rows[index].key();
+        if moved {
+            crate::audio::play(crate::audio::Cue::Select, cx);
+        }
         self.in_detail = false;
         self.close_composer(cx);
         self.detail.update(cx, |detail, cx| detail.stop_reading(cx));
@@ -310,10 +333,20 @@ impl Room {
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.navigation = None;
         self.palette = None;
-        if self.settings.is_none() && self.view != view {
-            self.wave
-                .start(self.view as usize, view as usize, window, cx);
+        if self.view != view || self.settings.is_some() || self.surface.is_some() {
+            crate::audio::play(crate::audio::Cue::Navigate, cx);
         }
+        if self.settings.is_none() {
+            let from = if matches!(self.surface, Some(Surface::Map(_))) {
+                MAP
+            } else {
+                self.view as usize
+            };
+            if from != view as usize {
+                self.wave.start(from, view as usize, window, cx);
+            }
+        }
+        self.leave_surface(cx);
         self.settings = None;
         self.in_detail = false;
         self.close_composer(cx);
@@ -581,7 +614,10 @@ impl Room {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let busy = self.settings.is_some() || self.composer.is_some() || self.palette.is_some();
+        let busy = self.settings.is_some()
+            || self.surface.is_some()
+            || self.composer.is_some()
+            || self.palette.is_some();
         let detail = self.detail.read(cx);
         let session = self.session.read(cx);
         let state = session.state();
@@ -674,7 +710,7 @@ impl Room {
         };
         let id = event.op_id.clone();
         let text = match composer.read(cx).purpose() {
-            Purpose::NewTask { .. } => {
+            Purpose::NewTask { .. } | Purpose::FromBriefing { .. } => {
                 self.show_task(id, window, cx);
                 "Task created."
             }
@@ -745,6 +781,9 @@ impl Room {
 
     /// A short menu of facts and claims. No text entry is needed to inspect a document.
     fn document_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() || self.surface.is_some() {
+            return;
+        }
         let session = self.session.read(cx);
         let state = session.state();
         let detail = self.detail.read(cx);
@@ -795,6 +834,9 @@ impl Room {
                     about: detail.about(),
                 };
                 let mut items = Self::task_commands(&case, cx);
+                if session.me().is_human() && !task.status.is_closed() {
+                    items.push(self.deploy_item(&task.id, cx));
+                }
                 items.push(Self::attach_item(task.id.clone()));
                 items.extend(self.link_commands(cx));
                 let menu = cx.new(|cx| Palette::document(Some(task.id.clone()), items, cx));
@@ -810,6 +852,12 @@ impl Room {
     }
 
     fn task_commands(case: &Case<'_>, cx: &Context<Self>) -> Vec<Item> {
+        let strategy = &case.state.strategy;
+        let objective = strategy
+            .plans
+            .get(&case.task.id)
+            .and_then(|plan| plan.objective_id.as_ref())
+            .and_then(|id| strategy.objectives.get(id));
         TABLE
             .iter()
             .filter_map(|&(verb, ..)| {
@@ -823,6 +871,9 @@ impl Room {
                     .key(verb.cap()),
                 )
             })
+            .chain(objective.map(|o| {
+                action("View objective", InspectRecord(o.id.clone())).detail(o.title.clone())
+            }))
             .collect()
     }
 
@@ -831,7 +882,7 @@ impl Room {
         let state = session.state();
         let detail = self.detail.read(cx);
         let mut items = Vec::new();
-        let viewing = self.settings.is_none() && self.composer.is_none();
+        let viewing = self.settings.is_none() && self.surface.is_none() && self.composer.is_none();
         if viewing && let Some(task) = detail.task_id().and_then(|id| state.tasks.get(id)) {
             let case = Case {
                 session,
@@ -842,6 +893,9 @@ impl Room {
             items.push(action("Read", Read).key("space"));
             items.push(action("Copy as Markdown", CopyMarkdown).key("⇧⌘C"));
             items.extend(Self::task_commands(&case, cx));
+            if session.me().is_human() && !task.status.is_closed() {
+                items.push(self.deploy_item(&task.id, cx));
+            }
             items.push(Self::attach_item(task.id.clone()));
         }
         if viewing {
@@ -857,6 +911,9 @@ impl Room {
         items.push(action("New task", NewTask).key("N"));
         items.push(action("New project", NewProject).key("⇧N"));
         items.extend(View::ALL.map(|view| action(view.label(), Go(view)).key(view.key())));
+        items.push(action("Strategy map", ShowMap).key("5"));
+        items.push(action("Catch up", ShowBriefing).key("⇧⌘B"));
+        items.push(action("Agent activity", ShowOperators));
         items.push(action("Filter tasks", Facets).key("F"));
         type Edit = Box<dyn Fn(&mut Filter)>;
         let filter = &self.panes[View::Tasks as usize].filter;
@@ -1029,7 +1086,7 @@ impl Room {
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Return belongs to the control that has the focus.
-        if !self.focus.is_focused(window) || self.settings.is_some() {
+        if !self.focus.is_focused(window) || self.settings.is_some() || self.surface.is_some() {
             return cx.propagate();
         }
         let pane = self.pane();
@@ -1053,6 +1110,8 @@ impl Room {
         let reading = self.detail.read(cx).is_reading();
         if self.composer.is_some() {
             self.close_composer(cx);
+        } else if self.surface.is_some() {
+            return self.close_surface(window, cx);
         } else if self.settings.take().is_some() {
         } else if reading {
             self.detail.update(cx, |detail, cx| detail.stop_reading(cx));
@@ -1066,7 +1125,7 @@ impl Room {
     }
 
     fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.surface.is_some() {
             return cx.propagate();
         }
         self.detail
@@ -1081,7 +1140,7 @@ impl Room {
 
     /// Sets the selected inbox item aside. A notification is gone then, anything else stays until it is handled.
     fn clear(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() || self.composer.is_some() {
+        if self.settings.is_some() || self.surface.is_some() || self.composer.is_some() {
             return;
         }
         let pane = self.pane();
@@ -1105,6 +1164,7 @@ impl Room {
     }
 
     fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Settings> {
+        self.leave_surface(cx);
         self.palette = None;
         self.close_composer(cx);
         // Keep the current scroll position and any open form.
@@ -1134,16 +1194,17 @@ impl Room {
         let width = f32::from(window.viewport_size().width);
         let (roomy, narrow) = (width >= 1100., width < 820.);
         let shown = match width {
-            ..880. => 0,
+            ..945. => 0,
             ..1100. => 3,
             _ => PEOPLE_SHOWN,
         };
         let sized = |el: Stateful<Div>| el.h(px(30.)).px(px(if roomy { 11. } else { 8. }));
 
         let tabs = View::ALL.map(|view| {
-            let on = self.settings.is_none() && self.view == view;
+            let on = self.settings.is_none() && self.surface.is_none() && self.view == view;
             let count = (view == View::Inbox && self.waiting > 0).then_some(self.waiting);
             sized(text_tab(view.label(), view.label(), on))
+                .when(view == View::Activity, |el| el.layout_probe("activity-tab"))
                 .when_some(count, |el, n| {
                     el.gap(px(6.))
                         .aria_label(format!("{}, {n} waiting", view.label()))
@@ -1305,8 +1366,19 @@ impl Room {
                     .aria_label("Views")
                     .flex()
                     .flex_none()
-                    .gap(px(6.))
-                    .children(tabs),
+                    .gap(px(if width < 900. { 2. } else { 6. }))
+                    .children(tabs)
+                    .child(
+                        sized(text_tab(
+                            "map",
+                            "Map",
+                            matches!(self.surface, Some(Surface::Map(_))),
+                        ))
+                        .layout_probe("map-tab")
+                        .child(self.wave.source(MAP))
+                        .tooltip(tooltip("Strategy map  5"))
+                        .on_click(dispatch(ShowMap)),
+                    ),
             )
             .child(drag_area().flex_1().min_w(px(16.)))
             .child(
@@ -1474,7 +1546,10 @@ impl Room {
                                 .min_w_0()
                                 .child(search),
                         )
-                        .children(new),
+                        .children(new)
+                        .when(view == View::Inbox && filter.text.is_empty(), |el| {
+                            el.children(self.catch_up.map(briefing::Shortcut::button))
+                        }),
                 ),
                 // The first line stands level with the head of the document.
                 None => el.pt((BAR - px(view.row_height())) / 2.),
@@ -1613,6 +1688,9 @@ impl Room {
             .get(&session.me().member_id)
             .is_some_and(|m| m.role == Role::Admin);
         let (title, text) = match self.view {
+            View::Inbox if let Some(briefing::Shortcut::Request(reason)) = self.catch_up => {
+                ("Waiting for you", reason)
+            }
             View::Inbox | View::Tasks if fresh => (
                 "Start with a task",
                 "People and agents claim it, submit work, and review each other.",
@@ -1681,7 +1759,10 @@ impl Room {
             }
         };
         // An empty inbox is an achievement, so the mark is drawn. Anywhere else it is only there.
-        let mark = if self.view == View::Inbox && !fresh {
+        let mark = if self.view == View::Inbox
+            && !fresh
+            && !matches!(self.catch_up, Some(briefing::Shortcut::Request(_)))
+        {
             mark_reveal("clear", px(144.), color::TEXT).into_any_element()
         } else {
             mark(px(144.), color::TEXT).into_any_element()
@@ -1702,13 +1783,25 @@ impl Room {
                     .px(px(24.))
                     .text_color(color::MUTED),
             )
-            .child(div().mt(px(22.)).flex().gap(px(6.)).children(buttons))
+            .child(
+                div()
+                    .mt(px(22.))
+                    .flex()
+                    .gap(px(6.))
+                    .when(self.view == View::Inbox, |el| {
+                        el.children(self.catch_up.map(briefing::Shortcut::button))
+                    })
+                    .children(buttons),
+            )
             .into_any_element()
     }
 
     /// With no list, the notice belongs to the reader.
     fn reader_notice(&self, cx: &App) -> bool {
-        self.detail.read(cx).is_reading() && self.settings.is_none() && self.composer.is_none()
+        self.detail.read(cx).is_reading()
+            && self.settings.is_none()
+            && self.surface.is_none()
+            && self.composer.is_none()
     }
 
     fn list_width(&self, window: &Window, cx: &App) -> Pixels {
@@ -1826,6 +1919,26 @@ impl Room {
     }
 
     fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(surface) = &self.surface {
+            let body = match surface {
+                Surface::Map(map) => map.clone().into_any_element(),
+                Surface::Briefing {
+                    scroll,
+                    recap,
+                    expanded,
+                } => self
+                    .briefing(scroll, recap, expanded, cx)
+                    .into_any_element(),
+                Surface::Operators(operators) => operators.clone().into_any_element(),
+            };
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(body)
+                .into_any_element();
+        }
         if let Some(settings) = &self.settings {
             return div()
                 .flex_1()
@@ -1983,7 +2096,10 @@ impl Render for Room {
         let body = self.body(window, cx);
         let palette = self.palette.as_ref().map(|(palette, _)| palette.clone());
         // Forms and settings can show secrets, such as invitations. The wave must not remember those.
-        let private = palette.is_some() || self.composer.is_some() || self.settings.is_some();
+        let private = palette.is_some()
+            || self.composer.is_some()
+            || self.settings.is_some()
+            || matches!(self.surface, Some(Surface::Operators(_)));
         div()
             .key_context("Room")
             .track_focus(&self.focus)
@@ -2001,6 +2117,9 @@ impl Render for Room {
                 }),
             )
             .on_action(cx.listener(|this, _: &Up, _, cx| {
+                if this.surface_scroll(44., cx) {
+                    return;
+                }
                 match this.scrolls_detail(cx) {
                     true => this
                         .detail
@@ -2009,6 +2128,9 @@ impl Render for Room {
                 }
             }))
             .on_action(cx.listener(|this, _: &Down, _, cx| {
+                if this.surface_scroll(-44., cx) {
+                    return;
+                }
                 match this.scrolls_detail(cx) {
                     true => this
                         .detail
@@ -2017,6 +2139,9 @@ impl Render for Room {
                 }
             }))
             .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                if this.surface_scroll(f32::from(window.viewport_size().height) * 0.8, cx) {
+                    return;
+                }
                 match this.scrolls_detail(cx) {
                     true => this
                         .detail
@@ -2025,6 +2150,9 @@ impl Render for Room {
                 }
             }))
             .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                if this.surface_scroll(-f32::from(window.viewport_size().height) * 0.8, cx) {
+                    return;
+                }
                 match this.scrolls_detail(cx) {
                     true => this
                         .detail
@@ -2033,6 +2161,9 @@ impl Render for Room {
                 }
             }))
             .on_action(cx.listener(|this, _: &Home, _, cx| {
+                if this.surface_scroll(f32::MAX, cx) {
+                    return;
+                }
                 match this.scrolls_detail(cx) {
                     true => this
                         .detail
@@ -2041,6 +2172,9 @@ impl Render for Room {
                 }
             }))
             .on_action(cx.listener(|this, _: &End, _, cx| {
+                if this.surface_scroll(-f32::MAX, cx) {
+                    return;
+                }
                 match this.scrolls_detail(cx) {
                     true => this
                         .detail
@@ -2059,19 +2193,54 @@ impl Render for Room {
             }))
             .on_action(cx.listener(|this, _: &Read, window, cx| this.read(window, cx)))
             .on_action(cx.listener(|this, _: &NextRevision, _, cx| {
+                if this.surface.is_some() || this.settings.is_some() {
+                    return;
+                }
                 this.detail.update(cx, |detail, cx| detail.turn(1, cx));
             }))
             .on_action(cx.listener(|this, _: &PreviousRevision, _, cx| {
+                if this.surface.is_some() || this.settings.is_some() {
+                    return;
+                }
                 this.detail.update(cx, |detail, cx| detail.turn(-1, cx));
             }))
             .on_action(cx.listener(|this, _: &CopyMarkdown, _, cx| {
-                if this.settings.is_some() || this.composer.is_some() {
+                if this.settings.is_some() || this.surface.is_some() || this.composer.is_some() {
                     return;
                 }
                 this.detail
                     .update(cx, |detail, cx| detail.copy_markdown(cx));
             }))
             .on_action(cx.listener(|this, _: &Clear, _, cx| this.clear(cx)))
+            .on_action(cx.listener(|this, _: &ShowMap, window, cx| this.go_map(None, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowBriefing, window, cx| this.go_briefing(window, cx)),
+            )
+            .on_action(cx.listener(|this, a: &InspectRecord, window, cx| {
+                this.go_map(Some(a.0.clone()), window, cx)
+            }))
+            .on_action(cx.listener(|this, a: &FromBriefing, window, cx| {
+                let state = this.session.read(cx).state();
+                let Some(brief) = state.intel.briefing(&a.0) else {
+                    return;
+                };
+                let project_id = state
+                    .tasks
+                    .get(&brief.task_id)
+                    .and_then(|t| t.project_id.clone());
+                this.compose(
+                    Purpose::FromBriefing {
+                        project_id,
+                        briefing_id: a.0.clone(),
+                        reference: a.1.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ShowOperators, window, cx| {
+                this.go_operators(None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Commands, window, cx| this.show_commands(window, cx)))
             .on_action(cx.listener(|this, _: &DocumentActions, window, cx| {
                 this.document_actions(window, cx)
@@ -2081,6 +2250,9 @@ impl Render for Room {
             )
             .on_action(cx.listener(|this, _: &Facets, window, cx| this.pick_facet(window, cx)))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                if this.surface.is_some() {
+                    return this.show_commands(window, cx);
+                }
                 let Some(input) = this.pane().input.clone() else {
                     return this.show_commands(window, cx);
                 };

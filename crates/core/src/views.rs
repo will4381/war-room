@@ -418,6 +418,9 @@ pub fn list_tasks<'a>(state: &'a State, filter: &TaskFilter, now: Millis) -> Vec
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: Task,
+    /// A reserved assignment. Never contains the participant's finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation: Option<crate::strategy::InvestigationWork>,
     pub submissions: Vec<Submission>,
     pub reviews: Vec<Review>,
     pub questions: Vec<Question>,
@@ -454,6 +457,11 @@ pub fn task_detail(state: &State, reference: &str) -> Option<TaskDetail> {
         }};
     }
     Some(TaskDetail {
+        investigation: state
+            .strategy
+            .plans
+            .get(&task.id)
+            .and_then(|p| p.investigation.clone()),
         submissions: children!(submissions),
         reviews: children!(reviews),
         questions: children!(questions),

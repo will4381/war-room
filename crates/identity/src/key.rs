@@ -80,6 +80,7 @@ impl PrivateIdentity {
         check_challenge(challenge, workspace_id)?;
         check_authority(authority)?;
         Ok(AuthProof {
+            extensions: true,
             signature: self.sign(&challenge.signing_bytes(&self.public.id, purpose, authority)),
             identity: self.public.clone(),
         })

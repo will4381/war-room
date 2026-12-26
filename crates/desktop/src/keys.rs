@@ -41,6 +41,9 @@ actions!(
         CopyAgentPrompt,
         AddAgent,
         ShowSettings,
+        ShowMap,
+        ShowOperators,
+        ShowBriefing,
         CheckForUpdates,
         Reconnect,
         Narrower,
@@ -62,6 +65,14 @@ actions!(
 #[derive(Debug, Clone, PartialEq, Action)]
 #[action(namespace = room, no_json)]
 pub struct Go(pub View);
+
+#[derive(Debug, Clone, PartialEq, Action)]
+#[action(namespace = room, no_json)]
+pub struct InspectRecord(pub war_core::Id);
+
+#[derive(Debug, Clone, PartialEq, Action)]
+#[action(namespace = room, no_json)]
+pub struct FromBriefing(pub war_core::Id, pub Option<war_core::intel::Reference>);
 
 /// [`Do`], chosen from the menu. A menu item takes over the key of its action, and a menu must never own a
 /// bare letter.
@@ -110,6 +121,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-n", NewProject, ROOM),
         KeyBinding::new("shift-n", NewProject, KEYS),
         KeyBinding::new("cmd-k", Commands, ROOM),
+        KeyBinding::new("5", ShowMap, KEYS),
+        KeyBinding::new("cmd-5", ShowMap, ROOM),
+        KeyBinding::new("cmd-shift-b", ShowBriefing, ROOM),
         KeyBinding::new("cmd-shift-p", Commands, ROOM),
         KeyBinding::new("cmd-shift-o", Workspaces, ROOM),
         KeyBinding::new("cmd-shift-c", CopyMarkdown, ROOM),
@@ -137,6 +151,7 @@ pub fn init(cx: &mut App) {
         }
     }
     cx.bind_keys(keys);
+    crate::strategy::init(cx);
 
     cx.on_action(|_: &CheckForUpdates, cx| updates::ask(cx));
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -189,6 +204,9 @@ pub fn set_menus(cx: &mut App) {
             MenuItem::action("Projects", Go(View::Projects)),
             MenuItem::action("Tasks", Go(View::Tasks)),
             MenuItem::action("Activity", Go(View::Activity)),
+            MenuItem::action("Map", ShowMap),
+            MenuItem::action("Catch up", ShowBriefing),
+            MenuItem::action("Agent activity", ShowOperators),
             MenuItem::separator(),
             MenuItem::action("Read", Read),
             MenuItem::action("All Commands", Commands),

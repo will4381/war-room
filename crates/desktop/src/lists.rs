@@ -3,7 +3,7 @@
 use std::{cmp::Reverse, collections::HashSet};
 
 use gpui::{Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use war_core::{
     Activity, ActivityKind, Id, InboxItem, InboxKind, Millis, Priority, Review, State, Task,
     TaskFilter, TaskStatus, Verdict, text_matches,
@@ -268,6 +268,25 @@ pub fn verdict_tint(review: &Review) -> Rgba {
         Some(Verdict::ChangesRequested) => color::ACTION,
         Some(Verdict::Commented) | None => color::MUTED,
     }
+}
+
+/// Preserve the title as it was at the time. The event's IDs, never this
+/// display text, determine where a click takes you.
+pub(crate) fn strategy_change(event: &Activity) -> Option<(&str, &str)> {
+    if event.kind != ActivityKind::Strategy {
+        return None;
+    }
+    let (action, subject) = event.detail.split_once(": ")?;
+    let (code, title) = subject.split_once(' ')?;
+    let digits = code.strip_prefix(['O', 'F', 'I', 'D', '#'])?;
+    digits.parse::<u32>().ok()?;
+    let label = match action {
+        "Sealed vote received" => "Voted privately",
+        "Discovery" => "New finding",
+        "Remark" => "Comment added",
+        other => other,
+    };
+    Some((label, title))
 }
 
 /// What the rows need to know beyond themselves.
@@ -535,7 +554,32 @@ impl Scene<'_> {
         let what = self.phrase(event);
         let detail = match &event.attachment_name {
             Some(name) => format!("{name} to {}", event.detail),
+            None if let Some((action, title)) = strategy_change(event) => {
+                format!("{action} · {title}")
+            }
             None => event.detail.clone(),
+        };
+        // A workspace event with its own destination opens there directly.
+        // It does not need a fake document in the split pane.
+        let base = if !has_document(event)
+            && matches!(event.kind, ActivityKind::Strategy | ActivityKind::Operator)
+        {
+            let action = base
+                .role(gpui::Role::Button)
+                .cursor_pointer()
+                .rounded(war_ui::RADIUS)
+                .hover(|s| s.bg(color::HOVER))
+                .focusable()
+                .focus_visible(|s| s.bg(color::FRAME));
+            if event.kind == ActivityKind::Strategy {
+                action.on_click(crate::room::dispatch(crate::keys::InspectRecord(
+                    event.subject_id.clone(),
+                )))
+            } else {
+                action.on_click(crate::room::dispatch(crate::keys::ShowOperators))
+            }
+        } else {
+            base
         };
         base.aria_label(format!("{who} {what} {detail}"))
             .gap(px(5.))
@@ -591,9 +635,12 @@ impl Scene<'_> {
     }
 
     /// Continues the name of whoever did it, and is continued by `event.detail`.
-    fn phrase(&self, event: &Activity) -> &'static str {
+    pub(crate) fn phrase(&self, event: &Activity) -> &'static str {
         use ActivityKind as K;
         match event.kind {
+            K::Operator | K::Strategy => "·",
+            K::RuntimeTick => "updated a runtime",
+            K::Intelligence => "reported on",
             K::WorkspaceCreated => "created",
             K::WorkspaceRenamed => "renamed the workspace to",
             K::WorkspaceRestored => "restored the workspace",
@@ -648,13 +695,6 @@ impl Scene<'_> {
 pub fn excerpt(markdown: &str, max: usize) -> String {
     /// Rows are drawn often, so the rest of a long document is not even parsed.
     const SOURCE_MAX: usize = 2048;
-    // As in `reader::parse`, so that both agree on what is a mark.
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let loose = |c: char| c == '*' || c.is_whitespace();
 
     let mut source = markdown[..markdown.floor_char_boundary(SOURCE_MAX)].to_owned();
@@ -668,7 +708,7 @@ pub fn excerpt(markdown: &str, max: usize) -> String {
         source.push_str("**");
     }
     let mut line = String::with_capacity(source.len());
-    for event in Parser::new_ext(&source, options) {
+    for event in crate::reader::events(&source) {
         match event {
             Event::Html(html) | Event::InlineHtml(html)
                 if matches!(html.trim(), "<br>" | "<br/>" | "<br />") =>
@@ -802,6 +842,16 @@ mod tests {
                 "See the plan and a sketch",
             ),
             ("<https://example.com>", "https://example.com"),
+            (
+                "Workstream · Latency (t3-thread://v2/abc/mcp:launch:123)",
+                "Workstream · Latency",
+            ),
+            (
+                "[Latency](t3-thread://v2/abc) · <t3-thread://v2/def>",
+                "Latency · T3 thread",
+            ),
+            ("`t3-thread://v2/abc`", "t3-thread://v2/abc"),
+            ("```\nt3-thread://v2/abc\n```", "t3-thread://v2/abc"),
             (
                 "# Goal\nShip __it__\n\n> [!NOTE]\n> Soon",
                 "Goal Ship it Soon",

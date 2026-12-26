@@ -4,6 +4,8 @@
 //! session is comes from its socket's attachment, and what it may do comes from the database, every time.
 //! So the runtime can drop this object from memory between any two messages.
 
+mod legacy;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -70,6 +72,9 @@ enum Phase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Active {
+    /// An old attachment can survive deployment and hibernation.
+    #[serde(default)]
+    extensions: bool,
     actor: Actor,
     connected_at: Millis,
     /// Receives events and presence.
@@ -80,7 +85,7 @@ struct Active {
 
 pub struct Server<H, S> {
     host: H,
-    db: Db<S>,
+    pub(crate) db: Db<S>,
     /// Who may found workspaces. See [`may_found`].
     founders: String,
     /// Requests left for a key, and when that was. Being forgotten only refills them.
@@ -244,6 +249,7 @@ impl<H: Host, S: Sql> Server<H, S> {
         verify_proof(proof, challenge, purpose, now, authority)?;
 
         // The key is proven from here on. Until here nothing was read or written.
+        let extensions = proof.extensions;
         let key = proof.identity.clone();
         let workspace_id = &challenge.workspace_id;
         let (committed, sync) = match message {
@@ -359,7 +365,7 @@ impl<H: Host, S: Sql> Server<H, S> {
             _ => (None, Sync::None),
         };
 
-        let welcomed = self.welcome(socket, id, &key.id, sync, now);
+        let welcomed = self.welcome(socket, id, &key.id, sync, now, extensions);
         // Committed, so the others learn of it even if the new session is already gone.
         if let Some(committed) = &committed {
             self.publish(id, committed, now);
@@ -377,6 +383,7 @@ impl<H: Host, S: Sql> Server<H, S> {
         key: &str,
         sync: Sync,
         now: Millis,
+        extensions: bool,
     ) -> Result<Active> {
         // One answer for both, so that strangers cannot find out which workspaces exist.
         let stranger = || DomainError::new(ErrorCode::Unauthenticated, "unknown workspace or key");
@@ -395,6 +402,7 @@ impl<H: Host, S: Sql> Server<H, S> {
         self.drop_surplus(key, now);
         let live = sync != Sync::None;
         let active = Active {
+            extensions,
             actor: access.actor,
             connected_at: now,
             live,
@@ -411,7 +419,7 @@ impl<H: Host, S: Sql> Server<H, S> {
             presence: if live { self.present(id) } else { vec![] },
         };
         self.send(socket, &ServerMessage::Welcome(Box::new(welcome)))?;
-        self.catch_up(socket, &active.actor, sync, now)?;
+        self.catch_up(socket, &active, sync, now)?;
         Ok(active)
     }
 
@@ -483,6 +491,9 @@ impl<H: Host, S: Sql> Server<H, S> {
             ClientMessage::Query { request_id, query } => {
                 let cost = match query {
                     Query::Inbox { .. }
+                    | Query::Ops
+                    | Query::Strategy
+                    | Query::Intel
                     | Query::Status
                     | Query::Tasks(_)
                     | Query::Search { .. }
@@ -531,10 +542,20 @@ impl<H: Host, S: Sql> Server<H, S> {
                 Ok(download) => return Some(download),
                 Err(error) => Err(error),
             },
-            ClientMessage::Query { request_id, query } => self
+            ClientMessage::Query {
+                request_id,
+                query: Query::Ops,
+            } => self
                 .db
-                .query(&access, query, now)
-                .and_then(|result| self.reply(socket, request_id, result)),
+                .send_ops(|part| self.reply(socket, request_id.clone(), part)),
+            ClientMessage::Query { request_id, query } => {
+                self.db.query(&access, query, now).and_then(|mut result| {
+                    if !active.extensions {
+                        legacy::query(&mut result)?;
+                    }
+                    self.reply(socket, request_id, result)
+                })
+            }
             ClientMessage::Resync { sync } => match self.resync(socket, id, active, sync, now) {
                 Ok(()) => Ok(()),
                 Err(error) => {
@@ -546,6 +567,7 @@ impl<H: Host, S: Sql> Server<H, S> {
             },
             ClientMessage::Presence(mut update) => {
                 update.task_id = update.task_id.filter(|id| is_valid_id(id));
+                update.objective_id = update.objective_id.filter(|id| is_valid_id(id));
                 self.show(socket, id, active, Some(update), now)
             }
             ClientMessage::Authenticate { .. }
@@ -626,8 +648,12 @@ impl<H: Host, S: Sql> Server<H, S> {
             })?;
 
         // Committed. A socket that fails from here on misses its answer, and asks again when it is back.
+        let mut event = committed.event.clone();
+        if !active.extensions {
+            legacy::event(&mut event);
+        }
         let ack = ServerMessage::Ack {
-            event: committed.event.clone(),
+            event,
             duplicate: committed.duplicate,
         };
         self.delivered(self.send(socket, &ack));
@@ -635,7 +661,7 @@ impl<H: Host, S: Sql> Server<H, S> {
             return Ok(());
         }
         if !committed.whole && active.live {
-            self.delivered(self.catch_up(socket, &active.actor, Sync::Snapshot, now));
+            self.delivered(self.catch_up(socket, active, Sync::Snapshot, now));
         }
         self.publish(id, &committed, now);
         Ok(())
@@ -677,9 +703,9 @@ impl<H: Host, S: Sql> Server<H, S> {
         now: Millis,
     ) -> Result<()> {
         let was_live = std::mem::replace(&mut active.live, sync != Sync::None);
-        let (live, actor) = (active.live, active.actor.clone());
+        let live = active.live;
         let presence = live.then(|| active.presence.clone().unwrap_or_default());
-        self.show(socket, id, active, presence, now)?;
+        self.show(socket, id, active.clone(), presence, now)?;
         if live && !was_live {
             // Its welcome did not list them.
             for entry in self.present(id) {
@@ -688,18 +714,28 @@ impl<H: Host, S: Sql> Server<H, S> {
                 self.send(socket, &ServerMessage::Presence { session_id, entry })?;
             }
         }
-        self.catch_up(socket, &actor, sync, now)
+        self.catch_up(socket, &active, sync, now)
     }
 
-    fn catch_up(&self, socket: &H::Socket, actor: &Actor, sync: Sync, now: Millis) -> Result<()> {
+    fn catch_up(&self, socket: &H::Socket, active: &Active, sync: Sync, now: Millis) -> Result<()> {
         match sync {
             Sync::None => Ok(()),
-            Sync::Since(seq) if self.db.can_replay(seq)? => self.db.replay(seq, &mut |events| {
-                self.send(socket, &ServerMessage::Events { events })
-            }),
-            Sync::Since(_) | Sync::Snapshot => self.db.snapshot(actor, now, &mut |page| {
-                self.send(socket, &ServerMessage::Snapshot(page))
-            }),
+            Sync::Since(seq) if self.db.can_replay(seq)? => {
+                self.db.replay(seq, &mut |mut events| {
+                    if !active.extensions {
+                        events.iter_mut().for_each(legacy::event);
+                    }
+                    self.send(socket, &ServerMessage::Events { events })
+                })
+            }
+            Sync::Since(_) | Sync::Snapshot => {
+                self.db.snapshot(&active.actor, now, &mut |mut page| {
+                    if !active.extensions {
+                        legacy::snapshot(&mut page);
+                    }
+                    self.send(socket, &ServerMessage::Snapshot(page))
+                })
+            }
         }
     }
 
@@ -719,12 +755,28 @@ impl<H: Host, S: Sql> Server<H, S> {
     // ------------------------------------------------------------ live updates
 
     /// Tells every live session but the one that caused it.
-    fn publish(&self, issuer: &str, committed: &Committed, now: Millis) {
-        let events = vec![committed.event.clone()];
-        let text = encode(&ServerMessage::Events { events });
-        self.broadcast(issuer, now, |socket, active| match &text {
-            Ok(text) if committed.whole => socket.send(text),
-            _ => self.catch_up(socket, &active.actor, Sync::Snapshot, now),
+    pub(crate) fn publish(&self, issuer: &str, committed: &Committed, now: Millis) {
+        let text = encode(&ServerMessage::Events {
+            events: vec![committed.event.clone()],
+        });
+        // Only pay for a second encoding if there is a connected old client.
+        let old = std::cell::OnceCell::new();
+        self.broadcast(issuer, now, |socket, active| {
+            let frame = if active.extensions {
+                &text
+            } else {
+                old.get_or_init(|| {
+                    let mut event = committed.event.clone();
+                    legacy::event(&mut event);
+                    encode(&ServerMessage::Events {
+                        events: vec![event],
+                    })
+                })
+            };
+            match frame {
+                Ok(text) if committed.whole => socket.send(text),
+                _ => self.catch_up(socket, active, Sync::Snapshot, now),
+            }
         });
     }
 
@@ -905,6 +957,7 @@ fn entry(id: &Id, active: &Active) -> Option<PresenceEntry> {
         session_id: id.clone(),
         actor: active.actor.clone(),
         status: presence.status,
+        objective_id: presence.objective_id.clone(),
         task_id: presence.task_id.clone(),
         connected_at: active.connected_at,
     })

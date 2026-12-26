@@ -214,6 +214,7 @@ mod presence_tests {
         /// A device of a member.
         fn device(&self, session_id: &str, member_id: &Id, status: Option<PresenceStatus>) {
             let entry = status.map(|status| PresenceEntry {
+                objective_id: None,
                 session_id: session_id.into(),
                 actor: Actor {
                     member_id: member_id.clone(),

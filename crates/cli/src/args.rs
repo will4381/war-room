@@ -48,6 +48,12 @@ pub struct Global {
 
 #[derive(Subcommand)]
 pub enum Cmd {
+    #[command(flatten)]
+    Ops(crate::commands::ops::Cmd),
+    #[command(flatten)]
+    Strategy(crate::commands::strategy::Cmd),
+    #[command(flatten)]
+    Intel(crate::commands::intel::Cmd),
     /// Create an identity in the OS keychain
     Init {
         /// Create an agent key, to be delegated by a person on another machine
@@ -521,6 +527,10 @@ pub struct Wake {
 
 #[derive(Subcommand)]
 pub enum AgentCmd {
+    #[command(flatten)]
+    Ops(crate::commands::ops::AgentCmd),
+    #[command(flatten)]
+    Runtime(crate::commands::runtime::AgentCmd),
     /// Add one or more local agents to a named workspace using its signed-in owner
     #[command(
         after_help = "Example: war agent add claude codex gemini --workspace Studio. Reuses local agent keys and verifies each connection. Already connected agents keep their existing access."
@@ -559,11 +569,14 @@ pub enum AgentCmd {
         #[arg(long = "for", value_name = "AGENT")]
         existing: Option<String>,
     },
-    /// Open an already approved local agent key and read its inbox without changing defaults
+    /// Resume a paused operator, or reconnect an existing agent with --id
     Resume {
+        /// Agent whose dispatch should resume
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        agent: Option<String>,
         /// Exact fingerprint from the owner's reconnect prompt
         #[arg(long, value_name = "FINGERPRINT")]
-        id: String,
+        id: Option<String>,
     },
     /// Print the bundled agent instructions, including task, review and retry examples
     Guide,
@@ -714,6 +727,9 @@ pub struct Create {
     pub assignee: Option<String>,
     #[arg(long, value_enum, default_value_t = PriorityArg::Normal)]
     pub priority: PriorityArg,
+    /// Kind of work for routing rules, such as engineering. Never guessed
+    #[arg(long, value_name = "TYPE", value_parser = work_type)]
+    pub work_type: Option<String>,
     #[command(flatten)]
     pub description: Description,
 }
@@ -748,6 +764,12 @@ pub struct Assign {
     /// Remove the assignment
     #[arg(long)]
     pub none: bool,
+    /// Kind of work for routing rules, such as engineering [default: stays as it is]
+    #[arg(long, value_name = "TYPE", value_parser = work_type)]
+    pub work_type: Option<String>,
+    /// Remove the work type
+    #[arg(long, conflicts_with = "work_type")]
+    pub no_work_type: bool,
 }
 
 #[derive(Args)]
@@ -856,7 +878,15 @@ pub struct Watch {
 }
 
 /// `90`, `90s`, `30m`, `24h` or `7d`.
-fn duration(value: &str) -> Result<Duration, String> {
+pub(crate) fn work_type(value: &str) -> Result<String, String> {
+    if war_core::ops::is_slug(value) {
+        Ok(value.to_owned())
+    } else {
+        Err("use up to 32 lowercase letters, digits and dashes, for example engineering".into())
+    }
+}
+
+pub(crate) fn duration(value: &str) -> Result<Duration, String> {
     let split = value
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(value.len());

@@ -161,6 +161,12 @@ pub fn task(d: &TaskDetail, bodies: &BTreeMap<Id, String>, people: &People, now:
     let mut field = |name: &str, value: String| {
         let _ = writeln!(out, "  {name:<10}{}", line(&value));
     };
+    if let Some(work) = &d.investigation {
+        field(
+            "investigate",
+            format!("{} · use investigations submit", work.investigation_id),
+        );
+    }
     let blocked = if t.is_blocked() {
         " (blocked by a question)"
     } else {
@@ -177,6 +183,9 @@ pub fn task(d: &TaskDetail, bodies: &BTreeMap<Id, String>, people: &People, now:
     field("id", t.id.clone());
     if let Some(project) = &t.project_id {
         field("project", project.clone());
+    }
+    if let Some(work_type) = &t.work_type {
+        field("type", work_type.clone());
     }
     field(
         "creator",
@@ -433,6 +442,7 @@ mod tests {
             closed_by: None,
             closed_at: None,
             resolution: None,
+            work_type: None,
         };
         let mut live = json!({ "changes": [{ "task": task }] });
         let mut lapsed = live.clone();

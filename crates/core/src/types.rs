@@ -250,6 +250,10 @@ impl Challenge {
 /// `signature` covers `Challenge::signing_bytes(identity.id, purpose, authority)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthProof {
+    /// Wire-format support only. Does not change the challenge, signature or
+    /// access checks. Servers predating the extension ignore this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extensions: bool,
     pub identity: PublicIdentity,
     /// base64url, no padding.
     pub signature: String,
@@ -628,6 +632,10 @@ pub struct Task {
     pub closed_at: Option<Millis>,
     /// Note given on completion or cancellation.
     pub resolution: Option<String>,
+    /// Such as `engineering`, as somebody said it. Never guessed from the text.
+    /// Routing rules may ask for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_type: Option<String>,
 }
 
 impl Task {
@@ -832,6 +840,9 @@ pub struct InboxAck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+    Ops(Box<crate::ops::Action>),
+    Strategy(Box<crate::strategy::Action>),
+    Intel(Box<crate::intel::Action>),
     // Administration (humans only)
     RenameWorkspace {
         name: String,
@@ -1061,6 +1072,9 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
+    Ops(Box<crate::ops::Record>),
+    Strategy(Box<crate::strategy::Record>),
+    Intel(Box<crate::intel::Record>),
     Workspace(Workspace),
     Member(Member),
     Identity(Identity),
@@ -1089,6 +1103,9 @@ impl Change {
             Self::Question(_) => 8,
             Self::Comment(_) => 9,
             Self::InboxAck(_) => 10,
+            Self::Ops(_) => 11,
+            Self::Strategy(_) => 12,
+            Self::Intel(_) => 13,
         }
     }
 }
@@ -1096,6 +1113,10 @@ impl Change {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityKind {
+    Operator,
+    RuntimeTick,
+    Strategy,
+    Intelligence,
     WorkspaceCreated,
     WorkspaceRenamed,
     WorkspaceRestored,
@@ -1137,7 +1158,7 @@ impl ActivityKind {
     pub fn is_noise(self) -> bool {
         matches!(
             self,
-            Self::ClaimRenewed | Self::ReviewRenewed | Self::InboxAcked
+            Self::RuntimeTick | Self::ClaimRenewed | Self::ReviewRenewed | Self::InboxAcked
         )
     }
 }
@@ -1158,6 +1179,22 @@ pub struct Activity {
     /// Snapshots include activity but omit comments. Only file events carry this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_name: Option<String>,
+}
+
+/// Server-only state while a vote or investigation is sealed. There is
+/// intentionally no Serialize implementation and no client query. An empty
+/// value erases the sealed contribution in the same commit as the reveal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub group: Id,
+    pub author: Id,
+    pub value: String,
+}
+
+impl std::fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealed").finish_non_exhaustive()
+    }
 }
 
 /// One committed command: exactly one sequence number, applied atomically.

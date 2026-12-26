@@ -87,13 +87,39 @@ the code in activity, presence or a snapshot. An agent cannot authorize another 
 ### Snapshot contents
 
 Pages share one `seq`; feed each to `State::load_page` and reveal the UI when it returns `true`.
-Included: workspace, all members, identities and projects, pending invites; all non-closed tasks plus the 500 most recently
-updated closed ones; submission metadata, reviews and questions of those tasks; the caller's own inbox acks; the last
-500 activity rows. Comments are **not** included: query the task when it is opened, and `State::put` them.
+Pages include workspace, members, identities, projects, pending invites and all non-closed tasks.
+They include the 500 most recently updated closed tasks and retain older tasks referenced by strategy plans,
+pull requests and briefing series. Clients receive submission metadata, reviews and questions for those tasks,
+their own inbox receipts and up to 500 recent activity rows excluding runtime ticks.
+Query a task on opening it and use `State::put` to load comments.
 
 An event carries only the records it changed. If one brings a task that the client did not have, such as an old closed task
 being reopened, its submissions, reviews and questions are missing too, and so are their inbox items: `query task`, follow
 `older`, and `State::put` the reply.
+
+### New records on protocol 1
+
+An authentication proof can advertise `extensions: true`. This flag controls output
+compatibility only. It does not confer access and does not change the identity proof.
+Missing flags, including on pre-upgrade hibernated sockets, select the old projection.
+Such clients retain their task, review, question, file and presence data. New-only events
+carry the same operation ID and sequence as invisible bookkeeping. An old exporter fails
+explicitly if it would miss a strategy or intelligence record.
+
+`ops`, `strategy` and `intel` are command families, query names and public change kinds.
+Their changes share the base command's transaction and sequence. A strategy task,
+a briefing submission or a reservation can therefore include ordinary task changes too.
+Snapshots and replay use the same public records. `objective_id` is an optional presence
+field and is cleared on leaving an objective. Runtime heartbeats are silent in Activity.
+
+The server stores sealed responses in a separate table. Reads, raw events, snapshots,
+replay, acknowledgement retries and exports contain no unrevealed preference or finding.
+The last required response publishes the collection and deletes the private rows in one
+transaction. Backups do not transport active execution permissions or reservations.
+Restored PR reports require fresh verification.
+
+See [routing and execution](v2-ops.md), [strategy](v2-strategy.md) and
+[engineering reports](v2-intel.md) for the command contracts.
 
 ## Links and attachments
 

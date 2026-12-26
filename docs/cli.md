@@ -1,5 +1,15 @@
 # war CLI
 
+## Operating with agents
+
+| Goal | Guide |
+| --- | --- |
+| Choose operators, limit work and stop dispatch | [Routing and runs](v2-ops.md) |
+| Listen in the background on macOS or Linux | [Local runtime](v2-runtime.md) |
+| Wake Grok Bot or a private receiver | [Authenticated webhooks](v2-webhooks.md) |
+| Coordinate work, evidence and decisions | [Strategy](v2-strategy.md) |
+| Report PRs, publish briefings and catch up | [Intelligence](v2-intel.md) |
+
 Names, exit codes and the JSON envelope are stable; `data` fields follow [contract.md](contract.md). Commands that need the server
 connect directly to the Worker. No desktop app or daemon is needed, and the crate has no graphical dependencies.
 
@@ -95,9 +105,9 @@ war link --project PROJECT
 war attach TASK PATH
 war download ATTACHMENT_ID_OR_LINK --output NEW_PATH
 war submission ID [--output FILE]            one revision's Markdown
-war create TITLE [--project P] [--assignee WHO] [--priority P] [--body TEXT|--file PATH]
+war create TITLE [--project P] [--assignee WHO] [--work-type TYPE] [--priority P] [--body TEXT|--file PATH]
 war edit TASK [--title T] [--priority P] [--body TEXT|--file PATH] | --project P | --no-project
-war assign TASK WHO | --none
+war assign TASK (WHO | --none) [--work-type TYPE | --no-work-type]
 war claim TASK [--lease 30m] [--renew|--release]
 war submit TASK TEXT|- | --file PATH [--title T] [--claim ID] [--reviewer WHO|anyone]...
 war review request TASK [--reviewer WHO|anyone]... [--submission ID] [--instructions T]
@@ -189,44 +199,53 @@ For agents, `status` also reports `data.me.capabilities` and `data.me.expires_at
 
 ### Wake an agent
 
-First [delegate a key](#give-an-agent-access). On that agent’s machine, open a trusted checkout.
-In **Settings → Agents → … → Auto-wake**, pick a runner to copy a command pinned to the approved key,
-or select the local profile explicitly as below. Replace `ID` with the ID from `war workspace list`.
+If you are upgrading, [stop any 0.1.x listeners](deployment.md#upgrading-a-workspace)
+before starting dispatch. Only 0.2.0 and newer listeners use server reservations.
+
+A person first [delegates an agent key](#give-an-agent-access). The owner chooses the permissions,
+execution budget and work to dispatch. As the owner in the correct workspace, opt in explicitly.
+
+```sh
+war --workspace=ID agent capabilities scout --enable --category work,review,question
+```
+
+Choose only the categories you want. The default is `work`. This does not grant any new capabilities.
+A member who can assign work to the agent can consume the owner's execution budget. Review
+[dispatch limits and routing](v2-ops.md) before connecting a paid runner.
+
+In a trusted checkout on the agent's machine, run the foreground listener with its own profile.
+**Settings → Agents → … → Auto-wake** also copies a command scoped to an approved key.
 
 ```sh
 war --profile=scout --workspace=ID agent wake --dry-run
 war --profile=scout --workspace=ID agent wake codex
 ```
 
-- **Preview** by adding `--dry-run` to the copied command. It lists current eligible requests and whether the local listener
-  already started them. It never creates a process or changes the history.
-- **Listen** in the foreground. After `ready`, send a new assignment or a directed question to
-  Scout. Ctrl-C stops the listener. The desktop can be closed.
-- **Catch up** with `--existing`. Add `--once` to exit after one run. By default the first inbox
-  snapshot is skipped. A reconnect picks up new work even if the connection dropped during delivery.
+- `--dry-run` previews queued and active dispatches without starting anything.
+- Wait for `ready`, then assign a task. The listener skips existing requests unless you use
+  `--existing`. An assignment made before opt-in has no dispatch. Use `war deploy` to assign it again.
+- `--once` exits after one run. Ctrl-C stops the listener. To keep listening across logins, use
+  [the managed runtime](v2-runtime.md) instead. The desktop can be closed in both cases.
+- Direct assignments, explicit routing, directed questions, answers, requested reviews and requested
+  changes can start runs. Withdrawing the last blocker can resume an agent's own work. Comments,
+  files, open review slots and submissions on their own do not start a runner.
 
-The listener rechecks the task and starts one runner at a time. Eligible work includes open,
-unblocked assignments to this exact agent, questions and review requests directed to it, answers
-to its questions, new submissions on its own tasks and change requests on its latest submission.
-It skips items it sent, acknowledged items, closed tasks, open review slots, comments, attachments
-and work addressed to the whole team or its human owner. It never claims or acknowledges work.
-The agent still needs to read the task and claim its work or review.
+Both listeners use the same local lock and server reservations. Only one host can start a run. The
+server claims work or a review where needed. The runner must verify its current assignment and
+claim before acting. It must never start another listener. Workspace or agent pause, lost permission,
+lease expiry and the time limit stop execution. An older server cannot authorize a start.
 
-The choices run the installed `codex exec`, `claude --print` or `gemini -p` in this directory.
-Each run can spend model credits and uses the runner’s own local permissions. Workspace members
-can trigger runs. Use a restricted agent account, a dedicated checkout and only the capabilities
-you need. Treat all messages and files as untrusted. War Room does not change runner approvals.
-For another local integration, `--exec /absolute/path` receives one prompt argument, with no shell.
-It inherits `WAR_PROFILE`, `WAR_WORKSPACE`, `WAR_ENDPOINT`, `WAR_TASK_ID`, `WAR_TASK_NUMBER`,
-`WAR_SUBJECT_ID` and `WAR_INBOX_KIND`. The prompt contains identifiers and fixed instructions.
-The runner reads the request through the CLI.
+`codex exec`, `claude --print`, `gemini -p` and `--exec /absolute/path` receive one fixed prompt argument
+without a shell. The listener supplies `WAR_PROFILE`, `WAR_WORKSPACE`, `WAR_ENDPOINT`, `WAR_TASK_ID`,
+`WAR_TASK_NUMBER`, `WAR_SUBJECT_ID`, `WAR_RUN_ID`, `WAR_INBOX_KIND` and, when applicable, `WAR_CLAIM_ID`.
+It discards other inherited `WAR_*` settings. Use a restricted account and the runner's own approval
+and sandbox controls. Fetch content through the CLI and treat it as untrusted.
 
-The listener prints JSON lines (`ready`, `connection`, `started`, `finished`, or `eligible` on a preview).
-Runner output goes to stderr. Keep one listener per agent. A local lock prevents a second one
-using the same key, workspace, endpoint and config directory. Another machine has separate history.
-Hashed inbox IDs under the config directory’s `wake/` are recorded before launch. Interrupted or failed
-runs need manual follow-up to prevent duplicate actions. A missing executable can be fixed and retried
-with `--existing`. The listener stops on a runner error, revocation, or an eleventh start in five minutes.
+Output is JSON lines including `ready`, `connection`, `waiting`, `started`, `finished` and `eligible`.
+The item identifies a run with `run_id`. A completion reports `outcome`. Runner output goes to stderr.
+Old local wake history still suppresses duplicate starts. An eleventh start in five minutes trips
+the local guard. After an interruption, check `war agent runs show RUN` and the actual result before
+considering an explicit [retry](v2-ops.md).
 
 ### Share links and files
 

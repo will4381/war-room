@@ -178,6 +178,7 @@ pass "Ben joined by invitation"
 
 step='inbox before the restart'
 ok ana agent create helper --can work
+ok ana agent capabilities helper --enable --category work
 ok ana create "Before the restart" --assignee helper
 earlier=$(get .data.subject_id)
 ok ana create "Shared after expiry" --assignee me
@@ -195,6 +196,7 @@ cat >"$work/runner" <<'SH'
 #!/bin/sh
 set -eu
 test "$#" = 1 && test "$WAR_PROFILE" = helper || exit 1
+test -n "${WAR_CLAIM_ID:-}" && test -n "${WAR_RUN_ID:-}" || exit 1
 printf '%s\n' "$WAR_TASK_ID" >>"$HOME/started"
 SH
 chmod 700 "$work/runner"

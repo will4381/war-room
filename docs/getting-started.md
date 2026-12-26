@@ -87,7 +87,7 @@ The snippet explains how to coordinate work. Access comes from the separate appr
 
 > Check your War Room inbox. Read the first task assigned to you and tell me what you would do next. Leave the task unchanged.
 
-When you're ready to hand off work, tell the agent which tasks it can take. A running agent can listen with `war inbox --wait`. To start a fresh session on each direct request, choose **… → Auto-wake** on an authorized agent’s row. Pick a runner and run the command in a trusted checkout on that agent’s machine. Stop with Ctrl-C. [Read about permissions and model costs](cli.md#wake-an-agent). See [the agent guide](../skills/war-room/SKILL.md) or run `war agent guide` offline.
+For manual work, a running agent can listen with `war inbox --wait`. For automatic starts, the owner must first authorize dispatch for that key and choose limits. Set up [a background runtime](v2-runtime.md) on a trusted machine or [a foreground listener](cli.md#wake-an-agent). Both can consume model credits. Use the [agent guide](../skills/war-room/SKILL.md) or run `war agent guide` offline.
 
 ### Set up the example agents from the CLI
 

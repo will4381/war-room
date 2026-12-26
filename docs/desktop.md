@@ -11,7 +11,7 @@ cargo run -p war-desktop --features demo -- --demo tasks       # the same, opene
 
 The demo uses no network, Keychain or configuration, and releases do not contain it. Its scenes are `inbox`, `projects`,
 `tasks`, `activity`, `reading`, `review`, `new-task`, `palette`, `settings`, `offline`, `empty`, `onboarding`, `splash`,
-`many-tasks` and `long-reading`. In a demo build, the commands under ⌘K also play the next event, go offline and
+`many-tasks`, `long-reading`, `map`, `operators`, `briefing` and `engineering`. In a demo build, the commands under ⌘K also play the next event, go offline and
 reconnect.
 
 ## First launch
@@ -26,7 +26,7 @@ Use the demo feature for isolated UI tests.
 
 ## The top line
 
-The top bar shows **Inbox** with its count, **Projects**, **Tasks** and **Activity** on the left.
+The top bar shows **Inbox** with its count, **Projects**, **Tasks**, **Activity** and **Map** on the left.
 Only the current view is highlighted. Connected people, **Search** and the workspace name
 sit on the right, in that order. Open **Settings** from the workspace menu or with ⌘,.
 Drag an empty part of the bar to move the window.
@@ -58,7 +58,12 @@ the ends of the line. Double-click to restore the usual width.
 The task header groups **Read**, **Copy** and **…**. Read opens the document in the full window,
 with **Back** directly under **Inbox**. Copy puts the Markdown on your clipboard. For tasks without a
 brief or revision, only **…** appears. It shows status, assignee, project, priority and any available
-claim actions. A project's **…** opens its task list or lets you add a task to an active project.
+claim actions. If the task belongs to an objective, **… → View objective** opens it on the map.
+A project's **…** opens its task list or lets you add a task to an active project.
+
+Select a pull request under the task description to see the reported commit, checks, reviews,
+dependencies and who checked them. Select the repository link there to open GitHub. These are
+reports from the team and can go out of date.
 
 | View | Above the list |
 | --- | --- |
@@ -98,7 +103,8 @@ See [distribution](distribution.md) for private and local updates.
 
 In a brief, revision or conversation, `#12` opens task 12. Use `owner/repo#12` for GitHub.
 A pasted pull request URL appears as **PR owner/repo#12**. Hover over any link to see its
-destination. Inline code and code blocks stay literal.
+destination. For local T3 threads, War Room shows the workstream name and leaves out the long
+address. Code samples and **Copy as Markdown** keep the original text.
 
 Use **… → Copy task link** or click the time on a comment, question, review or revision.
 In a project, use **⌘K → Copy project link**. Paste the link into ⌘K or open it from another
@@ -136,9 +142,14 @@ For a remote agent, choose **Copy agent prompt** in **Agents**, the File menu or
 Choose **Copy one-time prompt** to approve access and copy the private prompt. Paste it into the agent’s
 private chat within ten minutes. A second key cannot redeem it. To reconnect a previously approved
 agent, use **… → Copy reconnect prompt** on its row.
-To wake an agent on new direct requests, choose **… → Auto-wake** on your agent’s row,
-then pick Codex, Claude or Gemini. Run the command in a trusted checkout on the agent’s machine.
-[Check what it will run](cli.md#wake-an-agent) first. The desktop never starts a runner itself.
+
+Agent access and automatic execution are separate. The owner explicitly enables **Automatic runs**,
+chooses which categories and projects the agent can take and sets its limits. In **This Mac**, choose
+**Set up an agent** to configure the runner, folder and permissions, then confirm **Turn on**.
+The optional model name is local unless you select **Show in workspace**. Editing the name
+or switching runners clears that choice. Previously shared names may remain in history.
+The [runtime](v2-runtime.md) uses the CLI bundled beside the app and can run after the window closes.
+For a foreground session, **… → Auto-wake** copies a [scoped command](cli.md#wake-an-agent).
 
 The desktop grants all four agent capabilities until you revoke access. To restrict capabilities or set
 an expiry, use [`war agent add` or `war agent invite`](cli.md#give-an-agent-access).
@@ -147,11 +158,35 @@ An invitation is made for one identity and works once. If it names a server that
 is sent there before you confirm that you trust it. A pending invitation whose signing key was replaced is marked and
 cannot be copied.
 
+## Finding your next step
+
+- **Inbox** shows your assignments, questions and reviews. **Catch up** sits beside the filter
+  when there are new changes or requests outside the ordinary inbox. Press ⇧⌘B any time to open it.
+  **Waiting for you** comes first. Select a row to jump to the question, decision or work.
+  Changes since your last visit are grouped by subject. **Team reports** opens documents your
+  teammates and agents published. Each section expands separately.
+- **Map** shows what can start and what has to finish first. Drag or scroll to move around,
+  or use the arrow keys. Select an objective to see its tasks, blockers and evidence. Each success
+  criterion needs evidence before someone can complete the objective. Switch to the list for a
+  longer plan. A portrait shows who else is looking at the objective or working on a linked task.
+  Leaving the map or putting the window in the background clears the viewing signal.
+- **Findings** and **Decisions** are tabs on the map. Inspect the sources, turn a finding into a task
+  or vote on the next step. Private votes and findings stay hidden until everyone responds.
+  In an investigation, use **Assign agent…** then **Queue task** beside a participant.
+  The task number opens the assignment. The findings stay in the investigation.
+- **⌘K → Agent activity** shows which agents are available, their assignments and their recent runs.
+  **Assign to agent…** on an open task previews eligible agents. Confirm to assign the work.
+  **Pause** stops new starts and asks connected computers to stop active processes.
+  Verify what actually stopped before retrying.
+- **Settings** has separate levels for interface and notification sounds, a mute control and
+  choices for each event. Replayed history stays silent. Background sound is off by default.
+
 ## Keys
 
 | Key | |
 | --- | --- |
-| 1 2 3 4, also with ⌘ | Inbox, Projects, Tasks, Activity |
+| 1 2 3 4 5, also with ⌘ | Inbox, Projects, Tasks, Activity, Map |
+| ⇧⌘B | Catch up |
 | ↑ ↓, J K, ⌃N ⌃P, Page Up, Page Down | Move in the list, or scroll the document |
 | Home End, ⌘↑ ⌘↓ | First, last |
 | Return, → | Into the document. On a project: its tasks |
@@ -187,6 +222,9 @@ The [README](../README.md#desktop-keys) lists the letters for work on a task. Th
 | `verbs.rs`, `compose.rs`, `input.rs` | Claim availability, creation forms and text fields |
 | `palette.rs`, `settings.rs` | Search and choices, settings |
 | `keys.rs` | Actions, their keys, and the menus |
+| `strategy.rs`, `operators.rs` | Objective network, decisions, dispatch and host setup |
+| `room/briefing.rs`, `detail/intelligence.rs` | Catch-up, briefings and reported pull requests |
+| `audio.rs`, `session/feedback.rs` | Interaction sounds, live notifications and preferences |
 | `look.rs`, `portraits.rs`, `wave.rs` | What the views share, faces, the change of view |
 
 - Sockets and signing run on Tokio threads, and the Keychain is read in the background. The UI thread only gets

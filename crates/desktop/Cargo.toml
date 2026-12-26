@@ -1,6 +1,6 @@
 [package]
 name = "war-desktop"
-version = "0.1.8"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -46,7 +46,7 @@ raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell", "NSControl", "NSImage", "NSMenu",
-    "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView",
+    "NSMenuItem", "NSSound", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std", "NSBundle", "NSData", "NSGeometry", "NSObject", "NSString",

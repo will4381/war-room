@@ -3,6 +3,8 @@
 //! The story below is told through real commands, and `decide` judges them exactly as the server does, so every
 //! view and form works on it. Nothing here opens the Keychain, the configuration or a socket.
 
+mod operations;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -37,6 +39,10 @@ pub enum Scene {
     Projects,
     Tasks,
     Activity,
+    Map,
+    Operators,
+    Briefing,
+    Engineering,
     Reading,
     Review,
     NewTask,
@@ -53,11 +59,15 @@ pub enum Scene {
 }
 
 impl Scene {
-    pub const ALL: [(&str, Self); 15] = [
+    pub const ALL: [(&str, Self); 19] = [
         ("inbox", Self::Inbox),
         ("projects", Self::Projects),
         ("tasks", Self::Tasks),
         ("activity", Self::Activity),
+        ("map", Self::Map),
+        ("operators", Self::Operators),
+        ("briefing", Self::Briefing),
+        ("engineering", Self::Engineering),
         ("reading", Self::Reading),
         ("review", Self::Review),
         ("new-task", Self::NewTask),
@@ -129,6 +139,9 @@ pub fn open(scene: Scene, session: &Entity<Session>, cx: &mut App) {
         )
         .expect("a valid workspace"),
         Scene::Splash => Server::research(key.public()).connecting(),
+        Scene::Map | Scene::Operators | Scene::Briefing | Scene::Engineering => {
+            operations::server(key.public())
+        }
         Scene::ManyTasks => Server::many_tasks(key.public()),
         Scene::LongReading => Server::long_reading(key.public()),
         _ => Server::research(key.public()),
@@ -152,6 +165,21 @@ pub fn stage(scene: Scene, window: &mut Window, cx: &mut App) {
         });
     }
     let action: Box<dyn Action> = match scene {
+        Scene::Map => Box::new(crate::keys::ShowMap),
+        Scene::Operators => Box::new(crate::keys::ShowOperators),
+        Scene::Briefing => Box::new(crate::keys::ShowBriefing),
+        Scene::Engineering => {
+            let id = session
+                .read(cx)
+                .state()
+                .tasks
+                .values()
+                .find(|t| t.title == operations::BENCHMARK)
+                .unwrap()
+                .id
+                .clone();
+            return session.update(cx, |_, cx| cx.emit(SessionEvent::Show(id)));
+        }
         Scene::Projects => Box::new(Go(View::Projects)),
         Scene::Tasks | Scene::ManyTasks => Box::new(Go(View::Tasks)),
         Scene::Activity => Box::new(Go(View::Activity)),
@@ -371,6 +399,9 @@ impl Server {
         let state = &inner.state;
         let missing = |what| Error::from(DomainError::not_found(what));
         Ok(match query {
+            Query::Ops => QueryResult::Ops(Box::new(state.ops.clone())),
+            Query::Strategy => QueryResult::Strategy(Box::new(state.strategy.clone())),
+            Query::Intel => QueryResult::Intel(Box::new(state.intel.clone())),
             Query::Task { task } => QueryResult::Task(
                 war_core::task_detail(state, &task).ok_or_else(|| missing("task"))?,
             ),
@@ -462,7 +493,7 @@ impl Inner {
             now,
         };
         let decision = war_core::decide(&*self.state, &op, command)?;
-        Arc::make_mut(&mut self.state).apply(&decision.event);
+        Arc::make_mut(&mut self.state).commit(&decision);
         keep(&mut self.bodies, decision.bodies);
         let event = Arc::new(decision.event);
         self.send(Update::Event(event.clone()));
@@ -583,7 +614,7 @@ impl Lab {
                 e.message
             )
         });
-        self.state.apply(&decision.event);
+        self.state.commit(&decision);
         keep(&mut self.bodies, decision.bodies);
         op.op_id
     }
@@ -596,6 +627,7 @@ impl Lab {
                     .is_some_and(|c| c.holder.identity_id == identity.public.id)
             };
             Some(PresenceEntry {
+                objective_id: None,
                 session_id: format!("demo-{label}"),
                 actor: identity.actor(),
                 status: PresenceStatus::Working,
@@ -614,6 +646,7 @@ impl Lab {
             .values()
             .find(|i| i.label == "Alex's Studio")
             .map(|i| PresenceEntry {
+                objective_id: None,
                 session_id: "demo-alex".into(),
                 actor: i.actor(),
                 status: PresenceStatus::Online,

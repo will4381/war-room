@@ -11,6 +11,46 @@ use crate::{input::is_unsafe, session::Session};
 /// Avoid creating thousands of tab stops for a generated log.
 pub(super) const MAX_LINKS: usize = 256;
 
+pub(super) fn is_thread(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("t3-thread"))
+}
+
+/// Local thread IDs aren't useful to other readers. Keep the name in
+/// "Workstream · Title (address)" and a short label for a standalone address.
+/// Run only on prose, never on the Markdown being stored or copied.
+pub(super) fn thread_text(text: &str) -> Option<String> {
+    static THREAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)t3-thread://[^\s<>()"`“”]+"#).unwrap());
+    if !text.contains("://") {
+        return None;
+    }
+    let mut start = 0;
+    let mut out = String::new();
+    for m in THREAD.find_iter(text) {
+        let before = &text[start..m.start()];
+        if before.ends_with(|c: char| !c.is_whitespace() && !"([“‘\"'".contains(c)) {
+            continue;
+        }
+        if let Some(label) = before.strip_suffix('(')
+            && label.ends_with(char::is_whitespace)
+            && text[m.end()..].starts_with(')')
+        {
+            out.push_str(label.trim_end_matches([' ', '\t']));
+            start = m.end() + 1;
+        } else {
+            out.push_str(before);
+            out.push_str("T3 thread");
+            start = m.start() + trim_end(m.as_str()).len();
+        }
+    }
+    if start == 0 {
+        return None;
+    }
+    out.push_str(&text[start..]);
+    Some(out)
+}
+
 pub(crate) fn task_number(text: &str) -> Option<i64> {
     let digits = text.strip_prefix('#')?;
     let n = digits.parse().ok()?;

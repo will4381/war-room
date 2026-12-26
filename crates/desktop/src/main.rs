@@ -1,6 +1,7 @@
 //! War Room for macOS. See docs/desktop.md.
 
 mod app;
+mod audio;
 mod compose;
 #[cfg(feature = "demo")]
 mod demo;
@@ -15,12 +16,14 @@ mod mac;
 #[cfg(feature = "measure")]
 mod measure;
 mod onboarding;
+mod operators;
 mod palette;
 mod portraits;
 mod reader;
 mod room;
 mod session;
 mod settings;
+mod strategy;
 #[cfg(all(test, feature = "demo"))]
 mod tests;
 mod time;
@@ -95,6 +98,7 @@ fn main() {
             return demo::start(scene, &session, cx);
         }
         session.update(cx, |session, cx| session.start(cx));
+        audio::install(session.read(cx).prefs.audio.clone(), cx);
         updates::start(&session, cx);
         app::watch_menu_bar(&session, cx);
         let opening = app::show(cx);

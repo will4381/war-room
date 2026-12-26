@@ -329,6 +329,7 @@ enum Fault {
     Hang,
     /// Drop the connection after the first page of a snapshot.
     CutSnapshot,
+    CutOps,
     /// Too many people are asking for the next release.
     BusyRelease,
     /// A deploy takes the previous version off the server during a download.
@@ -672,6 +673,7 @@ impl Server {
             presence: world.presence.values().cloned().collect(),
         };
         let entry = PresenceEntry {
+            objective_id: None,
             session_id: session.into(),
             actor: access.actor,
             status: PresenceStatus::Online,
@@ -735,6 +737,28 @@ impl Server {
                     });
                 }
                 let result = match query {
+                    Query::Ops => {
+                        // A different first page after reconnect. Retaining even one
+                        // row from the interrupted read would produce a mixed view.
+                        let cut = world.fault(Fault::CutOps);
+                        let part = |name: &str, last| QueryResult::OpsPart {
+                            last,
+                            records: vec![ops::Record::Usage(ops::Usage {
+                                member_id: name.into(),
+                                day: 1,
+                                runs: 1,
+                                ms: 10,
+                            })],
+                        };
+                        reply(ServerMessage::Reply {
+                            request_id: request_id.clone(),
+                            result: Box::new(part(if cut { "stale" } else { "one" }, false)),
+                        });
+                        if cut {
+                            return tx.send(Out::Drop).unwrap();
+                        }
+                        part("two", true)
+                    }
                     Query::Task { task } => {
                         QueryResult::Task(task_detail(&world.state, &task).unwrap())
                     }
@@ -768,9 +792,13 @@ impl Server {
                     result: Box::new(result),
                 });
             }
-            ClientMessage::Presence(PresenceUpdate { status, task_id }) => {
+            ClientMessage::Presence(PresenceUpdate {
+                status,
+                task_id,
+                objective_id,
+            }) => {
                 let mut entry = world.presence[session].clone();
-                (entry.status, entry.task_id) = (status, task_id);
+                (entry.status, entry.task_id, entry.objective_id) = (status, task_id, objective_id);
                 world.show(entry);
             }
             other => panic!("unexpected {other:?}"),
@@ -915,6 +943,7 @@ async fn create_invite_join_and_collaborate_live() {
     assert_eq!(error.code(), Some(ErrorCode::Forbidden));
 
     let working = PresenceUpdate {
+        objective_id: None,
         status: PresenceStatus::Working,
         task_id: Some(event.op_id.clone()),
     };
@@ -1025,6 +1054,7 @@ async fn a_sequence_gap_is_filled() {
 async fn reconnection_catches_up_and_replaces_state_atomically() {
     let (server, owner, client) = Server::founded().await;
     let working = PresenceUpdate {
+        objective_id: None,
         status: PresenceStatus::Working,
         task_id: None,
     };
@@ -1417,4 +1447,18 @@ async fn damaged_or_foreign_releases_are_refused() {
         let error = release::download(&client, "0.1.0").await.unwrap_err();
         assert!(error.contains(reason), "{reason}: {error}");
     }
+}
+
+#[tokio::test]
+async fn partial_ops_replies_are_discarded_on_reconnect() {
+    let (server, _owner, client) = Server::founded().await;
+    server.world().faults.push(Fault::CutOps);
+    let QueryResult::Ops(board) = client.query(Query::Ops).await.unwrap() else {
+        panic!("incomplete board")
+    };
+    assert_eq!(
+        board.usage.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert!(server.world().faults.is_empty());
 }

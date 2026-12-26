@@ -18,6 +18,10 @@ use war_protocol::{Query, QueryResult};
 
 mod enrollment;
 mod inbox;
+pub(crate) mod intel;
+pub(crate) mod ops;
+pub(crate) mod runtime;
+pub(crate) mod strategy;
 mod wake;
 
 /// Far above any real workspace, and still a limit.
@@ -66,6 +70,9 @@ pub fn run(cli: Cli) -> Result<()> {
 
 async fn dispatch(ctx: &Ctx, command: Cmd) -> Result<Out> {
     match command {
+        Cmd::Ops(cmd) => ops::run(ctx, cmd).await,
+        Cmd::Strategy(cmd) => strategy::run(ctx, cmd).await,
+        Cmd::Intel(cmd) => intel::run(ctx, cmd).await,
         Cmd::Init { agent } => init(ctx, agent),
         Cmd::Identity { action } => identity(ctx, action.unwrap_or(IdentityCmd::Show)).await,
         Cmd::Workspace(action) => workspace(ctx, action).await,
@@ -412,11 +419,23 @@ async fn work(ctx: &Ctx, command: Cmd) -> Result<Out> {
         Cmd::Submission { submission, output } => {
             return submission_body(&s, submission, output.as_deref()).await;
         }
-        Cmd::Assign(Assign { task, who, none: _ }) => {
+        Cmd::Assign(Assign {
+            task,
+            who,
+            none: _,
+            work_type,
+            no_work_type,
+        }) => {
             let assignee = who.map(|who| s.people.resolve(&who)).transpose()?;
-            Command::AssignTask {
-                task_id: s.task_id(&task).await?,
-                assignee,
+            let task_id = s.task_id(&task).await?;
+            if work_type.is_some() || no_work_type {
+                Command::Ops(Box::new(war_core::ops::Action::AssignTask {
+                    task_id,
+                    assignee,
+                    work_type,
+                }))
+            } else {
+                Command::AssignTask { task_id, assignee }
             }
         }
         Cmd::Claim { task, lease } => {
@@ -726,18 +745,32 @@ async fn submission_body(s: &Session, id: Id, output: Option<&Path>) -> Result<O
 async fn create(ctx: &Ctx, args: Create) -> Result<Out> {
     let body = args.description.read()?.unwrap_or_default();
     let s = ctx.session().await?;
-    let command = Command::CreateTask {
-        title: args.title,
-        body,
-        project_id: match &args.project {
-            Some(project) => Some(s.project_id(project).await?),
-            None => None,
+    let project_id = match &args.project {
+        Some(project) => Some(s.project_id(project).await?),
+        None => None,
+    };
+    let assignee = args
+        .assignee
+        .map(|who| s.people.resolve(&who))
+        .transpose()?;
+    let (title, priority) = (args.title, args.priority.into());
+    let command = match args.work_type {
+        // One operation, so that the task is never routed without its type.
+        Some(work_type) => Command::Ops(Box::new(war_core::ops::Action::CreateTask {
+            title,
+            body,
+            project_id,
+            priority,
+            assignee,
+            work_type: Some(work_type),
+        })),
+        None => Command::CreateTask {
+            title,
+            body,
+            project_id,
+            priority,
+            assignee,
         },
-        priority: args.priority.into(),
-        assignee: args
-            .assignee
-            .map(|who| s.people.resolve(&who))
-            .transpose()?,
     };
     change(ctx, &s, command).await
 }
@@ -1626,7 +1659,13 @@ async fn agent(ctx: &Ctx, action: AgentCmd) -> Result<Out> {
         AgentCmd::Connect => enrollment::connect(ctx).await,
         AgentCmd::Wake(_) => unreachable!("wake streams its own output"),
         AgentCmd::Guide => Ok(agent_guide()),
-        AgentCmd::Resume { id } => resume_agent(ctx, &id).await,
+        AgentCmd::Runtime(cmd) => runtime::agent(ctx, cmd).await,
+        AgentCmd::Ops(cmd) => ops::agent(ctx, cmd).await,
+        AgentCmd::Resume {
+            agent: Some(who), ..
+        } => ops::resume(ctx, &who).await,
+        AgentCmd::Resume { id: Some(id), .. } => resume_agent(ctx, &id).await,
+        AgentCmd::Resume { .. } => Err(Error::usage("give an agent or --id")),
         AgentCmd::Prompt {
             existing: Some(agent),
             ..

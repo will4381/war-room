@@ -16,6 +16,9 @@ use war_client::new_id;
 use super::harness::endpoint;
 
 mod enrollment;
+mod intelligence;
+#[cfg(unix)]
+mod runtime;
 
 /// One person's computer: its own configuration and key file, in a directory that is deleted at the end.
 struct Machine {
@@ -649,6 +652,17 @@ printf '%s\n' "$WAR_TASK_ID" "$WAR_SUBJECT_ID" "$WAR_INBOX_KIND" "$1" >> "$HOME/
         4,
         None,
     );
+    let allow = |agent: &str, categories: &str| {
+        owner.ok(&[
+            "agent",
+            "capabilities",
+            agent,
+            "--enable",
+            "--category",
+            categories,
+        ]);
+    };
+    allow("writer", "work,question");
     let writer = owner.ok(&["--profile=writer", "status"]);
     let fingerprint = text(&writer["me"], "identity_id");
     let args = ["--profile=writer", "--workspace", id, "agent", "wake"];
@@ -674,20 +688,30 @@ printf '%s\n' "$WAR_TASK_ID" "$WAR_SUBJECT_ID" "$WAR_INBOX_KIND" "$1" >> "$HOME/
     assert!(!owner.dir.join("calls").exists());
     assert!(!owner.dir.join("config/wake").exists());
 
+    // Nobody allowed this one to start by itself, so an open terminal is not enough.
+    owner.ok(&["create", "Not automatic", "--assignee", "editor"]);
+    let editor = ["--profile=editor", "--workspace", id, "agent", "wake"];
+    owner.fails(
+        &[&editor[..], &runner, &["--existing", "--once"]].concat(),
+        4,
+        None,
+    );
+    assert!(!owner.dir.join("calls").exists());
+
     let mut child = tokio::process::Command::from(owner.command(&listen))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let mut rows = BufReader::new(child.stdout.take().unwrap()).lines();
-    timeout(Duration::from_secs(75), async {
+    timeout(Duration::from_secs(120), async {
         ready(&mut rows).await;
         owner.fails(&listen, 5, None);
         owner.ok(&["create", "Shared", "--assignee", "Owner"]);
-        owner.ok(&["ask", "2", "Open question?"]);
-        owner.ok(&["ask", "2", "Someone else?", "--to", "editor"]);
-        owner.ok(&["comment", "2", "@writer this is not a trigger"]);
+        owner.ok(&["ask", "3", "Open question?"]);
+        owner.ok(&["ask", "3", "Someone else?", "--to", "editor"]);
+        owner.ok(&["comment", "3", "@writer this is not a trigger"]);
         let direct =
-            subject(&owner.ok(&["ask", "2", "UNTRUSTED $(touch unsafe)", "--to", "writer"]));
+            subject(&owner.ok(&["ask", "3", "UNTRUSTED $(touch unsafe)", "--to", "writer"]));
         let work = subject(&owner.ok(&["create", "UNTRUSTED --flag", "--assignee", "writer"]));
         let mut completed = vec![];
         while completed.len() < 2 {
@@ -706,14 +730,8 @@ printf '%s\n' "$WAR_TASK_ID" "$WAR_SUBJECT_ID" "$WAR_INBOX_KIND" "$1" >> "$HOME/
             calls.contains(id) && calls.contains("question_asked") && calls.contains("assigned")
         );
         let listed = inspect();
-        assert_eq!(listed.len(), 3);
-        assert_eq!(
-            listed
-                .iter()
-                .filter(|row| row["already_started"] == true)
-                .count(),
-            2
-        );
+        assert_eq!(listed.len(), 1, "the server knows that the others are done");
+        assert_eq!(listed[0]["already_started"], false);
         child.kill().await.unwrap();
         let once = [&listen[..], &["--existing", "--once"]].concat();
         let resumed = tokio::process::Command::from(owner.command(&once))
@@ -734,15 +752,47 @@ printf '%s\n' "$WAR_TASK_ID" "$WAR_SUBJECT_ID" "$WAR_INBOX_KIND" "$1" >> "$HOME/
                 .count(),
             12
         );
-        assert!(inspect().iter().all(|row| row["already_started"] == true));
-        let mut waiting = tokio::process::Command::from(owner.command(&listen))
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut events = BufReader::new(waiting.stdout.take().unwrap()).lines();
-        ready(&mut events).await;
+        assert!(inspect().is_empty());
+
+        // The same key on two computers. Another config directory has another lock.
+        let mut listeners = vec![];
+        for config in ["config", "second computer"] {
+            let mut command = owner.command(&listen);
+            command.env("WAR_CONFIG_DIR", owner.dir.join(config));
+            let mut child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut events = BufReader::new(child.stdout.take().unwrap()).lines();
+            ready(&mut events).await;
+            // Closing the pipe would end the listener.
+            tokio::spawn(async move { while let Ok(Some(_)) = events.next_line().await {} });
+            listeners.push(child);
+        }
+        let calls = || {
+            let calls = fs::read_to_string(owner.dir.join("calls")).unwrap();
+            calls.lines().count()
+        };
+        owner.ok(&["agent", "pause", "writer"]);
+        owner.ok(&["create", "During a pause", "--assignee", "writer"]);
+        let out = owner.run(&dry, "");
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("\"blocked\"")
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(calls(), 12, "nothing starts during a pause");
+        owner.ok(&["agent", "resume", "writer"]);
+        while calls() == 12 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(calls(), 16, "only one computer may take it");
         owner.ok(&["agent", "revoke", "writer"]);
-        assert_eq!(waiting.wait().await.unwrap().code(), Some(4));
+        for mut child in listeners {
+            assert_eq!(child.wait().await.unwrap().code(), Some(4));
+        }
     })
     .await
     .expect("wake should react to direct inbox events and stop on revocation");
@@ -762,6 +812,14 @@ async fn communication_wake_hands_direct_requests_to_each_runner() {
         "assistant",
         "--can",
         "work,discuss,review",
+    ]);
+    owner.ok(&[
+        "agent",
+        "capabilities",
+        "assistant",
+        "--enable",
+        "--category",
+        "work,review",
     ]);
     let workspace = owner.ok(&["status"]);
     let id = text(&workspace["workspace"], "id");

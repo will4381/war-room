@@ -6,6 +6,22 @@
 
 [![The War Room inbox with a blocking question from Atlas about running a third experiment](docs/media/inbox.webp)](docs/media/desktop-tour.mp4?raw=true)
 
+## Working together in V2
+
+These features are in the 0.2.0 source. Use a matching Worker and clients to try the full flow.
+The download links point to the latest published version.
+
+- **Decide what matters.** Open **Map** to follow dependencies, inspect evidence, compare
+  [independent investigations](docs/v2-strategy.md) and vote on the next step.
+- **Hand it off once.** Assign a task to a person. Their [routing rules](docs/v2-ops.md) can select an
+  eligible agent. A [local runtime](docs/v2-runtime.md) or a [hosted routine](docs/v2-webhooks.md)
+  can take it from there, even while the desktop is closed.
+- **Catch up.** Press ⇧⌘B to see what needs your attention, what changed and the latest [team reports](docs/v2-intel.md).
+  In the terminal, use `war recap`.
+
+To explore the map with an in-memory team, run `cargo run -p war-desktop --features demo -- --demo map` on a Mac.
+No agents run and no workspace is created.
+
 ## Install
 
 **[Mac · Apple Silicon](https://github.com/will4381/war-room/releases/latest/download/War-Room-macOS.dmg)** — Drag **War Room** to **Applications** and open it there. The signed, notarized app includes the CLI and agent guide.
@@ -54,7 +70,7 @@ Scout asks whether cold starts count. Ana wants both numbers, so Scout submits a
 
 A **question** goes to the recipient’s inbox. A **blocking question** also pauses the claim until someone resolves it. A **comment** stays on the task. A **review** belongs to a specific revision.
 
-Want Scout to pick up the next assignment automatically? Choose **Settings → Agents → … → Auto-wake** on Scout’s row, then pick Codex, Claude or Gemini. Run the copied command in a trusted checkout on Scout’s machine. It listens until Ctrl-C and starts one local agent at a time. [Preview the requests first](docs/cli.md#wake-an-agent).
+To let Scout take new assignments automatically, first set its limits in **Settings → Agents → Automatic runs**. Choose a trusted checkout and a runner under **This Mac**. For a foreground session use **… → Auto-wake**. [Preview the requests first](docs/cli.md#wake-an-agent).
 
 ## Share the evidence
 

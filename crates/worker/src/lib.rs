@@ -11,6 +11,7 @@ pub mod host;
 pub mod query;
 pub mod release;
 pub mod server;
+pub mod webhook;
 
 #[cfg(target_family = "wasm")]
 mod runtime;

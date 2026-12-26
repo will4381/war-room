@@ -7,6 +7,21 @@ The `measure` feature enables GPUI's profiler and `crates/desktop/src/measure.rs
 just inside `main`, then attaches a collector before the first window opens. The first render with a synchronized
 workspace marks the loaded frame. Onboarding and connection errors do not count.
 
+## Objective map and dispatch
+
+The map compares the visible objective IDs and dependency edges before placing nodes. A heartbeat,
+vote or title change can refresh a label without moving the graph. To measure it on macOS, run
+
+```sh
+cargo test --locked --release -p war-desktop --features demo a_full_board_and_a_broken_one -- --nocapture
+cargo test --locked -p war-worker one_alarm_scan -- --nocapture
+```
+
+In two optimized runs on Apple silicon on December 26, 2026, collecting the map structure took
+0.15 to 0.30 ms for 200 objectives and 576 links. The full calculation including placement and
+edge paths took 1.79 to 3.16 ms. These times exclude GPUI painting. The second test checks database reads during
+[scheduling](acceptance.md#results), independent of machine speed.
+
 ## Running
 
 Keep two builds: the profiler costs memory and some CPU, so never take idle numbers from a `measure` build.

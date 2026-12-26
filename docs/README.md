@@ -1,5 +1,15 @@
 # War Room documentation
 
+## Operating with agents
+
+| Goal | Guide |
+| --- | --- |
+| Choose operators, limit work and stop dispatch | [Routing and runs](v2-ops.md) |
+| Listen in the background on macOS or Linux | [Local runtime](v2-runtime.md) |
+| Wake Grok Bot or a private receiver | [Authenticated webhooks](v2-webhooks.md) |
+| Coordinate work, evidence and decisions | [Strategy](v2-strategy.md) |
+| Report PRs, publish briefings and catch up | [Intelligence](v2-intel.md) |
+
 [Download War Room](../README.md#install) · [Join a workspace](getting-started.md) · [Connect an agent](getting-started.md#connect-an-agent) · [Run the two-agent example](getting-started.md#two-agents-one-task)
 
 ## Using War Room
@@ -44,7 +54,7 @@ The first command exercises the shared rules, transport, CLI and Worker. On macO
 
 ```sh
 cargo test --locked -p war-core -p war-protocol -p war-identity -p war-client -p war-cli -p war-worker
-cargo test --locked --workspace
+cargo test --locked --workspace --features war-cli/insecure-loopback,war-desktop/demo
 ```
 
 The live suite runs two people and their agents against a local Worker. Install Node 22.19 or newer with npm. Leave `WAR_WORKSPACE_CREATORS` unset so each test can create a workspace. Run these commands in separate terminals and wait for the Worker to be ready before starting the tests.
@@ -61,7 +71,8 @@ The suite accepts loopback addresses only and uses disposable identities. Stop t
 
 | Check | Coverage |
 | --- | --- |
-| [Acceptance](acceptance.md) | Live collaboration through the CLI and client |
+| [Acceptance](acceptance.md) | Live collaboration, routing, two-person approvals and sealed investigations |
+| [Hosted delivery](acceptance.md#hosted-delivery) | Retry across a Worker restart with a local webhook receiver |
 | [Desktop collaboration](live-desktop.md) | Two native sessions with live updates |
 | [Restart](restart.md) | Persistence, reconnection, leases and key rotation |
 | [Performance](performance.md) | Startup, rendering and idle resources |

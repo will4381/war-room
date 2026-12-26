@@ -3,6 +3,7 @@
 //!
 //! Sockets, signing and the Keychain never run on the UI thread. This entity only awaits their answers.
 
+mod feedback;
 mod files;
 #[cfg(all(test, feature = "live-test"))]
 mod live_test;
@@ -177,7 +178,7 @@ pub enum Phase {
 }
 
 pub enum SessionEvent {
-    /// Somebody else committed this while we were connected.
+    /// A visible change by someone else. Renewals, receipts and heartbeats stay silent.
     Live(Arc<Event>),
     /// The state was replaced. Anything read through queries is stale.
     Reset,
@@ -225,6 +226,9 @@ impl Notice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    /// Just a sequence per local profile. No task or participant data goes to disk.
+    seen: std::collections::BTreeMap<String, i64>,
+    pub audio: crate::audio::AudioSettings,
     pub list_width: f32,
     /// x, y, width, height
     pub bounds: Option<[f32; 4]>,
@@ -236,6 +240,8 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            seen: Default::default(),
+            audio: crate::audio::AudioSettings::default(),
             list_width: 440.,
             bounds: None,
             menu_bar: true,
@@ -345,6 +351,7 @@ pub struct Session {
     here: HashMap<Id, Person>,
     window_active: bool,
     announced: PresenceUpdate,
+    focused_objective: Option<Id>,
 
     opening: Option<Task<()>>,
     pump: Option<Task<()>>,
@@ -393,6 +400,7 @@ impl Session {
             here: HashMap::new(),
             window_active: true,
             announced: PresenceUpdate::default(),
+            focused_objective: None,
             opening: None,
             pump: None,
             expiry: None,
@@ -735,6 +743,7 @@ impl Session {
 
     /// Opens a workspace, and closes the one before.
     pub fn open(&mut self, profile: Profile, cx: &mut Context<Self>) {
+        self.bookmark(cx);
         self.close();
         self.phase = Phase::Starting;
         self.profile = Some(profile.clone());
@@ -1042,6 +1051,12 @@ impl Session {
     pub fn forget(&mut self, profile_id: &str, cx: &mut Context<Self>) {
         let current = self.profile.as_ref().is_some_and(|p| p.id == profile_id);
         self.config.remove(profile_id);
+        self.edit_prefs(
+            |p| {
+                p.seen.remove(profile_id);
+            },
+            cx,
+        );
         self.drafts
             .retain(|scope, _| scope.profile.as_deref() != Some(profile_id));
         self.sent
@@ -1070,6 +1085,7 @@ impl Session {
         self.here.clear();
         self.notice = None;
         self.announced = PresenceUpdate::default();
+        self.focused_objective = None;
     }
 
     pub(crate) fn attach(&mut self, link: Link, cx: &mut Context<Self>) {
@@ -1091,18 +1107,38 @@ impl Session {
 
     fn receive(&mut self, batch: Vec<Update>, cx: &mut Context<Self>) {
         let mut changed = false;
+        // A replay, a replacement snapshot and the initial roster are silent.
+        let live = self.is_online()
+            && !batch
+                .iter()
+                .any(|u| matches!(u, Update::Reset { .. } | Update::Status(_)));
         for update in batch {
             match update {
                 Update::Status(status) => self.set_status(status),
                 Update::Event(event) => {
                     changed = true;
-                    if event.activity.actor.identity_id != self.me.identity_id {
+                    if live && let Some(cue) = feedback::cue(&event, &self.me) {
+                        crate::audio::play(cue, cx);
+                    }
+                    if live
+                        && !event.activity.kind.is_noise()
+                        && event.activity.actor.identity_id != self.me.identity_id
+                    {
                         cx.emit(SessionEvent::Live(event));
                     }
                 }
                 Update::Reset { .. } => {
                     changed = true;
                     cx.emit(SessionEvent::Reset);
+                }
+                Update::Presence {
+                    entry: Some(person),
+                    ..
+                } if live
+                    && person.actor.principal_id() != self.me.principal_id()
+                    && !self.here.contains_key(person.actor.principal_id()) =>
+                {
+                    crate::audio::play(crate::audio::Cue::Arrival, cx);
                 }
                 Update::Presence { .. } => {}
             }
@@ -1169,6 +1205,11 @@ impl Session {
             .filter(mine)
             .max_by_key(|t| t.claim.as_ref().map(|c| c.claimed_at));
         let presence = PresenceUpdate {
+            objective_id: self
+                .focused_objective
+                .as_ref()
+                .filter(|id| self.window_active && state.strategy.objectives.contains_key(*id))
+                .cloned(),
             status: match (self.window_active, &working) {
                 (false, _) => PresenceStatus::Idle,
                 (true, Some(_)) => PresenceStatus::Working,
@@ -1185,7 +1226,58 @@ impl Session {
         }
     }
 
+    pub fn focus_objective(&mut self, id: Option<Id>, cx: &mut Context<Self>) {
+        if self.focused_objective != id {
+            self.focused_objective = id;
+            self.announce(&self.state(), self.now(), cx);
+        }
+    }
+
+    pub fn objective_viewers(&self) -> Vec<(Id, Actor)> {
+        if !self.is_online() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        self.link
+            .iter()
+            .flat_map(Link::presence)
+            .filter(|p| {
+                p.status != PresenceStatus::Idle && p.actor.principal_id() != self.me.principal_id()
+            })
+            .filter_map(|p| Some((p.objective_id?, p.actor)))
+            .filter(|(id, a)| seen.insert((id.clone(), a.principal_id().to_owned())))
+            .collect()
+    }
+
+    pub fn since_last_visit(&self, state: &State) -> Option<i64> {
+        let seq = *self.prefs.seen.get(&self.profile()?.id)?;
+        (0..=state.seq).contains(&seq).then_some(seq)
+    }
+
+    fn cursor(&self) -> Option<(String, i64)> {
+        if !self.window_active || !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        let id = &self.profile()?.id;
+        let seq = self.link.as_ref()?.state().seq;
+        (self.prefs.seen.get(id) != Some(&seq)).then(|| (id.clone(), seq))
+    }
+
+    fn bookmark(&mut self, cx: &mut Context<Self>) {
+        if let Some((profile, seq)) = self.cursor() {
+            self.edit_prefs(
+                |p| {
+                    p.seen.insert(profile, seq);
+                },
+                cx,
+            );
+        }
+    }
+
     pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            self.bookmark(cx);
+        }
         self.window_active = active;
         if active && matches!(self.status, Status::Offline { .. }) {
             self.retry(cx);
@@ -1429,6 +1521,9 @@ impl Session {
     pub fn edit_prefs(&mut self, edit: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
         let before = self.prefs.clone();
         edit(&mut self.prefs);
+        if self.prefs.audio != before.audio {
+            crate::audio::configure(self.prefs.audio.clone(), cx);
+        }
         if self.prefs == before {
             return;
         }
@@ -1448,7 +1543,12 @@ impl Session {
     /// Writes what the delay above still holds back, and whatever else waits. For the moment before the app quits.
     pub fn flush(&mut self) {
         let Some(store) = &self.store else { return };
-        if self.saving.take().is_some_and(|task| !task.is_ready()) {
+        let mut dirty = self.saving.take().is_some_and(|task| !task.is_ready());
+        if let Some((profile, seq)) = self.cursor() {
+            self.prefs.seen.insert(profile, seq);
+            dirty = true;
+        }
+        if dirty {
             let prefs = self.prefs.clone();
             self.edits
                 .send(Box::new(move |config| prefs.put(config)))

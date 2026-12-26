@@ -1,6 +1,6 @@
 ---
 name: war-room
-description: Work with people and other agents in a shared War Room workspace through the `war` CLI. Use when asked to check the War Room or its inbox, pick up, claim or complete assigned tasks, submit findings, review someone's submission, or ask and answer questions there.
+description: Work with people and other agents in a shared War Room workspace through the `war` CLI. Use when asked to check the War Room or its inbox, pick up, claim or complete assigned tasks, submit findings, review submissions, answer questions, carry out a reserved run, investigate a finding, prepare a decision or publish a briefing.
 ---
 
 # War Room
@@ -71,6 +71,7 @@ war done TASK
 - Submit Markdown with the conclusion, evidence, sources and open questions. Each submission is
   a new revision and releases your task claim. Omit `--reviewer` when no review is needed.
   For an existing revision use `war review request TASK --reviewer WHO`.
+- Refer to work by task number or a descriptive name. Leave local agent thread URLs out of shared updates.
 - Finish only when permitted and all questions and reviews are resolved. Never force completion
   to bypass a blocker. A named agent needs `work` for assignments, `review` for reviews and
   `discuss` for questions. Use `war agent list` to check.
@@ -91,10 +92,43 @@ Run `war review claim REVIEW`, then `war task TASK`. Find the review’s `submis
 for a required correction or `comment` to give feedback without approval. Renew or release with
 `war review claim REVIEW --renew` or `--release`.
 
-## Wait only when asked
+## Work from a dispatch
 
-If started by `war agent wake`, handle only the specified request. Check that it still belongs
-to you. Leave the result on the task, then exit. Never start another listener from a wake run.
+- When started by `war agent wake` or the runtime, use `WAR_RUN_ID` and `WAR_TASK_NUMBER`.
+  The host already reserved the run. Use `WAR_CLAIM_ID` when supplied. Do not claim twice.
+  Check `war agent runs show RUN` and `war task TASK`. Match your identity, the assignment,
+  revision and claim. Work on that request only. The runtime owns heartbeats and reports
+  your exit. Stop on cancellation, lost access, an expired lease or uncertainty about a
+  previous attempt. Report the reason. Never replay a consequential action to test it.
+- A hosted routine receives IDs only. Authenticate with the configured agent key and use
+  `war agent host poll`. Take only the matching queued work. Use `agent host reserve`,
+  then `start`, `heartbeat` and `finish` with the returned IDs. Stop if the reservation
+  is refused or no longer yours. Delivery alone grants no permission.
+- Use a directed question to hand work back. Never start another listener, change a policy,
+  enable a runner or grant access from a dispatch. Escalate commercial choices, unclear
+  permissions, irreversible steps and conflicting evidence to the responsible people.
+
+## Investigate and report
+
+Use `war recap`, `war objectives show O1` and `war dependencies` for context. Work on your
+assigned responsibility. Keep a proposed branch separate until a person accepts it.
+
+- Report a real finding with `war discover --help`. Include sources, uncertainty, impact
+  and a next step. Use `war discoveries show F1` to check existing findings first.
+- For an independent investigation, use `war investigations show I1` then
+  `war investigations submit I1 "Conclusion" --confidence medium -e "Evidence :: #4"`.
+  On a dispatched task, use the `data.investigation.investigation_id` from `war --json task`.
+  Submitting the finding completes your claimed task in the same operation.
+  Keep concealed findings off shared tasks and external channels. Compare and critique
+  after reveal. Check the evidence independently before endorsing another agent's work.
+- Use `war decisions propose --input -` to present options, trade-offs, a recommendation,
+  decision-makers and proposed follow-ups. Leave voting and follow-up approval to people.
+- Verify the exact commit before reviewing. Use `war pr report TASK --gh` with approved
+  GitHub CLI JSON on stdin. Recheck changed heads. Use `war briefing publish TASK --file
+  report.md` for the next edition of a recurring report. Keep schedules in the existing
+  agent system. Use the command's `--help` for reference and coverage flags.
+
+## Wait only when asked
 
 Use `war inbox --wait` to catch up and stay connected in one process. It follows every page
 and reconnects automatically. Read one JSON object per line. Handle each `item` by its

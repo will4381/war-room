@@ -119,7 +119,64 @@ fn only_web_and_mail_links_open() {
 }
 
 #[test]
+fn thread_references_keep_the_label_and_never_launch_another_app() {
+    let url = "t3-thread://v2/94a7908e-f4d2-431d-a10d-55cd55b54246/mcp:launch:abc123";
+    assert!(!opens(url));
+    for text in [
+        format!("Workstream · Agent latency (p95) ({url})"),
+        format!("Workstream · [Agent latency (p95)]({url})"),
+        format!("Workstream · **Agent latency (p95)** ({url})"),
+    ] {
+        let body = inline(&format!("{text}. See #8."));
+        assert_eq!(
+            body.text.as_ref(),
+            "Workstream · Agent latency (p95). See #8."
+        );
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(&body.text[body.links[0].0.clone()], "#8");
+    }
+    for text in [
+        url.to_owned(),
+        format!("<{url}>"),
+        format!("[{url}]({url})"),
+    ] {
+        let body = inline(&text);
+        assert_eq!(body.text.as_ref(), "T3 thread");
+        assert!(body.links.is_empty());
+    }
+    check(
+        &format!("See {url}, then {url}."),
+        "p(See T3 thread, then T3 thread.)",
+    );
+    check(&format!("`{url}`"), &format!("p({url})"));
+    check(&format!("```\n{url}\n```"), &format!("code:({url})"));
+    let web = format!("https://example.com/?next={url}");
+    assert_eq!(inline(&web).links[0].1.as_ref(), web);
+}
+
+#[test]
 fn pasted_links_have_short_labels_and_keep_their_actual_destination() {
+    for (url, label) in [
+        ("warroom://example.org/myteam/task/12", "Task #12"),
+        (
+            "https://github.com/example/room/pull/17",
+            "PR example/room#17",
+        ),
+    ] {
+        for source in [
+            url.to_owned(),
+            format!("<{url}>"),
+            format!("[{url}]({url})"),
+        ] {
+            let text = inline(&source);
+            assert_eq!(text.text.as_ref(), label);
+            assert_eq!(text.links, vec![(0..label.len(), url.into())]);
+        }
+        assert_eq!(
+            inline(&format!("[my label]({url})")).text.as_ref(),
+            "my label"
+        );
+    }
     let text = inline(
         "See **#12** or https://github.com/lo/room/pull/88, org/notes#23 and (https://example.org/a_(b)).",
     );

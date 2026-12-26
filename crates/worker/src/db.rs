@@ -1,6 +1,7 @@
 //! One workspace in SQLite: schema, records, the transaction of a command, and catching up.
 
 mod files;
+mod webhook;
 
 use std::cell::Cell;
 
@@ -20,6 +21,7 @@ use crate::host::{Row, Sql, Value};
 const MIGRATIONS: &[&str] = &[
     include_str!("../../../migrations/0001_init.sql"),
     include_str!("../../../migrations/0002_files.sql"),
+    include_str!("../../../migrations/0003_operations.sql"),
 ];
 
 /// Newest events kept in full. Older ones keep their activity row, which is enough to recognise a
@@ -34,6 +36,9 @@ pub struct Db<S> {
     pub(crate) sql: S,
     /// The schema is known to be there and current. Forgetting it costs one query.
     ready: Cell<bool>,
+    /// A warm object can make several routing decisions and alarm checks on
+    /// one version of the board. SQLite is authoritative, including on rollback.
+    operators: Cell<Option<(i64, war_core::ops::Board)>>,
 }
 
 /// What a command, or a new membership, did.
@@ -47,11 +52,11 @@ pub struct Committed {
     pub whole: bool,
 }
 
-/// Tasks in a snapshot: `?1` is how many closed ones.
+/// Tasks in a snapshot. ?1 limits recent closed tasks. ?2 pins referenced tasks.
 macro_rules! snapshot_tasks {
     () => {
         "SELECT id FROM tasks WHERE closed = 0 UNION ALL SELECT id FROM \
-         (SELECT id FROM tasks WHERE closed ORDER BY updated_at DESC, id DESC LIMIT ?1)"
+         (SELECT id FROM tasks WHERE closed ORDER BY updated_at DESC, id DESC LIMIT ?1) UNION ALL SELECT value FROM json_each(?2)"
     };
 }
 
@@ -71,6 +76,7 @@ impl<S: Sql> Db<S> {
         Self {
             sql,
             ready: Cell::new(false),
+            operators: Cell::new(None),
         }
     }
 
@@ -199,8 +205,40 @@ impl<S: Sql> Db<S> {
             seq: self.seq()? + 1,
             now,
         };
-        let Decision { mut event, bodies } = decide(&op)?;
+        let Decision {
+            mut event,
+            bodies,
+            sealed,
+        } = decide(&op)?;
+        for row in sealed {
+            if row.value.is_empty() {
+                self.run(
+                    "DELETE FROM sealed_contributions WHERE group_id = ?1 AND principal_id = ?2",
+                    vec![row.group.into(), row.author.into()],
+                )?;
+            } else {
+                self.run(
+                    "INSERT INTO sealed_contributions (group_id, principal_id, value) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT DO UPDATE SET value = excluded.value",
+                    vec![row.group.into(), row.author.into(), row.value.into()],
+                )?;
+            }
+        }
+        // Once decide has finished, take its read cache for the writes. If
+        // this transaction fails, the next read checks the committed sequence
+        // before it can use any speculative state. Never keep a partial write.
+        let mut history = self.take_operators(op.seq - 1);
+        if history.is_none() && event.changes.iter().any(|c| matches!(c, Change::Ops(_))) {
+            history = Some(self.load_operators()?);
+        }
         for change in &event.changes {
+            if let Change::Ops(record) = change {
+                let board = history.as_mut().unwrap();
+                for key in board.evicts(record) {
+                    self.run("DELETE FROM operators WHERE id = ?1", vec![key.into()])?;
+                }
+                board.put((**record).clone());
+            }
             if let Change::Comment(comment) = change
                 && let Some(file) = &comment.attachment
             {
@@ -219,6 +257,7 @@ impl<S: Sql> Db<S> {
             "UPDATE activity SET changes = NULL WHERE seq = ?1",
             vec![(op.seq - EVENTS_KEPT).into()],
         )?;
+        self.operators.set(history.map(|board| (op.seq, board)));
         if !whole {
             event.changes = take_page(event.changes, usize::MAX).0;
         }
@@ -232,6 +271,21 @@ impl<S: Sql> Db<S> {
     fn put(&self, change: &Change, bodies: &[SubmissionBody]) -> Result<()> {
         let (sql, id, data) =
             match change {
+                Change::Ops(r) => {
+                    return self.run(
+                        upsert!("operators"),
+                        vec![r.key().into(), encode(r)?.into()],
+                    );
+                }
+                Change::Strategy(r) => {
+                    return self.run(upsert!("strategy"), vec![r.key().into(), encode(r)?.into()]);
+                }
+                Change::Intel(r) => {
+                    return self.run(
+                        upsert!("intelligence"),
+                        vec![r.key().into(), encode(r)?.into()],
+                    );
+                }
                 Change::Workspace(r) => (upsert!("workspace"), &r.id, encode(r)?),
                 Change::Member(r) => (upsert!("members"), &r.id, encode(r)?),
                 Change::Identity(r) => (upsert!("identities"), &r.public.id, encode(r)?),
@@ -299,6 +353,61 @@ impl<S: Sql> Db<S> {
         if page.is_empty() { Ok(()) } else { send(page) }
     }
 
+    fn take_operators(&self, seq: i64) -> Option<war_core::ops::Board> {
+        self.operators
+            .take()
+            .filter(|(old, _)| *old == seq)
+            .map(|(_, board)| board)
+    }
+
+    fn load_operators(&self) -> Result<war_core::ops::Board> {
+        let mut board = war_core::ops::Board::default();
+        for row in self.stream("SELECT data FROM operators ORDER BY id", vec![])? {
+            board.put(row?);
+        }
+        Ok(board)
+    }
+
+    /// A large operator history can exceed the wire limit. Send a single
+    /// ordinary reply when possible. Otherwise stream consecutive parts under
+    /// the original request ID, without a cursor that might straddle a write.
+    pub fn send_ops(
+        &self,
+        mut reply: impl FnMut(war_protocol::QueryResult) -> Result<()>,
+    ) -> Result<()> {
+        use war_protocol::QueryResult;
+        let mut records = Vec::new();
+        let mut bytes = 0;
+        let mut split = false;
+        for data in self.texts("SELECT data FROM operators ORDER BY id", vec![])? {
+            let data = data?;
+            if !records.is_empty()
+                && (records.len() >= PAGE_RECORDS || bytes + data.len() > PAGE_BYTES)
+            {
+                reply(QueryResult::OpsPart {
+                    records: std::mem::take(&mut records),
+                    last: false,
+                })?;
+                split = true;
+                bytes = 0;
+            }
+            bytes += data.len();
+            records.push(parse(&data)?);
+        }
+        if split {
+            reply(QueryResult::OpsPart {
+                records,
+                last: true,
+            })
+        } else {
+            let mut board = war_core::ops::Board::default();
+            for record in records {
+                board.put(record);
+            }
+            reply(QueryResult::Ops(Box::new(board)))
+        }
+    }
+
     /// Sends the current state as `actor` sees it. Holds one page at a time, because a large workspace
     /// does not fit in the memory of the object.
     pub fn snapshot(
@@ -307,7 +416,19 @@ impl<S: Sql> Db<S> {
         now: Millis,
         send: &mut dyn FnMut(SnapshotPage) -> Result<()>,
     ) -> Result<()> {
-        let closed = || vec![(limits::SNAPSHOT_CLOSED_TASKS as i64).into()];
+        // The same bounded set is used for tasks and their detail rows. Keep
+        // the selected IDs in one binding instead of a query per dependency.
+        let mut linked = self.strategy()?.planned_tasks();
+        let intel = self.intel()?;
+        linked.extend(intel.pull_requests.values().map(|r| r.task_id.clone()));
+        linked.extend(intel.briefings.values().map(|b| b.task_id.clone()));
+        let linked = encode(&linked)?;
+        let closed = || {
+            vec![
+                (limits::SNAPSHOT_CLOSED_TASKS as i64).into(),
+                linked.clone().into(),
+            ]
+        };
         let records = [
             ("workspace", "SELECT data FROM workspace", vec![]),
             ("member", "SELECT data FROM members", vec![]),
@@ -356,9 +477,12 @@ impl<S: Sql> Db<S> {
                  FROM inbox_state WHERE principal_id = ?1",
                 vec![actor.principal_id().into()],
             ),
+            ("ops", "SELECT data FROM operators ORDER BY id", vec![]),
+            ("strategy", "SELECT data FROM strategy ORDER BY id", vec![]),
+            ("intel", "SELECT data FROM intelligence ORDER BY id", vec![]),
             (
                 "activity",
-                "SELECT data FROM (SELECT seq, data FROM activity ORDER BY seq DESC LIMIT ?1) ORDER BY seq",
+                "SELECT data FROM (SELECT seq, data FROM activity WHERE data ->> '$.kind' <> 'runtime_tick' ORDER BY seq DESC LIMIT ?1) ORDER BY seq",
                 vec![(limits::ACTIVITY_WINDOW as i64).into()],
             ),
         ];
@@ -484,6 +608,62 @@ fn event(row: Row) -> Result<Event> {
 }
 
 impl<S: Sql> Store for Db<S> {
+    fn ops(&self) -> Result<war_core::ops::Board> {
+        let seq = self.seq()?;
+        let board = match self.take_operators(seq) {
+            Some(board) => board,
+            None => self.load_operators()?,
+        };
+        self.operators.set(Some((seq, board.clone())));
+        Ok(board)
+    }
+
+    fn investigation_work(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<war_core::strategy::InvestigationWork>> {
+        // Do not load the whole strategy board to check an ordinary comment.
+        let plan = self.get(
+            "SELECT data FROM strategy WHERE id = ?1",
+            vec![format!("plan:{task_id}").into()],
+        )?;
+        Ok(match plan {
+            Some(war_core::strategy::Record::Plan(p)) => p.investigation,
+            _ => None,
+        })
+    }
+    fn strategy(&self) -> Result<war_core::strategy::Board> {
+        let mut board = war_core::strategy::Board::default();
+        for row in self.stream("SELECT data FROM strategy ORDER BY id", vec![])? {
+            board.put(row?);
+        }
+        Ok(board)
+    }
+    fn intel(&self) -> Result<war_core::intel::Board> {
+        let mut board = war_core::intel::Board::default();
+        for row in self.stream("SELECT data FROM intelligence ORDER BY id", vec![])? {
+            board.put(row?);
+        }
+        Ok(board)
+    }
+    fn tasks(&self) -> Result<Vec<Task>> {
+        self.list("SELECT data FROM tasks ORDER BY id", vec![])
+    }
+    fn sealed(&self, group: &str) -> Result<Vec<war_core::Sealed>> {
+        let rows = self.sql.query(
+            "SELECT principal_id, value FROM sealed_contributions WHERE group_id = ?1 ORDER BY principal_id",
+            vec![group.into()],
+        )?;
+        rows.map(|row| {
+            let [author, value] = columns(row?)?;
+            Ok(war_core::Sealed {
+                group: group.into(),
+                author: author.text()?,
+                value: value.text()?,
+            })
+        })
+        .collect()
+    }
     fn workspace(&self) -> Result<Option<Workspace>> {
         self.get("SELECT data FROM workspace", vec![])
     }

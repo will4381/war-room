@@ -7,6 +7,7 @@ mod highlight;
 mod links;
 mod parse;
 pub(crate) use links::{activate, task_number};
+pub(crate) use parse::events;
 #[cfg(test)]
 mod tests;
 mod view;

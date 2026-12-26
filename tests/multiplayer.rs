@@ -5,6 +5,7 @@
 mod cli;
 mod harness;
 mod releases;
+mod v2;
 
 use std::{
     env,
@@ -101,6 +102,7 @@ async fn a_task_goes_from_request_to_approved_result_across_two_teams() {
         .op_id
         .clone();
     let working = PresenceUpdate {
+        objective_id: None,
         status: PresenceStatus::Working,
         task_id: Some(task.clone()),
     };

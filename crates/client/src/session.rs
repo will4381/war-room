@@ -70,6 +70,8 @@ struct Pending {
     id: Id,
     text: String,
     command: bool,
+    /// Incomplete query results belong only to the current connection.
+    ops: Option<Box<war_core::ops::Board>>,
     /// Written to a socket at least once, so the server may have committed it.
     sent: bool,
     deadline: Instant,
@@ -294,6 +296,7 @@ impl Session {
         }
         self.pending.retain(|p| !p.reply.is_closed());
         for pending in &mut self.pending {
+            pending.ops = None;
             pending.sent = true;
             write(socket, pending.text.clone()).await?;
         }
@@ -453,6 +456,23 @@ impl Session {
                 Ok(resync)
             }
             ServerMessage::Reply { request_id, result } => {
+                let result = match *result {
+                    QueryResult::OpsPart { records, last } => {
+                        let Some(request) = self.pending.iter_mut().find(|r| r.id == request_id)
+                        else {
+                            return Ok(None); // the caller timed out
+                        };
+                        let board = request.ops.get_or_insert_default();
+                        for record in records {
+                            board.put(record);
+                        }
+                        if !last {
+                            return Ok(None);
+                        }
+                        Box::new(QueryResult::Ops(request.ops.take().unwrap()))
+                    }
+                    other => Box::new(other),
+                };
                 if let (Mode::Live, QueryResult::Task(detail)) = (self.options.mode, &*result) {
                     let changes = detail.clone().into_changes();
                     match &mut self.loading {
@@ -596,6 +616,7 @@ impl Session {
                     id,
                     text,
                     command,
+                    ops: None,
                     sent: connected,
                     deadline,
                     reply,

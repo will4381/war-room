@@ -34,7 +34,14 @@ const ROW: Pixels = px(24.);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Purpose {
-    NewTask { project_id: Option<Id> },
+    NewTask {
+        project_id: Option<Id>,
+    },
+    FromBriefing {
+        project_id: Option<Id>,
+        briefing_id: Id,
+        reference: Option<war_core::intel::Reference>,
+    },
     NewProject,
 }
 
@@ -57,6 +64,7 @@ pub struct Composer {
     body: Entity<Input>,
     project_id: Option<Id>,
     priority: Priority,
+    work_type: Option<String>,
     person: Option<Target>,
     error: Option<SharedString>,
     sending: Option<Task<()>>,
@@ -90,7 +98,7 @@ impl Purpose {
 
     fn heading(&self) -> &'static str {
         match self {
-            Self::NewTask { .. } => "New task",
+            Self::NewTask { .. } | Self::FromBriefing { .. } => "New task",
             Self::NewProject => "New project",
         }
     }
@@ -112,7 +120,7 @@ impl Composer {
     ) -> Self {
         let (label, description, project_id) = match &purpose {
             Purpose::NewProject => ("Project name", "What is it for? (optional)", None),
-            Purpose::NewTask { project_id } => (
+            Purpose::NewTask { project_id } | Purpose::FromBriefing { project_id, .. } => (
                 "Task title",
                 "Describe the work, and when it is done (optional)",
                 project_id.clone(),
@@ -140,6 +148,7 @@ impl Composer {
             body,
             project_id,
             priority: Priority::Normal,
+            work_type: None,
             person: None,
             error: None,
             sending: None,
@@ -226,6 +235,23 @@ impl Composer {
             .into());
         }
         Ok(match &self.purpose {
+            Purpose::NewTask { .. } if self.work_type.is_some() => {
+                let state = self.session.read(cx).state();
+                if !self
+                    .work_types(&state)
+                    .contains(self.work_type.as_ref().unwrap())
+                {
+                    return Err("Routing changed. Choose the work type again.".into());
+                }
+                Command::Ops(Box::new(war_core::ops::Action::CreateTask {
+                    title,
+                    body,
+                    project_id: self.project_id.clone(),
+                    priority: self.priority,
+                    assignee: self.person.clone(),
+                    work_type: self.work_type.clone(),
+                }))
+            }
             Purpose::NewTask { .. } => Command::CreateTask {
                 title,
                 body,
@@ -233,6 +259,21 @@ impl Composer {
                 priority: self.priority,
                 assignee: self.person.clone(),
             },
+            Purpose::FromBriefing {
+                briefing_id,
+                reference,
+                ..
+            } => Command::Intel(Box::new(war_core::intel::Action::Convert(
+                war_core::intel::Convert {
+                    briefing_id: briefing_id.clone(),
+                    reference: reference.clone(),
+                    title,
+                    body,
+                    project_id: self.project_id.clone(),
+                    priority: self.priority,
+                    assignee: self.person.clone(),
+                },
+            ))),
             Purpose::NewProject => Command::CreateProject {
                 name: title,
                 description: body,
@@ -345,6 +386,46 @@ impl Composer {
         cx.emit(ComposeEvent::Pick("Assignee", items));
     }
 
+    // Offer configured labels only. A mistyped or silently reset label could
+    // fall through to a different routing policy.
+    fn work_types(&self, state: &State) -> std::collections::BTreeSet<String> {
+        state
+            .ops
+            .policies
+            .values()
+            .filter(|p| {
+                self.person
+                    .as_ref()
+                    .is_none_or(|t| p.member_id == t.member_id)
+            })
+            .flat_map(|p| &p.rules)
+            .filter(|r| r.project_id.is_none() || r.project_id == self.project_id)
+            .filter_map(|r| r.work_type.clone())
+            .collect()
+    }
+
+    fn pick_work_type(&self, cx: &mut Context<Self>) {
+        let types = self.work_types(&self.session.read(cx).state());
+        let items = std::iter::once(None)
+            .chain(types.into_iter().map(Some))
+            .map(|kind| {
+                let this = cx.weak_entity();
+                let label = kind.clone().unwrap_or_else(|| "No work type".into());
+                let checked = kind == self.work_type;
+                Item::new(label, move |_, cx| {
+                    this.update(cx, |form, cx| {
+                        form.work_type = kind.clone();
+                        form.error = None;
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .checked(checked)
+            })
+            .collect();
+        cx.emit(ComposeEvent::Pick("Work type", items));
+    }
+
     fn pick_project(&mut self, cx: &mut Context<Self>) {
         let state = self.session.read(cx).state();
         let this = cx.weak_entity();
@@ -381,7 +462,7 @@ impl Composer {
         let session = self.session.read(cx);
         match &self.purpose {
             purpose if session.unsure(&purpose.form()).is_some() => "Retry",
-            Purpose::NewTask { .. } => "Create task",
+            Purpose::NewTask { .. } | Purpose::FromBriefing { .. } => "Create task",
             Purpose::NewProject => "Create project",
         }
     }
@@ -408,7 +489,6 @@ impl Composer {
             .as_ref()
             .map(|target| Face::target(state, Some(target)));
         let person = change("person", "Assignee", person, "Nobody")
-            .max_w(px(200.))
             .on_click(cx.listener(|this, _, _, cx| this.pick_people(cx)));
         let priority = change(
             "priority",
@@ -432,14 +512,36 @@ impl Composer {
                         .children(face.map(|face| face.draw(session, SMALL))),
                 )
         };
+        let typed = matches!(self.purpose, Purpose::NewTask { .. })
+            && (self.work_type.is_some() || !self.work_types(state).is_empty());
         // One line. The name of a project is what gives way.
         Some(
             div()
                 .flex()
-                .gap(px(20.))
+                .gap(px(if typed { 12. } else { 20. }))
                 .child(named("Project", None, project))
-                .child(named("Assignee", face, person).flex_none())
-                .child(named("Priority", None, priority).flex_none()),
+                .child(
+                    named(
+                        "Assignee",
+                        face,
+                        person.max_w(px(if typed { 120. } else { 200. })),
+                    )
+                    .flex_none(),
+                )
+                .child(named("Priority", None, priority).flex_none())
+                .when(typed, |el| {
+                    el.child(
+                        change(
+                            "kind",
+                            "Work type",
+                            self.work_type.clone().map(Into::into),
+                            "Work type",
+                        )
+                        .max_w(px(120.))
+                        .flex_none()
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_work_type(cx))),
+                    )
+                }),
         )
     }
 

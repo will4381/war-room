@@ -53,9 +53,9 @@ production() {
   unset CLOUDFLARE_API_BASE_URL CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL ALCHEMY_DIR
   # Each deploy replaces all assets. Fetch the complete signed release, including on a fresh checkout.
   # A failed download or verification must stop deployment even if an old feed is still staged.
-  (unset CLOUDFLARE_API_TOKEN; scripts/github-release.sh pull ${WAR_RELEASE_TAG:+"$WAR_RELEASE_TAG"})
+  (unset CLOUDFLARE_API_TOKEN WAR_WEBHOOKS ALCHEMY_STATE_PASSPHRASE; scripts/github-release.sh pull ${WAR_RELEASE_TAG:+"$WAR_RELEASE_TAG"})
   unset GH_TOKEN GITHUB_TOKEN
-  (unset CLOUDFLARE_API_TOKEN; build; scripts/stage-releases.sh --check)
+  (unset CLOUDFLARE_API_TOKEN WAR_WEBHOOKS ALCHEMY_STATE_PASSPHRASE; build; scripts/stage-releases.sh --check)
   alchemy "$@" --stage prod
 }
 
@@ -64,13 +64,18 @@ shift || true
 [[ $command == plan || $command == deploy ]] ||
   unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL CLOUDFLARE_ACCOUNT_ID
 case $command in
-  tools) install_tools ;;
-  build) build ;;
+  tools) unset WAR_WEBHOOKS ALCHEMY_STATE_PASSPHRASE; install_tools ;;
+  build) unset WAR_WEBHOOKS ALCHEMY_STATE_PASSPHRASE; build ;;
   dev)
+    if [[ -n ${WAR_WEBHOOKS:-} && -z ${ALCHEMY_STATE_PASSPHRASE:-} ]]; then
+      die "WAR_WEBHOOKS requires ALCHEMY_STATE_PASSPHRASE for local state"
+    fi
     # Alchemy keeps running after a failed start, so catch a taken port here.
     ! nc -z 127.0.0.1 "${WAR_DEV_PORT:-18787}" 2>/dev/null || die "port ${WAR_DEV_PORT:-18787} is in use; set WAR_DEV_PORT"
     # Not `|| build`: that would switch off `set -e` inside it and run a stale build.
-    if [[ -z ${WAR_SKIP_BUILD:-} ]]; then build; fi
+    if [[ -z ${WAR_SKIP_BUILD:-} ]]; then
+      (unset WAR_WEBHOOKS ALCHEMY_STATE_PASSPHRASE; build)
+    fi
     state=${WAR_DEV_STATE:-target/worker-dev}
     mkdir -p "$state"
     ALCHEMY_DIR=$(cd "$state" && pwd)

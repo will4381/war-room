@@ -14,7 +14,21 @@ are in [deployment.md](deployment.md).
 | Durable Object migration | None to write. Alchemy 2 declares the class as a SQLite export, without a tag such as `v1` |
 | Variable | `WAR_WORKSPACE_CREATORS` |
 | Private release assets | `ASSETS`, with `runWorkerFirst: true` and no HTML handling |
-| Secrets, KV, D1, R2, queues, alarms | None |
+| Optional encrypted secret | `WAR_WEBHOOKS` contains the approved destinations for hosted operators |
+| Alarm | One per workspace when a lease, routing change or webhook is due |
+| KV, D1, R2 and external queues | None |
+
+### Execution
+
+Migration 0003 adds three replicated record tables and a private table for sealed responses.
+An assignment and its queued run commit together. Each host must reserve the run, then get
+a start acknowledgement. A heartbeat renews only the leases listed by that host. A late
+or repeated alarm uses fresh state and rechecks authorization. Delivery bookkeeping
+shares the run's transaction and leaves task completion to the ordinary work commands.
+
+A [hosted operator](v2-webhooks.md) receives only workspace, agent, run and delivery IDs.
+A local runtime uses the existing authenticated WebSocket. Workspaces without automation
+need no periodic poll. See [routing and runs](v2-ops.md) for stop, expiry and recovery rules.
 
 ### Private updates
 

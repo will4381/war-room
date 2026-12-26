@@ -7,6 +7,15 @@ use crate::types::*;
 /// Read access that the rules need. Implemented by the in-memory [`State`] and
 /// by the Worker over SQLite. Lists are bounded by `limits`.
 pub trait Store {
+    fn ops(&self) -> Result<crate::ops::Board>;
+    fn strategy(&self) -> Result<crate::strategy::Board>;
+    fn investigation_work(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<crate::strategy::InvestigationWork>>;
+    fn intel(&self) -> Result<crate::intel::Board>;
+    fn sealed(&self, group: &str) -> Result<Vec<Sealed>>;
+    fn tasks(&self) -> Result<Vec<Task>>;
     fn workspace(&self) -> Result<Option<Workspace>>;
     fn member(&self, id: &str) -> Result<Option<Member>>;
     fn members(&self) -> Result<Vec<Member>>;
@@ -43,6 +52,11 @@ pub trait Store {
 /// events delivered, the Worker may load only the rows a view needs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
+    pub ops: crate::ops::Board,
+    pub strategy: crate::strategy::Board,
+    pub intel: crate::intel::Board,
+    /// Used only by an in-memory authority. Always empty on network clients.
+    pub sealed: BTreeMap<(Id, Id), Sealed>,
     pub seq: i64,
     pub workspace: Option<Workspace>,
     pub members: BTreeMap<Id, Member>,
@@ -59,6 +73,10 @@ pub struct State {
     pub inbox_acks: BTreeMap<(Id, String), InboxAck>,
     /// Oldest first, at most `limits::ACTIVITY_WINDOW`.
     pub activity: VecDeque<Activity>,
+    /// Last to first sequence of each consecutive span of runtime heartbeats.
+    /// At most one span between visible entries. Only the ordered event stream
+    /// and complete timeline reads may establish these gaps.
+    pub runtime_spans: BTreeMap<i64, i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +129,23 @@ impl WorkspaceExport {
 }
 
 impl State {
+    /// Apply a decision as an in-memory authority (simulations and tests).
+    /// Replicas only consume public events through `apply`.
+    pub fn commit(&mut self, decision: &crate::Decision) -> Applied {
+        let applied = self.apply(&decision.event);
+        if applied == Applied::Applied {
+            for row in &decision.sealed {
+                let key = (row.group.clone(), row.author.clone());
+                if row.value.is_empty() {
+                    self.sealed.remove(&key);
+                } else {
+                    self.sealed.insert(key, row.clone());
+                }
+            }
+        }
+        applied
+    }
+
     /// Applies a committed event exactly once, in sequence order.
     pub fn apply(&mut self, event: &Event) -> Applied {
         let seq = event.seq();
@@ -140,12 +175,18 @@ impl State {
         for activity in page.activity {
             self.push_activity(activity);
         }
+        if page.last {
+            self.index_timeline();
+        }
         page.last
     }
 
     /// Upserts one record without touching `seq`.
     pub fn put(&mut self, change: Change) {
         match change {
+            Change::Ops(record) => self.ops.put(*record),
+            Change::Strategy(record) => self.strategy.put(*record),
+            Change::Intel(record) => self.intel.put(*record),
             Change::Workspace(r) => self.workspace = Some(r),
             Change::Member(r) => drop(self.members.insert(r.id.clone(), r)),
             Change::Identity(r) => drop(self.identities.insert(r.public.id.clone(), r)),
@@ -163,9 +204,33 @@ impl State {
         }
     }
 
+    /// Snapshots and contiguous Activity pages exclude RuntimeTick. Remember
+    /// exactly those skipped ranges, so a later missing event still makes the
+    /// recap partial. Never call this on a filtered task or project history.
+    pub fn index_timeline(&mut self) {
+        self.runtime_spans.clear();
+        let mut next = self.seq.saturating_add(1);
+        for a in self.activity.iter().rev() {
+            if a.seq < next - 1 {
+                self.runtime_spans.insert(next - 1, a.seq + 1);
+            }
+            next = a.seq;
+        }
+    }
+
     fn push_activity(&mut self, activity: Activity) {
-        if self.activity.len() == limits::ACTIVITY_WINDOW {
-            self.activity.pop_front();
+        if activity.kind == ActivityKind::RuntimeTick {
+            let first = self
+                .runtime_spans
+                .remove(&(activity.seq - 1))
+                .unwrap_or(activity.seq);
+            self.runtime_spans.insert(activity.seq, first);
+            return;
+        }
+        if self.activity.len() == limits::ACTIVITY_WINDOW
+            && let Some(removed) = self.activity.pop_front()
+        {
+            self.runtime_spans.remove(&(removed.seq - 1));
         }
         self.activity.push_back(activity);
     }
@@ -186,6 +251,36 @@ impl State {
 // ponytail: per-task and per-holder lookups scan the maps. Fine at the bounded
 // client sizes; the Worker uses SQL indexes.
 impl Store for State {
+    fn ops(&self) -> Result<crate::ops::Board> {
+        Ok(self.ops.clone())
+    }
+    fn investigation_work(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<crate::strategy::InvestigationWork>> {
+        Ok(self
+            .strategy
+            .plans
+            .get(task_id)
+            .and_then(|p| p.investigation.clone()))
+    }
+    fn strategy(&self) -> Result<crate::strategy::Board> {
+        Ok(self.strategy.clone())
+    }
+    fn intel(&self) -> Result<crate::intel::Board> {
+        Ok(self.intel.clone())
+    }
+    fn tasks(&self) -> Result<Vec<Task>> {
+        Ok(self.tasks.values().cloned().collect())
+    }
+    fn sealed(&self, group: &str) -> Result<Vec<Sealed>> {
+        Ok(self
+            .sealed
+            .values()
+            .filter(|s| s.group == group)
+            .cloned()
+            .collect())
+    }
     fn workspace(&self) -> Result<Option<Workspace>> {
         Ok(self.workspace.clone())
     }

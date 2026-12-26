@@ -217,6 +217,7 @@ fn snapshots_split_into_bounded_ordered_pages() {
 #[test]
 fn task_history_pages_cover_everything_once() {
     let detail = TaskDetail {
+        investigation: None,
         task: task(),
         submissions: vec![],
         reviews: vec![],

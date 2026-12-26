@@ -1,8 +1,13 @@
 # Live desktop tests
 
-The [desktop tests](../crates/desktop/src/session/live_test.rs) run both a collaboration session and a workspace
+The [desktop tests](../crates/desktop/src/session/live_test.rs) run a review, a shared objective with a sealed vote and a workspace
 switch against the Rust Worker in local `workerd`. The [acceptance suite](acceptance.md) also exercises the CLI,
 protocol and server directly.
+
+The map test opens two independent GPUI windows without a display. Will selects an objective and Alex
+sees the portrait appear, then disappear when Will leaves. This doesn't advance the event sequence.
+Alex's briefing shows a pending choice without Will's private reason. Both clients receive both votes
+after agreement, with no resnapshot.
 
 ## Running
 
@@ -56,12 +61,18 @@ After every step, both desktops must show, without asking for it:
 - the task status and whether the person can claim the task or its review (`Case::offer`)
 
 At the end, both activity lists tell the same story, the research is still byte for byte what was submitted, and each session
-has announced every event of the others once, in order and without a second snapshot.
+has replicated both inbox receipts silently and announced every visible change from others once, in order and without a second snapshot.
 
 Will then attaches a small Markdown file to the completed task. Alex opens the link to the file
 in the timeline, checks that the attachment is visible in the accessibility tree and downloads
 the same bytes through a separate session. This exercises the app’s link handler and file transfer
 without invoking the system file picker or macOS Launch Services.
+
+## Local run
+
+On December 26, 2026, all three tests passed against the compiled Worker under local Alchemy.
+Two independent desktop sessions shared objective selection, kept the first vote private and
+received the joint result. The review and workspace switching checks also passed.
 
 ## Safety
 

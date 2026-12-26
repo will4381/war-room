@@ -75,7 +75,7 @@ and claims nothing about it.
 
 ## Results
 
-The complete script passed on December 24, 2026 with the real CLI and the Rust Worker under
+The complete script passed on December 26, 2026 with the real CLI and the Rust Worker under
 Alchemy on macOS. The creator restriction held, and the replacement key retained its claim
 across a process restart. The old key stayed revoked. The same watcher received every event
 exactly once in order, and after lease expiry the server refused the previous holder's submission.

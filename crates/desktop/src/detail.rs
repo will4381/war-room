@@ -1,6 +1,7 @@
 //! One task or project in full, and the reading view for its texts.
 
 mod attachments;
+mod intelligence;
 
 use std::{
     cmp::Reverse,
@@ -54,6 +55,7 @@ pub enum Subject {
 enum Entry {
     Head,
     Brief,
+    PullRequest(war_core::intel::PrRef, Millis),
     /// The server has older entries than the state.
     Earlier,
     Submission(Id),
@@ -95,6 +97,7 @@ pub struct Detail {
     shown_at: Option<Instant>,
     reading: Option<Reading>,
     preview: Option<attachments::Preview>,
+    expanded_reports: HashSet<war_core::intel::PrRef>,
     live: HashSet<Id>,
 }
 
@@ -128,6 +131,7 @@ impl Detail {
             shown_at: None,
             reading: None,
             preview: None,
+            expanded_reports: HashSet::new(),
             live: HashSet::new(),
         }
     }
@@ -163,6 +167,7 @@ impl Detail {
         (self.subject, self.about, self.arriving) = (subject, about, true);
         (self.reading, self.older) = (None, None);
         self.preview = None;
+        self.expanded_reports.clear();
         self.entries.clear();
         self.readers.clear();
         self.live.clear();
@@ -326,6 +331,12 @@ impl Detail {
         if !task.body.trim().is_empty() {
             entries.push(Entry::Brief);
         }
+        entries.extend(
+            state
+                .intel
+                .pull_requests_for(&task.id)
+                .map(|report| Entry::PullRequest(report.pr.clone(), report.reported_at)),
+        );
         if self.older.is_some() {
             entries.push(Entry::Earlier);
         }
@@ -604,6 +615,10 @@ impl Detail {
                             .child(div().type_display().child(task.title.clone()))
                     }),
             },
+            Entry::PullRequest(pr, _) => state
+                .intel
+                .pull_request(pr)
+                .map(|report| self.report(index, report, &state, session, cx)),
             Entry::Brief => self
                 .task_id()
                 .map(str::to_owned)
@@ -767,7 +782,12 @@ impl Detail {
                 .on_click(cx.listener(move |this, _, _, cx| this.read(id.clone(), cx))),
             ),
         };
-        record().child(head).child(text)
+        record()
+            .child(head)
+            .child(text)
+            .when_some(state.intel.briefing(&submission.id), |el, b| {
+                el.child(intelligence::links(b, state).pl(px(INDENT)))
+            })
     }
 
     fn review(
@@ -1260,12 +1280,17 @@ impl Render for Detail {
         let content = if let Some(reading) = &self.reading {
             let (id, state) = (reading.id.clone(), self.session.read(cx).state());
             let blocks = reading.list.clone();
+            let briefing = state.intel.briefing(&id).cloned();
             match self.text(&id, &state) {
                 Some(reader) => list(blocks, move |ix, _, _| {
                     let last = ix + 1 == reader.len();
                     let block = column(margin).type_prose().child(reader.block(ix));
                     // A list lays out each item alone, so only something inside of it can be centered.
-                    let item = div().w_full().child(block);
+                    let item = div().w_full().child(block).when(last, |el| {
+                        el.when_some(briefing.as_ref(), |el, b| {
+                            el.child(column(margin).child(intelligence::links(b, &state)))
+                        })
+                    });
                     item.when(ix == 0, |el| el.pt(px(24.)))
                         .when(last, |el| el.pb(px(96.)))
                         .into_any_element()
