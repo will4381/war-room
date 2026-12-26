@@ -6296,7 +6296,7 @@ dependencies = [
 
 [[package]]
 name = "war-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "futures-util",
@@ -6349,7 +6349,7 @@ dependencies = [
 
 [[package]]
 name = "war-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "accesskit",
  "futures-channel",

@@ -1812,7 +1812,8 @@ impl Room {
     fn toast(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let session = self.session.read(cx);
         let notice = session.notice()?;
-        let page = self.composer.is_some();
+        let page = self.composer.is_some()
+            || matches!(&self.surface, Some(Surface::Map(map)) if map.read(cx).creating());
         let split = !page
             && !self.reader_notice(cx)
             && self.settings.is_none()
@@ -2098,6 +2099,7 @@ impl Render for Room {
         // Forms and settings can show secrets, such as invitations. The wave must not remember those.
         let private = palette.is_some()
             || self.composer.is_some()
+            || matches!(&self.surface, Some(Surface::Map(map)) if map.read(cx).creating())
             || self.settings.is_some()
             || matches!(self.surface, Some(Surface::Operators(_)));
         div()

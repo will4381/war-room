@@ -712,13 +712,8 @@ impl Operators {
         let running = local.runtimes.iter().any(on);
         let idle = local.busy.is_none();
         let available = local.machine.is_some() && session.me().is_human();
-        let help = match (&local.error, local.busy) {
-            (_, Some(what)) => what.to_owned(),
-            (Some(why), _) => why.clone(),
-            _ => String::new(),
-        };
         let heading = self
-            .heading("This Mac", help)
+            .heading("This Mac", local.busy.unwrap_or_default())
             .when(!local.runtimes.is_empty(), |el| {
                 el.child(
                     self.risky(
@@ -749,6 +744,9 @@ impl Operators {
             });
         div()
             .child(heading)
+            .when_some(local.error.as_ref().filter(|_| idle), |el, why| {
+                el.child(crate::settings::warning("runtime-error", why.clone()))
+            })
             .children(self.setup_rows(state, cx))
             .children(shown.iter().enumerate().map(|(index, runtime)| {
                 self.runtime(state, runtime, cx)
@@ -1128,10 +1126,10 @@ impl Operators {
                         .child(value("agent", setup.label.clone()).font_weight(FontWeight::MEDIUM)),
                 )
                 .child(
-                    line("Runner")
-                        .child(choices("runners").children(RUNNERS.map(|(adapter, name)| {
-                            tab(name, name, setup.adapter == adapter).on_click(cx.listener(
-                                move |this, _, _, cx| {
+                    line("Runner").child(choices("runners").children(RUNNERS.map(
+                        |(adapter, name)| {
+                            war_ui::text_tab(name, name, setup.adapter == adapter).on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     if let Some(setup) = &mut this.local.setup
                                         && setup.adapter != adapter
                                     {
@@ -1142,9 +1140,13 @@ impl Operators {
                                         setup.share_model = false;
                                     }
                                     cx.notify();
-                                },
-                            ))
-                        })))
+                                }),
+                            )
+                        },
+                    ))),
+                )
+                .child(
+                    line("Program")
                         .child(value("program", program).text_color(match setup.program {
                             Some(_) => color::MUTED,
                             None => color::ACTION,
@@ -1177,7 +1179,7 @@ impl Operators {
                 )
                 .child(line("Access").child(choices("access").children(ACCESS.map(
                     |(access, name)| {
-                        tab(name, name, setup.access == access).on_click(cx.listener(
+                        war_ui::text_tab(name, name, setup.access == access).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if let Some(setup) = &mut this.local.setup {
                                     setup.access = access;
@@ -1204,30 +1206,27 @@ impl Operators {
                 )
                 .child(line("Shown as").child(field().flex_1().child(setup.shown_as.clone())))
                 .child(line("Repositories").child(field().flex_1().child(setup.repos.clone())))
-                .child(
-                    line("Limits")
-                        .child(stepper(
-                            "at-once",
-                            "runs at once",
-                            (setup.at_once, &AT_ONCE),
-                            format!("{} at once", setup.at_once),
-                            |s, n| s.at_once = n,
-                        ))
-                        .child(stepper(
-                            "time",
-                            "time for each run",
-                            (setup.minutes, &MINUTES),
-                            format!("{} each", span(setup.minutes * MINUTE)),
-                            |s, n| s.minutes = n,
-                        ))
-                        .child(stepper(
-                            "hourly",
-                            "runs an hour",
-                            (setup.hourly, &HOURLY),
-                            format!("{} an hour", setup.hourly),
-                            |s, n| s.hourly = n,
-                        )),
-                )
+                .child(line("Runs at once").child(stepper(
+                    "at-once",
+                    "runs at once",
+                    (setup.at_once, &AT_ONCE),
+                    setup.at_once.to_string(),
+                    |s, n| s.at_once = n,
+                )))
+                .child(line("Time per run").child(stepper(
+                    "time",
+                    "time for each run",
+                    (setup.minutes, &MINUTES),
+                    span(setup.minutes * MINUTE),
+                    |s, n| s.minutes = n,
+                )))
+                .child(line("Runs per hour").child(stepper(
+                    "hourly",
+                    "runs an hour",
+                    (setup.hourly, &HOURLY),
+                    setup.hourly.to_string(),
+                    |s, n| s.hourly = n,
+                )))
                 .child(
                     setting_row()
                         .id("setup-consent")
@@ -1284,12 +1283,15 @@ impl Operators {
                     .id(SharedString::from(format!("key-{}", key.id)))
                     .child(Face::Agent(key.id.clone()).draw(session, MEDIUM).mr(px(4.)))
                     .child(value("name", label.clone()))
-                    .child(self.button(
-                        "set-up",
-                        format!("Set up {label}"),
-                        move |this, window, cx| this.set_up(to.clone(), None, window, cx),
-                        cx,
-                    ))
+                    .child(
+                        self.button(
+                            "set-up",
+                            "Set up",
+                            move |this, window, cx| this.set_up(to.clone(), None, window, cx),
+                            cx,
+                        )
+                        .aria_label(format!("Set up {label}")),
+                    )
             }))
     }
 }

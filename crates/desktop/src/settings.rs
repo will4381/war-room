@@ -3,6 +3,8 @@
 mod setup;
 use setup::Setup;
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
     FontWeight, Pixels, ScrollHandle, SharedString, Stateful, Task, Window, div, prelude::*, px,
@@ -83,7 +85,8 @@ struct Form {
 }
 
 pub struct Settings {
-    operators: Entity<crate::operators::Operators>,
+    operators: Option<Entity<crate::operators::Operators>>,
+    show_sound: bool,
     session: Entity<Session>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -101,18 +104,9 @@ impl Settings {
         cx.observe_in(&session, window, |_, _, _, cx| cx.notify())
             .detach();
         let scroll = ScrollHandle::new();
-        let operators = cx.new(|cx| crate::operators::Operators::new(session.clone(), window, cx));
-        operators.update(cx, |operators, cx| operators.settings(cx));
-        cx.subscribe(&operators, |this, _, event, cx| {
-            if let crate::operators::OperatorEvent::OpenTask(task) = event {
-                this.session.update(cx, |_, cx| {
-                    cx.emit(crate::session::SessionEvent::Show(task.clone()))
-                });
-            }
-        })
-        .detach();
         Self {
-            operators,
+            operators: None,
+            show_sound: false,
             session,
             focus: cx.focus_handle(),
             scroll,
@@ -131,6 +125,28 @@ impl Settings {
         self.setup = None;
         self.scroll.scroll_to_top_of_item(1 + section as usize);
         cx.notify();
+    }
+
+    // GPUI moves focus even to a control clipped by a scrolling div. Ask its
+    // row to reveal itself after Tab, without pulling the page back on a wheel scroll.
+    fn tab(&self, step: fn(&mut Window, &mut App), window: &mut Window, cx: &mut Context<Self>) {
+        step(window, cx);
+        if self.focus.contains_focused(window, cx) {
+            window.dispatch_action(Box::new(RevealRow(cx.entity())), cx);
+        }
+    }
+
+    fn reveal(&self, center: Pixels, cx: &mut Context<Self>) {
+        let viewport = self.scroll.bounds();
+        let top = viewport.top() + px(24.);
+        let mut bottom = viewport.bottom() - px(24.);
+        if self.session.read(cx).notice().is_some() {
+            bottom -= px(64.);
+        }
+        let distance = center.clamp(top, bottom.max(top)) - center;
+        if distance != px(0.) {
+            self.scroll_by(distance, cx);
+        }
     }
 
     fn scroll_by(&self, distance: Pixels, cx: &mut Context<Self>) {
@@ -216,7 +232,8 @@ impl Settings {
         cx.notify();
         // The field, heading and validation message belong together. In a long list
         // the form comes first, so the heading remains in view here too.
-        self.scroll.scroll_to_item(1 + kind.section() as usize);
+        self.scroll
+            .scroll_to_top_of_item(1 + kind.section() as usize);
     }
 
     fn on_input(
@@ -376,6 +393,8 @@ impl Settings {
 
     fn refuse(&mut self, why: SharedString, cx: &mut Context<Self>) {
         if let Some(form) = &mut self.form {
+            self.scroll
+                .scroll_to_top_of_item(1 + form.kind.section() as usize);
             (form.error, form.sending) = (Some(why), None);
         }
         cx.notify();
@@ -567,9 +586,9 @@ impl Settings {
         self.form.as_ref().is_some_and(|f| f.kind == kind)
     }
 
-    /// Place controls in the same space as the value. Errors and permission
-    /// information use the available space in this section's heading.
-    fn form(&self, kind: Kind, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    /// Place controls in the same space as the value. Keep help next to the
+    /// fields without taking any of the width of the actions.
+    fn form(&self, kind: Kind, cx: &Context<Self>) -> Option<Div> {
         let form = self.form.as_ref().filter(|form| form.kind == kind)?;
         let (title, label) = match kind {
             Kind::Name | Kind::WorkspaceName => (Some("Name"), "Save"),
@@ -579,52 +598,77 @@ impl Settings {
         };
         let sending = form.sending.is_some();
         let row = title.map_or_else(setting_row, line);
-        Some(
-            row.id("settings-form")
-                .layout_probe("settings-form")
-                .children(
-                    form.fields
-                        .iter()
-                        .map(|(_, input)| field().flex_1().child(input.clone())),
-                )
-                .when(kind == Kind::Invite, |el| {
-                    el.child(
-                        checkbox("admin", form.admin, "Admin")
-                            .tooltip(war_ui::tooltip("Admins can invite and remove people."))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(form) = &mut this.form {
-                                    form.admin = !form.admin;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(sending, |el| {
-                    el.child(orb("saving", Orb::Working, OrbSize::Inline))
-                })
-                .child(
-                    Button::new("cancel", "Cancel")
-                        .quiet()
-                        .text()
-                        .disabled(sending)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.form = None;
-                            window.focus(&this.focus, cx);
+        let controls = row
+            .id("settings-form")
+            .layout_probe("settings-form")
+            .children(
+                form.fields
+                    .iter()
+                    .map(|(_, input)| field().flex_1().child(input.clone())),
+            )
+            .when(kind == Kind::Invite, |el| {
+                el.child(
+                    checkbox("admin", form.admin, "Admin")
+                        .tooltip(war_ui::tooltip("Admins can invite and remove people."))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.admin = !form.admin;
+                            }
                             cx.notify();
                         })),
                 )
-                .child(
-                    Button::new("send", label)
-                        .text()
-                        .disabled(sending)
-                        .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
-                ),
-        )
+            })
+            .when(sending, |el| {
+                el.child(orb("saving", Orb::Working, OrbSize::Inline))
+            })
+            .child(
+                Button::new("cancel", "Cancel")
+                    .quiet()
+                    .text()
+                    .disabled(sending)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.form = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("send", label)
+                    .text()
+                    .disabled(sending)
+                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+            );
+        let help = Self::form_help(form);
+        Some(if kind == Kind::Recovery {
+            // Recovery sits below Name and Identity, away from the heading.
+            div().child(controls).child(div().pl(px(LABEL)).child(help))
+        } else {
+            div().child(help).child(controls)
+        })
     }
 
     fn editable(&self, kind: Kind, row: Div, cx: &Context<Self>) -> AnyElement {
         self.form(kind, cx)
             .map_or_else(|| row.into_any_element(), IntoElement::into_any_element)
+    }
+
+    fn form_help(form: &Form) -> AnyElement {
+        if let Some(why) = &form.error {
+            return warning("error", why.clone())
+                .layout_probe("settings-error")
+                .into_any_element();
+        }
+        let help = match form.kind {
+            Kind::Name => "Your name in this workspace",
+            Kind::WorkspaceName => "Changes the name for everyone",
+            Kind::Recovery => "Keep the file and password separate. You can’t reset this password.",
+            Kind::Invite => "Use the identity from Join. The invitation lasts seven days.",
+            Kind::Agent => "Can create, work, review and discuss until you revoke access.",
+        };
+        detail()
+            .text_color(color::MUTED)
+            .child(help)
+            .into_any_element()
     }
 
     /// The heading holds the shared actions once, outside the list.
@@ -638,7 +682,7 @@ impl Settings {
         let session = self.session.read(cx);
         let admin = is_admin(session, state);
         let form = self.form.as_ref().filter(|f| f.kind.section() == section);
-        let head = div()
+        let head = focus_row()
             .flex()
             .items_center()
             .gap(px(6.))
@@ -655,25 +699,8 @@ impl Settings {
                     .child(title),
             )
             .child(div().flex_1());
-        if let Some(form) = form {
-            if let Some(why) = &form.error {
-                return head.child(
-                    one_line("error", why.clone())
-                        .role(gpui::Role::Alert)
-                        .aria_label(why.clone())
-                        .text_color(color::ACTION),
-                );
-            }
-            let help = match form.kind {
-                Kind::Name => "Your name in this workspace",
-                Kind::WorkspaceName => "Changes the name for everyone",
-                Kind::Recovery => {
-                    "Store the file and password separately. The password can’t be reset."
-                }
-                Kind::Invite => "Use the identity from Join. The invitation lasts seven days.",
-                Kind::Agent => "Can create, work, review and discuss until you revoke access.",
-            };
-            return head.child(one_line("help", help).text_color(color::MUTED));
+        if form.is_some() {
+            return head;
         }
         match section {
             Section::Members if admin => head.child(self.open_button(Kind::Invite, "Invite", cx)),
@@ -760,7 +787,7 @@ impl Settings {
             )
             .child(
                 line("Identity")
-                    .child(value(me.identity_id.clone()))
+                    .child(identifier(&me.identity_id))
                     .children(
                         identity.map(|code| self.copy("copy-identity", "Copy identity", code, cx)),
                     ),
@@ -830,14 +857,20 @@ impl Settings {
                     member_id: member.id.clone(),
                     role: other,
                 };
-                el.child(Button::new("role", change).text().on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.collapse(window, cx);
-                        this.session.update(cx, |session, cx| {
-                            session.act(set_role.clone(), Some(Notice::info("Role changed.")), cx)
-                        });
-                    },
-                )))
+                el.when(self.asked.is_none(), |el| {
+                    el.child(Button::new("role", change).text().on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.collapse(window, cx);
+                            this.session.update(cx, |session, cx| {
+                                session.act(
+                                    set_role.clone(),
+                                    Some(Notice::info("Role changed.")),
+                                    cx,
+                                )
+                            });
+                        },
+                    )))
+                })
                 .when(!mine, |el| {
                     let remove = Command::RevokeMember {
                         member_id: member.id.clone(),
@@ -892,7 +925,6 @@ impl Settings {
                 self.agent(state, key, cx)
                     .when(index == 0, |row| row.layout_probe("first-agent-row"))
             }))
-            .child(self.operators.clone())
     }
 
     fn agent(&self, state: &State, key: &Identity, cx: &Context<Self>) -> Stateful<Div> {
@@ -947,10 +979,11 @@ impl Settings {
                     );
                 }
                 el.child(secondary(agent_access(key, expired), true).type_label())
-                    .when(mine && !expired, |el| {
+                    .when(mine && !expired && self.asked.is_none(), |el| {
                         let fingerprint = key.public.id.clone();
                         el.child(
-                            Button::new("reconnect", "Copy reconnect prompt")
+                            Button::new("reconnect", "Copy prompt")
+                                .aria_label("Copy reconnect prompt")
                                 .quiet()
                                 .text()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1033,18 +1066,6 @@ impl Settings {
             name: workspace.name.clone(),
         };
         let may = session.check(state, rename).is_ok();
-        let tls = session.tls().map(|tls| {
-            // First, because the end of the line can be cut.
-            let verified = if tls.certificate_verified {
-                "Certificate verified"
-            } else {
-                "Certificate not verified"
-            };
-            format!(
-                "{verified}, {}, {}, {}",
-                tls.protocol, tls.key_exchange, tls.cipher_suite
-            )
-        });
         let server = session.endpoint().map(|e| e.authority().to_owned());
         div()
             .child(
@@ -1058,23 +1079,75 @@ impl Settings {
                     cx,
                 ),
             )
-            .child(
-                line("ID")
-                    .child(value(workspace.id.clone()))
-                    .child(self.copy("copy-id", "Copy ID", workspace.id.clone(), cx)),
-            )
-            .child(line("Server").child(value(
-                server.unwrap_or_else(|| "None, this is a demo".into()),
+            .child(line("ID").child(identifier(&workspace.id)).child(self.copy(
+                "copy-id",
+                "Copy ID",
+                workspace.id.clone(),
+                cx,
             )))
-            .child(line("Connection").child(value(tls.unwrap_or_else(|| {
-                // Nothing is known about it before the first one.
-                let why = if session.is_online() {
-                    "Not encrypted"
-                } else {
-                    "Not connected"
-                };
-                why.into()
-            }))))
+            .when_some(server, |el, server| {
+                el.child(line("Server").child(value(server)))
+            })
+            .child(line("Connection").child(connection(session)))
+    }
+
+    // Only open the local service monitor when the owner asks for it. Keep the
+    // disclosure a direct child of the scroll view so it stays in reach even
+    // when a workspace has more agents than fit on one screen.
+    fn toggle_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(operators) = &self.operators {
+            // The panel owns the completion handler for an in-flight service change.
+            if operators.read(cx).configuring() {
+                return;
+            }
+            self.operators = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        let session = self.session.clone();
+        let operators = cx.new(|cx| crate::operators::Operators::new(session.clone(), window, cx));
+        operators.update(cx, |operators, cx| operators.settings(cx));
+        cx.observe(&operators, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&operators, |this, _, event, cx| {
+            if let crate::operators::OperatorEvent::OpenTask(task) = event {
+                this.session.update(cx, |_, cx| {
+                    cx.emit(crate::session::SessionEvent::Show(task.clone()))
+                });
+            }
+        })
+        .detach();
+        self.operators = Some(operators);
+        self.scroll.scroll_to_top_of_item(1 + Section::ALL.len());
+        cx.notify();
+    }
+
+    fn automation(&self, cx: &Context<Self>) -> Div {
+        let label = if self.operators.is_some() {
+            "Hide controls"
+        } else {
+            "Configure"
+        };
+        column(px(40.))
+            .child(
+                line("Automation")
+                    .layout_probe("settings-automation")
+                    .child(value("Background agents and routing"))
+                    .child(
+                        Button::new("automation", label)
+                            .quiet()
+                            .text()
+                            .disabled(
+                                self.operators
+                                    .as_ref()
+                                    .is_some_and(|o| o.read(cx).configuring()),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_automation(window, cx)
+                            })),
+                    ),
+            )
+            .children(self.operators.clone())
     }
 
     fn app(&self, cx: &Context<Self>) -> Div {
@@ -1095,12 +1168,33 @@ impl Settings {
                     })),
                 ),
             )
-            .child(crate::audio::controls(&session.prefs.audio, {
-                let session = self.session.clone();
-                move |settings, _, cx| {
-                    session.update(cx, |s, cx| s.edit_prefs(|p| p.audio = settings, cx));
-                }
-            }))
+            .child(crate::audio::controls(
+                &session.prefs.audio,
+                self.show_sound,
+                Button::new(
+                    "sound-options",
+                    if self.show_sound {
+                        "Hide options"
+                    } else {
+                        "Customize"
+                    },
+                )
+                .quiet()
+                .text()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_sound = !this.show_sound;
+                    if this.show_sound {
+                        this.scroll
+                            .scroll_to_top_of_item(1 + Section::Preferences as usize);
+                    }
+                    cx.notify();
+                })),
+                cx.listener(|this, settings: &crate::audio::AudioSettings, _, cx| {
+                    this.show_sound &= !settings.muted;
+                    this.session
+                        .update(cx, |s, cx| s.edit_prefs(|p| p.audio = settings.clone(), cx));
+                }),
+            ))
             .child(
                 line("Version")
                     .child(value(env!("CARGO_PKG_VERSION")).flex_none())
@@ -1134,13 +1228,33 @@ fn signer_may_invite(state: &State, invite: &Invite, now: Millis) -> bool {
 }
 
 /// The width of the left column.
-const LABEL: f32 = 160.;
+pub(crate) const LABEL: f32 = 160.;
 /// Puts the square of a checkbox in line with the text around it.
-const CHECKBOX_INSET: Pixels = px(-5.);
+pub(crate) const CHECKBOX_INSET: Pixels = px(-5.);
+
+#[derive(Debug, Clone, PartialEq, gpui::Action)]
+#[action(namespace = settings, no_json)]
+struct RevealRow(Entity<Settings>);
+
+/// A row can live inside a section or an expanded editor, several levels
+/// below the scroll handle. Use the actual on-screen position of its children.
+pub(crate) fn focus_row() -> Div {
+    let center = Rc::new(Cell::new(None));
+    let measured = center.clone();
+    div()
+        .on_children_prepainted(move |bounds, _, _| {
+            measured.set(bounds.first().map(|b| b.center().y));
+        })
+        .on_action(move |reveal: &RevealRow, _, cx| {
+            if let Some(y) = center.get() {
+                reveal.0.update(cx, |page, cx| page.reveal(y, cx));
+            }
+        })
+}
 
 /// Use the same hairline between settings and the entries below them.
-fn setting_row() -> Div {
-    div()
+pub(crate) fn setting_row() -> Div {
+    focus_row()
         .w_full()
         .min_w_0()
         .h(px(44.))
@@ -1152,7 +1266,7 @@ fn setting_row() -> Div {
         .border_color(color::FRAME)
 }
 /// One setting: its name, then its value and what can be done with it.
-fn line(label: impl IntoElement) -> Div {
+pub(crate) fn line(label: impl IntoElement) -> Div {
     setting_row().child(
         div()
             .w(px(LABEL - 6.))
@@ -1165,6 +1279,67 @@ fn line(label: impl IntoElement) -> Div {
 fn value(text: impl Into<SharedString>) -> Stateful<Div> {
     let text = text.into();
     one_line(text.clone(), text).flex_1()
+}
+
+fn detail() -> Div {
+    div().w_full().min_w_0().pb(px(10.)).type_label()
+}
+
+pub(crate) fn warning(id: &'static str, why: impl Into<SharedString>) -> Stateful<Div> {
+    let why = why.into();
+    detail()
+        .id(id)
+        .role(gpui::Role::Alert)
+        .aria_label(why.clone())
+        .text_color(color::ACTION)
+        .child(why)
+}
+
+/// Identify the key or workspace at a glance. Hover and assistive
+/// technology still expose the complete identifier, as do the copy actions.
+fn identifier(id: &str) -> Stateful<Div> {
+    if id.len() <= 22 || !id.is_ascii() {
+        return value(id.to_owned());
+    }
+    summary(
+        "identifier",
+        format!("{}…{}", &id[..8], &id[id.len() - 8..]),
+        id.to_owned(),
+    )
+}
+
+fn connection(session: &Session) -> Stateful<Div> {
+    #[cfg(feature = "demo")]
+    if session.demo().is_some() {
+        return value("Demo workspace");
+    }
+    // A disconnected client may still have a report for its last connection.
+    if !session.is_online() {
+        return value("Not connected");
+    }
+    let Some(tls) = session.tls() else {
+        return value("Not encrypted");
+    };
+    let verified = if tls.certificate_verified {
+        "Certificate verified"
+    } else {
+        "Certificate not verified"
+    };
+    let shown = format!("{verified} · {}", tls.protocol);
+    let full = format!("{shown} · {} · {}", tls.key_exchange, tls.cipher_suite);
+    summary("transport", shown, full)
+}
+
+fn summary(id: &'static str, shown: String, full: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Label)
+        .aria_value(full.clone())
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .child(shown)
+        .tooltip(war_ui::tooltip(full))
 }
 
 fn person(session: &Session, face: Face, name: &str) -> Div {
@@ -1220,7 +1395,7 @@ impl Focusable for Settings {
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::keys::{Down, End, Home, PageDown, PageUp, Up};
+        use crate::keys::{Down, End, Home, NextControl, PageDown, PageUp, PreviousControl, Up};
         let state = self.session.read(cx).state();
         let sections = Section::ALL.map(|(section, title)| {
             let rows = match section {
@@ -1242,6 +1417,12 @@ impl Render for Settings {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .on_action(cx.listener(|this, _: &NextControl, window, cx| {
+                this.tab(Window::focus_next, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PreviousControl, window, cx| {
+                this.tab(Window::focus_prev, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::keys::Back, window, cx| {
                 if this.managing.is_some() || this.setup.is_some() {
                     this.collapse(window, cx);
@@ -1250,6 +1431,12 @@ impl Render for Settings {
                         this.form = None;
                         this.collapse(window, cx);
                     }
+                } else if this.operators.is_some() {
+                    this.toggle_automation(window, cx);
+                } else if this.show_sound {
+                    this.show_sound = false;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
                 } else {
                     cx.propagate();
                 }
@@ -1279,6 +1466,7 @@ impl Render for Settings {
                 ),
             )
             .children(sections)
+            .child(self.automation(cx))
             .child(div().h(px(88.)))
     }
 }

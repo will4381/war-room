@@ -162,6 +162,10 @@ impl Desk {
     /// Walks to a button or a tab, and presses it with Return.
     fn press(&mut self, label: &str) {
         self.reach(label);
+        self.activate();
+    }
+
+    fn activate(&mut self) {
         self.keys("enter");
         // GPUI presses a button when the key goes up.
         self.hands.simulate_event(KeyUpEvent {
@@ -1348,17 +1352,32 @@ fn creation_text_sits_directly_on_the_page() {
         for (scene, key, title) in [
             (Scene::Projects, "shift-n", "Project name"),
             (Scene::Tasks, "n", "Task title"),
+            (Scene::Empty, "5", "Objective title"),
         ] {
             let mut desk = Desk::open(scene, (width, height));
             desk.keys(key);
+            let mut fields = vec![("compose-title", title), ("compose-body", "Description")];
+            if title == "Objective title" {
+                desk.press("Create objective");
+                assert!(!desk.has("Heading", "New objective"));
+                fields[1].1 = "Success criteria";
+                fields.insert(1, ("objective-outcome", "Outcome"));
+            }
             let page = desk.bounds("sheet");
-            for focus in [title, "Description"] {
+            let buttons = desk.bounds("compose-buttons");
+            assert_eq!(buttons.bottom(), px(height - 28.));
+            assert_eq!(buttons.left(), page.left());
+            for &(_, focus) in &fields {
                 assert_eq!(desk.focused(), focus);
-                let image = desk.picture();
+                let image = if focus == "Objective title" {
+                    desk.keep(&format!("new-objective-{width}"))
+                } else {
+                    desk.picture()
+                };
                 let scale = image.width() as f32 / width;
                 let pixel = |p: Pixels| (f32::from(p) * scale).round() as u32;
                 let canvas = image.get_pixel(pixel(page.left() - px(8.)), pixel(page.top()));
-                for name in ["compose-title", "compose-body"] {
+                for &(name, _) in &fields {
                     let bounds = desk.bounds(name);
                     assert_eq!(bounds.left(), page.left());
                     // The clear strip beside the text must stay flush with the canvas, even in focus.
@@ -1379,7 +1398,24 @@ fn creation_text_sits_directly_on_the_page() {
                     desk.write("First light");
                     desk.keys("enter");
                     desk.write("Test the camera at dawn.");
+                } else if focus == "Outcome" {
+                    desk.keys("tab");
+                    desk.write("Capture a clear image.");
                 }
+            }
+            if title == "Objective title" {
+                desk.keep(&format!("objective-draft-{width}"));
+                desk.keys("tab");
+                assert_eq!(desk.focused(), "Cancel");
+                desk.keys("escape");
+                assert!(desk.has("Button", "Create objective"));
+                desk.press("Create objective");
+                desk.send();
+                let state = desk.act(|s, _| s.state());
+                let objective = state.strategy.objectives.values().next().unwrap();
+                assert_eq!(objective.title, "First light");
+                assert_eq!(objective.outcome, "Test the camera at dawn.");
+                assert_eq!(objective.criteria.len(), 1);
             }
         }
     }
@@ -1458,6 +1494,82 @@ fn one_setting_row(bounds: Bounds<Pixels>) {
 }
 
 #[test]
+fn tab_keeps_settings_controls_in_view() {
+    let mut desk = Desk::open(Scene::Settings, SIZES[2]);
+    let visible = |desk: &mut Desk, selector| {
+        let row = desk.bounds(selector);
+        assert!(
+            row.top() >= crate::room::BAR && row.bottom() <= px(SIZES[2].1),
+            "{selector} has focus outside the visible page: {row:?}"
+        );
+    };
+    desk.reach("Configure");
+    visible(&mut desk, "settings-automation");
+    for _ in 0..32 {
+        desk.keys("shift-tab");
+        if desk.focused() == "Customize" {
+            break;
+        }
+    }
+    assert_eq!(desk.focused(), "Customize");
+    visible(&mut desk, "settings-sound");
+}
+
+#[test]
+fn settings_show_sound_and_automation_details_on_request() {
+    let mut desk = Desk::open(Scene::Settings, SIZES[0]);
+    assert!(desk.has("CheckBox", "Play sounds"));
+    assert!(desk.labels("RadioButton").is_empty());
+    assert!(!desk.has("Heading", "Your routing"));
+    desk.keep("settings-main-1180");
+    desk.resize(SIZES[2]);
+    desk.choose("cmd-k", "Preferences");
+    one_setting_row(desk.bounds("settings-sound"));
+    desk.press("Customize");
+    let volumes = desk.labels("RadioButton");
+    assert_eq!(volumes.len(), 8);
+    for channel in ["Interface", "Notifications"] {
+        for level in ["Off", "Low", "Medium", "High"] {
+            assert!(volumes.contains(&format!("{channel} sounds: {level}")));
+        }
+    }
+    desk.keep("settings-sound-760");
+    desk.press("Notifications sounds: Off");
+    assert!(!desk.has("CheckBox", "Questions"));
+    desk.press("Notifications sounds: Low");
+    assert!(desk.has("CheckBox", "Questions"));
+    desk.press("Questions");
+    assert!(desk.act(|s, _| {
+        s.prefs
+            .audio
+            .silenced
+            .contains(&crate::audio::Cue::Question)
+    }));
+    desk.press("Hide options");
+    assert!(desk.labels("RadioButton").is_empty());
+    desk.press("Play sounds");
+    assert!(!desk.has("Button", "Customize"));
+    desk.press("Play sounds");
+    assert!(desk.has("Button", "Customize"));
+    desk.choose("cmd-k", "Agents");
+    desk.press("Configure");
+    assert!(desk.has("Heading", "Your routing"));
+    let controls = desk.bounds("settings-automation");
+    assert!(controls.top() >= crate::room::BAR && controls.bottom() < px(SIZES[2].1));
+    desk.keep("settings-automation-760");
+    desk.press("Add rule");
+    desk.reach("atlas");
+    desk.keep("settings-rule-760");
+    desk.reach("Cancel");
+    assert!(desk.bounds("rule-actions").bottom() <= px(SIZES[2].1));
+    desk.keys("escape");
+    desk.press("Hide controls");
+    assert!(!desk.has("Heading", "Your routing"));
+    desk.keys("escape");
+    assert!(!desk.has("Heading", "Settings"));
+}
+
+#[test]
 fn settings_keep_management_in_the_same_row_and_hide_device_details() {
     let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
     desk.choose("cmd-k", "Members");
@@ -1489,14 +1601,14 @@ fn settings_keep_management_in_the_same_row_and_hide_device_details() {
     ] {
         assert!(!desk.says(label));
     }
-    let volumes = desk.labels("RadioButton");
-    assert_eq!(volumes.len(), 8);
-    for channel in ["Interface", "Notifications"] {
-        for level in ["Off", "Low", "Medium", "High"] {
-            assert!(volumes.contains(&format!("{channel} sounds: {level}")));
-        }
-    }
-    desk.press("Manage Alex");
+    assert!(desk.labels("RadioButton").is_empty());
+    assert!(!desk.has("Heading", "Your routing"));
+    desk.keep("settings-people-760");
+    // Tab may move the page to reach Alex. Activation itself must not move a row.
+    desk.reach("Manage Alex");
+    let row = desk.bounds("my-member-row");
+    let agent = desk.bounds("first-agent-row");
+    desk.activate();
     assert!(desk.has("Button", "Make member"));
     assert!(desk.has("Button", "Remove"));
     assert_eq!(row, desk.bounds("my-member-row"));
@@ -1522,6 +1634,41 @@ fn settings_keep_management_in_the_same_row_and_hide_device_details() {
 
 pub(super) struct LocalAgents(pub Vec<(String, war_core::PublicIdentity)>);
 impl gpui::Global for LocalAgents {}
+
+/// A profile name is untrusted text. It must never size the action itself.
+#[test]
+fn long_agent_names_leave_the_right_edge_clickable() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    let agent = PrivateIdentity::ephemeral(ActorKind::Agent).unwrap();
+    let label = format!("a-{}", "w".repeat(60));
+    let profiles = LocalAgents(vec![(label.clone(), agent.public().clone())]);
+    desk.app.update(|cx| cx.set_global(profiles));
+    desk.choose("cmd-k", "Add agent");
+    let click = |desk: &mut Desk, selector, inset: f32| {
+        let row = desk.bounds(selector);
+        one_setting_row(row);
+        assert!(row.top() >= crate::room::BAR && row.bottom() <= px(SIZES[2].1));
+        desk.hands.simulate_click(
+            gpui::point(row.right() - px(inset), row.center().y),
+            Modifiers::none(),
+        );
+        desk.hands.run_until_parked();
+    };
+    assert!(desk.has("Button", &format!("Add {label}")));
+    desk.keep("add-long-profile");
+    click(&mut desk, "local-profile", 22.);
+    assert!(desk.has("Button", &format!("Manage {label} (You)")));
+    click(&mut desk, "first-agent-row", 14.);
+    assert!(desk.has("Button", "Copy reconnect prompt"));
+    desk.keep("manage-long-agent");
+    click(&mut desk, "first-agent-row", 28.);
+    assert!(!desk.has("Button", "Revoke"));
+    assert!(desk.act(|s, _| {
+        s.state().identities[&agent.public().id]
+            .revoked_at
+            .is_none()
+    }));
+}
 
 #[test]
 fn add_local_agents_together_and_hide_keys_already_connected() {
@@ -1634,6 +1781,9 @@ fn copy_prompt_and_authorize_the_agents_public_identity() {
     desk.press("Manage Relay (You)");
     assert_eq!(desk.act(|s, _| s.state().seq), before + 1);
     desk.press("Revoke");
+    assert!(!desk.has("Button", "Copy reconnect prompt"));
+    assert!(!desk.has("Button", "Auto-wake…"));
+    desk.keep("confirm-revoke-760");
     desk.press("Revoke for good");
     desk.act(|session, _| {
         assert!(
@@ -1643,6 +1793,20 @@ fn copy_prompt_and_authorize_the_agents_public_identity() {
         );
     });
     assert!(!desk.says("Relay"));
+}
+
+#[test]
+fn invalid_settings_show_the_error_and_field_together_after_scrolling() {
+    let mut desk = Desk::open(Scene::Inbox, SIZES[2]);
+    desk.choose("cmd-k", "Invite someone");
+    desk.reach("Create invitation");
+    desk.keys("cmd-up");
+    assert!(desk.bounds("settings-form").top() > px(SIZES[2].1));
+    desk.activate();
+    let error = desk.bounds("settings-error");
+    let form = desk.bounds("settings-form");
+    assert!(error.top() >= crate::room::BAR && error.bottom() <= form.top());
+    assert!(form.bottom() <= px(SIZES[2].1));
 }
 
 /// The invitation is for one key. Everyone else reads who can make one.
@@ -1656,6 +1820,8 @@ fn an_admin_invites_and_a_member_learns_who_can() {
     assert!(desk.act(|session, _| session.has_unsent()));
     desk.keys("enter");
     assert_eq!(desk.labels("Alert").len(), 1);
+    assert!(desk.bounds("settings-error").bottom() <= desk.bounds("settings-form").top());
+    desk.keep("invite-error");
     assert_ne!(
         desk.labels("Alert"),
         [""],

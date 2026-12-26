@@ -556,7 +556,6 @@ impl Composer {
         let send = send.primary();
         let orb = sending.then(|| orb("composing", Orb::Composing, OrbSize::Inline));
         div()
-            .layout_probe("compose-buttons")
             .flex()
             .flex_none()
             .items_center()
@@ -565,50 +564,33 @@ impl Composer {
             .child(send.on_click(cx.listener(|this, _, _, cx| this.send(cx))))
             .children(orb)
     }
-
-    /// Moves the focus within the page. What lies behind it is still in the tab order.
-    fn cycle(&self, step: fn(&mut Window, &mut App), window: &mut Window, cx: &mut App) {
-        step(window, cx);
-        // This ends, because the order is a circle and the page always has a title in it.
-        while !self.focus.contains_focused(window, cx) {
-            step(window, cx);
-        }
-    }
 }
 
-impl Render for Composer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.session.read(cx).state();
-        let heading = self.purpose.heading();
-        let error = self.error.clone().map(|why| {
-            let error = div()
+/// Shared canvas for creating documents from the lists, the map or a discovery.
+/// The owning view keeps the draft and supplies the fields between title and body.
+pub(crate) struct Page<'a> {
+    pub heading: &'static str,
+    pub title: &'a Entity<Input>,
+    pub options: Option<Div>,
+    pub body: &'a Entity<Input>,
+    pub body_label: Option<&'static str>,
+    pub error: Option<SharedString>,
+    pub buttons: Div,
+}
+
+impl Page<'_> {
+    pub fn draw(self, session: &Session, focus: &FocusHandle, window: &Window) -> Stateful<Div> {
+        let error = self.error.map(|why| {
+            div()
                 .id("error")
                 .role(gpui::Role::Alert)
                 .aria_label(why.clone())
-                .flex_none();
-            error.text_color(color::ACTION).child(why)
+                .flex_none()
+                .text_color(color::ACTION)
+                .child(why)
         });
-        let options = self.options(&state, cx);
-        let buttons = self.buttons(cx);
-        let shell = div()
-            // A place to write, so a letter is never a command here, not even while a button has the focus.
-            .key_context("Compose Input")
-            .flex()
-            .flex_col()
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_file(paths, cx)))
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::FRAME))
-            // These two arrive here from the buttons. The inputs answer them on their own.
-            .on_action(cx.listener(|_, _: &input::Escape, _, cx| cx.emit(ComposeEvent::Close)))
-            .on_action(cx.listener(|this, _: &input::Submit, window, cx| {
-                // Without Command, Return presses the button.
-                if window.modifiers().platform {
-                    this.send(cx)
-                } else {
-                    cx.propagate()
-                }
-            }));
-
-        // The title and description share the document's left edge and canvas.
+        let title = self.title.clone();
+        let body = self.body.clone();
         let fields = div()
             .id("fields")
             .flex_1()
@@ -621,24 +603,29 @@ impl Render for Composer {
                     .layout_probe("compose-title")
                     .flex_none()
                     .type_display()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            if !window.default_prevented() {
-                                window.focus(&this.title.focus_handle(cx), cx);
-                                window.prevent_default();
-                            }
-                        }),
-                    )
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        if !window.default_prevented() {
+                            window.focus(&title.focus_handle(cx), cx);
+                            window.prevent_default();
+                        }
+                    })
                     .child(self.title.clone()),
             )
-            .children(options.map(|options| options.flex_none().mt(px(16.))))
+            .children(self.options.map(|options| options.flex_none().mt(px(16.))))
+            .children(self.body_label.map(|label| {
+                div()
+                    .flex_none()
+                    .mt(px(24.))
+                    .type_label()
+                    .text_color(color::MUTED)
+                    .child(label)
+            }))
             .child(
                 div()
                     .layout_probe("compose-body")
                     .flex_1()
                     .min_h(ROW * 2.)
-                    .mt(px(20.))
+                    .mt(px(if self.body_label.is_some() { 6. } else { 20. }))
                     .type_prose()
                     .child(self.body.clone()),
             );
@@ -646,7 +633,7 @@ impl Render for Composer {
             .id("sheet")
             .layout_probe("sheet")
             .role(gpui::Role::Dialog)
-            .aria_label(heading)
+            .aria_label(self.heading)
             .w_full()
             .flex_1()
             .min_h_0()
@@ -654,36 +641,44 @@ impl Render for Composer {
             .flex_col()
             .child(fields)
             .children(error.map(|error| error.mt(px(12.))))
-            .child(buttons.self_start().mt(px(20.)));
-        shell
-            .absolute()
-            .top(BAR)
-            .bottom_0()
-            .left_0()
-            .right_0()
-            .occlude()
+            .child(
+                self.buttons
+                    .layout_probe("compose-buttons")
+                    .self_start()
+                    .mt(px(20.)),
+            );
+
+        // The controls in the window header remain clickable, but Tab cycles
+        // within this page. Its title is always in the focus order.
+        let cycle = |step: fn(&mut Window, &mut App)| {
+            let focus = focus.clone();
+            move |window: &mut Window, cx: &mut App| {
+                step(window, cx);
+                while !focus.contains_focused(window, cx) {
+                    step(window, cx);
+                }
+            }
+        };
+        let next = cycle(Window::focus_next);
+        let previous = cycle(Window::focus_prev);
+        div()
+            .id("creation-page")
+            .key_context("Compose Input")
+            .track_focus(focus)
+            .flex()
+            .flex_col()
             .bg(color::BG)
-            .track_focus(&self.focus)
-            // The rest of the page belongs to the text, as on paper.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if !window.default_prevented() {
-                        window.focus(&this.body.focus_handle(cx), cx);
-                        window.prevent_default();
-                    }
-                }),
-            )
-            .on_action(cx.listener(|this, _: &NextControl, window, cx| {
-                this.cycle(Window::focus_next, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &PreviousControl, window, cx| {
-                this.cycle(Window::focus_prev, window, cx)
-            }))
-            // The filter lies behind the page.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&body.focus_handle(cx), cx);
+                    window.prevent_default();
+                }
+            })
+            .on_action(move |_: &NextControl, window, cx| next(window, cx))
+            .on_action(move |_: &PreviousControl, window, cx| previous(window, cx))
             .on_action(|_: &FocusFilter, _, _| {})
             .child(
-                column(margin(self.session.read(cx), window))
+                column(margin(session, window))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -692,7 +687,38 @@ impl Render for Composer {
                     .pb(PAGE_END)
                     .child(sheet),
             )
-            .into_any_element()
+    }
+}
+
+impl Render for Composer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.session.read(cx).state();
+        let page = Page {
+            heading: self.purpose.heading(),
+            title: &self.title,
+            options: self.options(&state, cx),
+            body: &self.body,
+            body_label: None,
+            error: self.error.clone(),
+            buttons: self.buttons(cx),
+        };
+        page.draw(self.session.read(cx), &self.focus, window)
+            .absolute()
+            .top(BAR)
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .occlude()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_file(paths, cx)))
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(color::FRAME))
+            .on_action(cx.listener(|_, _: &input::Escape, _, cx| cx.emit(ComposeEvent::Close)))
+            .on_action(cx.listener(|this, _: &input::Submit, window, cx| {
+                if window.modifiers().platform {
+                    this.send(cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
     }
 }
 

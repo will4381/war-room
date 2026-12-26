@@ -184,7 +184,7 @@ all four capabilities until revoked. Use `war agent revoke NAME` to remove an en
 **Add agent → Use public key** or `war agent delegate PUBLIC --name scout`.
 
 For another session with an approved agent, run `war agent prompt --for scout` from the owner's profile
-or choose **… → Copy reconnect prompt** on its row. This checks that the agent is still active. Paste
+or choose **… → Copy prompt** on its row. This checks that the agent is still active. Paste
 the result on the machine holding the original key. The prompt runs `agent resume` with the exact
 workspace ID, endpoint and public fingerprint. It looks for a matching local agent key, skips the default
 profile and only signs in with that key. An explicit `--profile` or `WAR_PROFILE` restricts the lookup.

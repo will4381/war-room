@@ -803,6 +803,34 @@ fn a_finding_becomes_work_only_when_a_person_says_so() {
 }
 
 #[test]
+fn a_finding_can_become_an_objective_on_the_same_writing_page() {
+    let mut desk = Desk::open(SIZES[2], story);
+    let found = by_title(&desk.server, FOUND);
+    desk.show(&found);
+    desk.press("Create objective");
+    let sheet = desk.bounds("sheet");
+    for field in ["compose-title", "objective-outcome", "compose-body"] {
+        let bounds = desk.bounds(field);
+        assert_eq!(bounds.left(), sheet.left());
+        assert_eq!(bounds.right(), sheet.right());
+    }
+    desk.keys("enter");
+    desk.write("The shutter works in the cold.");
+    desk.hands.update(|window, cx| window.focus_next(cx));
+    desk.write("Pass all ten cold starts");
+    desk.keep("finding-objective");
+    desk.send();
+    let board = desk.board();
+    let Some(Node::Objective(id)) = &board.discoveries[&found].became else {
+        panic!("the new objective is linked to the finding");
+    };
+    let objective = &board.objectives[id];
+    assert_eq!(objective.title, FOUND);
+    assert_eq!(objective.outcome, "The shutter works in the cold.");
+    assert_eq!(objective.criteria.len(), 1);
+}
+
+#[test]
 fn a_named_person_votes_and_sealed_answers_stay_sealed() {
     let mut desk = Desk::open(SIZES[1], story);
     let sealed = by_title(&desk.server, SEALED);
@@ -910,6 +938,7 @@ fn the_first_objective_is_written_and_shown() {
     desk.hands.update(|window, cx| window.focus_next(cx));
     desk.write("A hundred");
     desk.press("After O1");
+    desk.keep("related-objective");
     desk.press("Create objective");
     let next = by_title(&desk.server, "Ship it again");
     let next = &desk.board().objectives[&next];

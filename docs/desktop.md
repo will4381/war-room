@@ -78,8 +78,8 @@ reports from the team and can go out of date.
 - Activity without any task or project is one centered column of at most 850 pt. Its rows lead nowhere, so they do not
   react to the pointer.
 - An empty view says what belongs there, and has the button that creates it.
-- **+** opens a new task or project page with the title field focused. Escape or a click on a view
-  closes the page and keeps the draft in memory for that workspace.
+- **+** on Tasks, Projects or Map opens a document with the title field focused.
+  Escape closes the page and keeps the draft in memory for that workspace.
 
 ### Reading and claims
 
@@ -126,12 +126,16 @@ only on request. **Save…** checks file integrity and needs an unused path. Not
 | Copy setup instructions, add an agent or revoke access | Settings, **Agents** |
 | Rename yourself, copy your identity, save a recovery file | Settings, **Account** |
 | Rename the workspace, see its server and connection | Settings, **Workspace** |
-| Check for updates or change the menu bar item | Settings, **Preferences** |
+| Check for updates, adjust sounds or change the menu bar item | Settings, **Preferences** |
+| Configure local agents and routing | Settings, **Agents → Automation → Configure** |
 
-Settings is one scrolling page. Use ⌘K to jump to a section by name. The arrow keys,
-Page Up, Page Down, Home and End scroll the page. Each member, agent and pending invitation has one
-row. **…** reveals its actions in place, including the permissions and expiry for an agent.
-Escape closes these actions or a form, then returns to the workspace.
+Settings is one scrolling page. Use ⌘K to jump to a section by name. Tab and Shift-Tab
+bring the focused control into view. The arrow keys, Page Up, Page Down, Home and End
+scroll the page. Each member, agent and pending invitation has one row. **…** reveals
+its actions in place, including the permissions and expiry for an agent.
+Escape closes the open controls or form, then returns to the workspace.
+Hover over an identity, workspace ID or connection summary to see all the details.
+Copying an identity or workspace ID always puts the full value on the clipboard.
 War Room follows macOS Reduce Motion. Manage individual device keys with the [CLI](cli.md).
 
 To reuse keys on this Mac, choose **Agents → Add agent**, then a local agent or **Add all**.
@@ -141,11 +145,13 @@ The list skips human keys, registered keys and agents whose name is already in u
 For a remote agent, choose **Copy agent prompt** in **Agents**, the File menu or ⌘K.
 Choose **Copy one-time prompt** to approve access and copy the private prompt. Paste it into the agent’s
 private chat within ten minutes. A second key cannot redeem it. To reconnect a previously approved
-agent, use **… → Copy reconnect prompt** on its row.
+agent, use **… → Copy prompt** on its row.
 
-Agent access and automatic execution are separate. The owner explicitly enables **Automatic runs**,
-chooses which categories and projects the agent can take and sets its limits. In **This Mac**, choose
-**Set up an agent** to configure the runner, folder and permissions, then confirm **Turn on**.
+Agent access and automatic execution are separate. In **⌘K → Agent activity**, expand your
+agent to enable **Automatic runs**, choose categories and projects, and set limits.
+For local setup and routing, go to **Settings → Agents** and choose **Configure** beside
+**Automation**. Under **This Mac**, choose **Set up an agent** to configure the runner,
+folder and permissions, then confirm **Turn on**.
 The optional model name is local unless you select **Show in workspace**. Editing the name
 or switching runners clears that choice. Previously shared names may remain in history.
 The [runtime](v2-runtime.md) uses the CLI bundled beside the app and can run after the window closes.
@@ -170,6 +176,10 @@ cannot be copied.
   criterion needs evidence before someone can complete the objective. Switch to the list for a
   longer plan. A portrait shows who else is looking at the objective or working on a linked task.
   Leaving the map or putting the window in the background clears the viewing signal.
+- Choose **+** on the map or **Create objective** on a finding to write an objective.
+  Press Return after the title, describe the outcome, then Tab to the success criteria.
+  Enter one result per line. ⌘Return creates the objective. Escape keeps the text as
+  a draft in this session.
 - **Findings** and **Decisions** are tabs on the map. Inspect the sources, turn a finding into a task
   or vote on the next step. Private votes and findings stay hidden until everyone responds.
   In an investigation, use **Assign agent…** then **Queue task** beside a participant.
@@ -178,8 +188,9 @@ cannot be copied.
   **Assign to agent…** on an open task previews eligible agents. Confirm to assign the work.
   **Pause** stops new starts and asks connected computers to stop active processes.
   Verify what actually stopped before retrying.
-- **Settings** has separate levels for interface and notification sounds, a mute control and
-  choices for each event. Replayed history stays silent. Background sound is off by default.
+- In **Settings → Preferences**, turn **Play sounds** on or off. Choose **Customize**
+  to adjust interface and notification volume, pick events or play sounds in the background.
+  Replayed history stays silent. Background sound is off by default.
 
 ## Keys
 
@@ -204,7 +215,7 @@ cannot be copied.
 | ⌘, | Settings |
 | ⌘R | Reconnect |
 | ⌥⌘← ⌥⌘→ | Width of the list |
-| ⌘↩ in a creation form | Create the task or project |
+| ⌘↩ in a creation form | Create the task, project or objective |
 | C, ⇧C | Claim work or a review, release your claim |
 | Tab, ⇧Tab | Next control, previous control |
 

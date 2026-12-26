@@ -160,12 +160,14 @@ Pass `.tooltip(tooltip("Label"))` to any `Stateful` element.
 
 The window's top navigation uses `text_tab`. The selected view sits on `TEXT` at 14%, while the others stay
 transparent until hover or focus. The workspace name follows the same rule. Search has a subtle fill.
-The title and description on New project and New task sit directly on the document canvas, aligned
-with the left edge of the column. Other fields and filled secondary buttons use the same opaque
+New project, New task and New objective share a document page. The title, description, outcome
+and criteria sit directly on the canvas, aligned with the left edge of the column. The footer
+stays in place while the text scrolls. Other fields and filled secondary buttons use the same opaque
 `CONTROL` fill. Fields stay borderless during focus. The caret shows where typing will go.
 In Settings, use `Button::text()`
 for inline actions and `IconButton::plain()` for the **…** that opens them. Each item, including
-an active form, uses one 44 pt row. Draw a thin divider between rows. Desktop motion follows macOS.
+an active form, uses one 44 pt row. Keep actions on the right and let help and errors wrap outside
+the row. Draw a thin divider between rows. Desktop motion follows macOS.
 
 Read, Copy and the document menu stay filled. The menu opens below **…** at the right edge of the
 document header. `primary` is the light action. Other filled buttons use `TEXT` by default, `MUTED`

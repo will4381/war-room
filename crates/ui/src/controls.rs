@@ -31,6 +31,7 @@ enum Look {
 pub struct Button {
     id: ElementId,
     label: SharedString,
+    aria_label: Option<SharedString>,
     look: Look,
     plain: bool,
     key: Option<SharedString>,
@@ -43,12 +44,19 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            aria_label: None,
             look: Look::Default,
             plain: false,
             key: None,
             disabled: false,
             on_click: None,
         }
+    }
+
+    /// Name the subject for screen readers when it already appears beside the button.
+    pub fn aria_label(mut self, name: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(name.into());
+        self
     }
 
     /// The one main action of a view.
@@ -146,7 +154,7 @@ impl RenderOnce for Button {
         let live = !self.disabled;
         focusable(self.id, live)
             .role(Role::Button)
-            .aria_label(self.label.clone())
+            .aria_label(self.aria_label.unwrap_or_else(|| self.label.clone()))
             .h(px(28.))
             .px(px(10.))
             .gap(px(6.))
@@ -308,7 +316,7 @@ pub fn checkbox(
         .px(px(4.))
         .gap(px(8.))
         .child(square)
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 /// One tab, on the fill of a quiet button, and a brighter one when selected. The weight stays the same, so that

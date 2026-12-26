@@ -796,11 +796,7 @@ impl Strategy {
     }
 
     fn is_panel_open(&self) -> bool {
-        let creates = self
-            .form
-            .as_ref()
-            .is_some_and(|f| f.kind == FormKind::NewObjective);
-        self.about().is_some() || creates
+        self.about().is_some()
     }
 
     /// Moves the graph only as far as the selected node needs.
@@ -1625,13 +1621,12 @@ fn task_order(status: Option<TaskStatus>, ready: bool) -> u8 {
 
 impl Render for Strategy {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(page) = self.creation_page(window, cx) {
+            return page;
+        }
         let state = self.session.read(cx).state();
-        let creates = self
-            .form
-            .as_ref()
-            .is_some_and(|f| f.kind == FormKind::NewObjective);
         let empty = match self.tab {
-            Tab::Objectives => state.strategy.objectives.is_empty() && !creates,
+            Tab::Objectives => state.strategy.objectives.is_empty(),
             Tab::Intelligence | Tab::Decisions => self.rows.is_empty(),
         };
         let body = if empty {

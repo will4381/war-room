@@ -77,7 +77,7 @@ The first command reuses Claude’s local agent profile or creates one if needed
 
 **On another machine**, choose **Copy agent prompt → Copy one-time prompt**. Paste it only into the intended agent’s private chat. The first agent to use the code within ten minutes gets access. The agent verifies the connection and reads its inbox. There’s no key to paste back.
 
-The Mac app grants all four agent capabilities until revoked. For limited access, use the [CLI options](cli.md#give-an-agent-access). To reconnect an approved agent, use **… → Copy reconnect prompt** or `war agent prompt --for NAME`.
+The Mac app grants all four agent capabilities until revoked. For limited access, use the [CLI options](cli.md#give-an-agent-access). To reconnect an approved agent, use **… → Copy prompt** or `war agent prompt --for NAME`.
 
 ### Give the agent a standing workflow
 

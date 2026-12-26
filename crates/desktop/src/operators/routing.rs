@@ -245,7 +245,7 @@ impl Operators {
         let policy = state.ops.policies.get(me);
         let budget = state.ops.budget(me);
         let used = state.ops.usage_today(me, session.now());
-        let help = "Work assigned to you, passed to your agents.";
+        let help = "Who handles work assigned to you";
         let heading = self
             .heading("Your routing", help)
             .when(self.rule.is_none(), |el| {
@@ -285,13 +285,13 @@ impl Operators {
                 }
             }))
             .child(
-                line("Daily limits")
+                line("Agents at once")
                     .layout_probe("budget-row")
                     .child(self.stepper(
                         "budget-concurrent",
                         "agents at once",
                         (budget.max_concurrent.into(), &CONCURRENT),
-                        format!("{} at once", budget.max_concurrent),
+                        budget.max_concurrent.to_string(),
                         move |this, n, cx| {
                             let max_concurrent = n as u32;
                             this.policy(
@@ -304,44 +304,44 @@ impl Operators {
                             );
                         },
                         cx,
-                    ))
-                    .child(self.stepper(
-                        "budget-runs",
-                        "runs a day",
-                        (budget.daily_runs.into(), &DAILY_RUNS),
-                        format!("{} a day", budget.daily_runs),
-                        move |this, n, cx| {
-                            let daily_runs = n as u32;
-                            this.policy(
-                                None,
-                                Some(Budget {
-                                    daily_runs,
-                                    ..b.clone()
-                                }),
-                                cx,
-                            );
-                        },
-                        cx,
-                    ))
-                    .child(self.stepper(
-                        "budget-time",
-                        "hours a day",
-                        hours,
-                        format!("{} a day", span(budget.daily_ms)),
-                        move |this, n, cx| {
-                            let daily_ms = n * 60 * MINUTE;
-                            this.policy(
-                                None,
-                                Some(Budget {
-                                    daily_ms,
-                                    ..c.clone()
-                                }),
-                                cx,
-                            );
-                        },
-                        cx,
                     )),
             )
+            .child(line("Runs per day").child(self.stepper(
+                "budget-runs",
+                "runs a day",
+                (budget.daily_runs.into(), &DAILY_RUNS),
+                budget.daily_runs.to_string(),
+                move |this, n, cx| {
+                    let daily_runs = n as u32;
+                    this.policy(
+                        None,
+                        Some(Budget {
+                            daily_runs,
+                            ..b.clone()
+                        }),
+                        cx,
+                    );
+                },
+                cx,
+            )))
+            .child(line("Time per day").child(self.stepper(
+                "budget-time",
+                "hours a day",
+                hours,
+                span(budget.daily_ms),
+                move |this, n, cx| {
+                    let daily_ms = n * 60 * MINUTE;
+                    this.policy(
+                        None,
+                        Some(Budget {
+                            daily_ms,
+                            ..c.clone()
+                        }),
+                        cx,
+                    );
+                },
+                cx,
+            )))
             .child(line("Used today").child(value(
                 "used",
                 format!(
@@ -458,7 +458,7 @@ impl Operators {
             .child(
                 line_as("rule-title", title.into()).child(tabs("kinds").children(kinds.map(
                     |(kind, name)| {
-                        tab(name, name, edit.kind == kind).on_click(cx.listener(
+                        war_ui::text_tab(name, name, edit.kind == kind).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if let Some(rule) = &mut this.rule {
                                     rule.kind = kind;
@@ -480,14 +480,14 @@ impl Operators {
                 ];
                 el.child(line("Applies to").child(tabs("applies").children(kinds.map(
                     |(category, name)| {
-                        tab(name, name, edit.category == category).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        war_ui::text_tab(name, name, edit.category == category).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 if let Some(rule) = &mut this.rule {
                                     rule.category = category;
                                 }
                                 cx.notify();
-                            },
-                        ))
+                            }),
+                        )
                     },
                 ))))
                 .children(
@@ -495,17 +495,22 @@ impl Operators {
                         line("Work type").child(field().flex_1().child(input.clone()))
                     }),
                 )
-                .child(
-                    self.projects(
-                        state,
-                        |id| edit.project.as_ref() == Some(id),
-                        change(|rule, id| {
-                            let chosen = rule.project.as_ref() == Some(id);
-                            rule.project = (!chosen).then(|| id.clone());
-                        }),
-                        cx,
-                    )
-                    .pl(px(LABEL)),
+                .when(
+                    state.projects.values().any(|p| p.archived_at.is_none()),
+                    |el| {
+                        el.child(options(
+                            "Project",
+                            self.projects(
+                                state,
+                                |id| edit.project.as_ref() == Some(id),
+                                change(|rule, id| {
+                                    let chosen = rule.project.as_ref() == Some(id);
+                                    rule.project = (!chosen).then(|| id.clone());
+                                }),
+                                cx,
+                            ),
+                        ))
+                    },
                 )
             })
             .when(named, |el| {
@@ -546,13 +551,11 @@ impl Operators {
         click: impl Fn(&mut Self, Id, &mut Context<Self>) + Clone + 'static,
         cx: &Context<Self>,
     ) -> Div {
-        div()
+        let choices = div()
             .w_full()
             .flex()
             .flex_wrap()
             .gap(px(4.))
-            .pl(px(LABEL))
-            .pb(px(8.))
             .children(agents.iter().map(|key| {
                 let id = key.public.id.clone();
                 let at = chosen.iter().position(|o| *o == id);
@@ -564,13 +567,17 @@ impl Operators {
                 checkbox(
                     SharedString::from(format!("agent-{id}")),
                     at.is_some(),
-                    label,
+                    label.clone(),
                 )
+                .max_w_full()
+                .tooltip(war_ui::tooltip(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     click(this, id.clone(), cx);
                     cx.notify();
                 }))
-            }))
+                .map(|button| focus_row().max_w_full().child(button))
+            }));
+        options("Agents", choices)
     }
 
     // ------------------------------------------------------------ pools
@@ -716,4 +723,14 @@ impl Operators {
             )
             .child(self.choose_agents(&agents, &edit.operators, false, click, cx))
     }
+}
+
+/// A variable number of checkboxes may wrap. Keep the label and actions in
+/// their usual columns, with each checkbox reachable on the main scroll view.
+fn options(label: &'static str, choices: impl IntoElement) -> Div {
+    crate::settings::line(label)
+        .h_auto()
+        .min_h(px(44.))
+        .py(px(7.))
+        .child(div().min_w_0().flex_1().child(choices))
 }

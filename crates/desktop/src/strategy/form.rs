@@ -80,6 +80,14 @@ fn spec(label: &'static str, placeholder: &'static str, rows: usize) -> Spec {
 }
 
 impl Kind {
+    fn page_title(self) -> Option<&'static str> {
+        match self {
+            Self::NewObjective | Self::ToObjective => Some("New objective"),
+            Self::Task | Self::ToTask => Some("New task"),
+            _ => None,
+        }
+    }
+
     fn specs(self, about: Option<&About>, state: &State) -> Vec<Spec> {
         let discovery = match about {
             Some(About::Discovery(id)) => state.strategy.discoveries.get(id),
@@ -95,9 +103,12 @@ impl Kind {
         let title = next.or(discovery.map(|d| &d.title));
         match self {
             Self::NewObjective | Self::ToObjective => vec![
-                with(discovery.map(|d| &d.title), spec("Title", "Title", 1)),
-                spec("Outcome", "What is true when it is reached?", 3),
-                spec("Criteria", "How can others check that? One per line", 3),
+                with(
+                    discovery.map(|d| &d.title),
+                    spec("Objective title", "New objective", 1),
+                ),
+                spec("Outcome", "What do you want to achieve?", 3),
+                spec("Success criteria", "Add one measurable result per line", 3),
             ],
             Self::Evidence(_) => vec![
                 spec("Evidence", "What shows that it is met?", 2),
@@ -105,11 +116,11 @@ impl Kind {
             ],
             Self::Blocker => vec![spec("Blocker", "What holds it up?", 2)],
             Self::Task => vec![
-                spec("Task title", "Task title", 1),
+                spec("Task title", "New task", 1),
                 spec("Description", "Describe the work (optional)", 2),
             ],
             Self::ToTask => vec![
-                with(title, spec("Task title", "Task title", 1)),
+                with(title, spec("Task title", "New task", 1)),
                 with(
                     discovery.map(|d| &d.detail),
                     spec("Description", "Describe the work (optional)", 3),
@@ -220,16 +231,20 @@ impl Strategy {
         let draft = session.draft(&drafts[0]).cloned();
         let choice = session.draft(&drafts[1]).and_then(|c| c.parse().ok());
         let mut texts = draft.as_deref().map(|d| d.split(BETWEEN));
-        let fields: Vec<_> = kind
-            .specs(about.as_ref(), &state)
+        let specs = kind.specs(about.as_ref(), &state);
+        let last = specs.len() - 1;
+        let fields: Vec<_> = specs
             .into_iter()
-            .map(|spec| {
+            .enumerate()
+            .map(|(index, spec)| {
                 let written = texts.as_mut().and_then(Iterator::next);
                 let text = written.map_or(spec.text, Into::into);
                 let input = cx.new(|cx| {
                     let input = Input::new(spec.placeholder, window, cx).label(spec.label);
                     match spec.rows {
                         1 => input,
+                        _ if kind.page_title().is_some() && index == last => input.fill_height(),
+                        _ if kind.page_title().is_some() => input.multiline(1..=3),
                         rows => input.multiline(rows..=8),
                     }
                 });
@@ -491,7 +506,7 @@ impl Strategy {
                         } else if shown && let Some(form) = &mut this.form {
                             form.sending = false;
                         }
-                        this.committed(kind, &event, shown, cx);
+                        this.committed(kind, &event, shown && !changed, cx);
                     }
                     Some(Err(error)) => {
                         let why = this.session.read(cx).explain(&error);
@@ -547,7 +562,177 @@ impl Strategy {
         self.form.as_ref().is_some_and(|f| f.kind == kind)
     }
 
-    /// The open form, if it is of this kind. `hint` says what sending it does, where that is not obvious.
+    /// The map and its inspector are replaced while creating a document. Keep
+    /// the relation to the selected record visible without squeezing the editor.
+    pub(crate) fn creating(&self) -> bool {
+        self.form
+            .as_ref()
+            .is_some_and(|f| f.kind.page_title().is_some())
+    }
+
+    pub(super) fn creation_page(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let form = self.form.as_ref()?;
+        let heading = form.kind.page_title()?;
+        let session = self.session.read(cx);
+        let state = session.state();
+        let objective = match &form.about {
+            Some(About::Objective(id)) => state.strategy.objectives.get(id),
+            _ => None,
+        };
+        let source = match &form.about {
+            Some(About::Discovery(id)) => state.strategy.discoveries.get(id),
+            _ => None,
+        };
+        let relation = match form.kind {
+            Kind::NewObjective => {
+                if let Some(o) = objective.filter(|o| !o.status.is_closed()) {
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(self.choices(
+                                form,
+                                vec![
+                                    "On its own".into(),
+                                    format!("Part of O{}", o.number).into(),
+                                    format!("After O{}", o.number).into(),
+                                ],
+                                cx,
+                            ))
+                            .child(one_line("objective", o.title.clone()).flex_1()),
+                    )
+                } else {
+                    self.project
+                        .as_ref()
+                        .and_then(|id| state.projects.get(id))
+                        .map(|project| {
+                            div().child(one_line("project", format!("Project · {}", project.name)))
+                        })
+                }
+            }
+            Kind::Task => objective
+                .map(|o| div().child(one_line("objective", format!("Objective · {}", o.title)))),
+            Kind::ToTask | Kind::ToObjective => source.map(|d| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .id("discovery")
+                            .role(gpui::Role::Label)
+                            .aria_value(format!("From finding F{} · {}", d.number, d.title))
+                            .flex_1()
+                            .child(format!("From finding F{}", d.number))
+                            .tooltip(war_ui::tooltip(d.title.clone())),
+                    )
+                    .when(form.kind == Kind::ToTask, |el| el.child("Unassigned"))
+            }),
+            _ => unreachable!(),
+        };
+        let relation = relation.map(|el| el.text_color(color::MUTED).min_w_0());
+        let (options, body, body_label) = match form.fields.as_slice() {
+            [_, (_, outcome), (_, criteria)] => {
+                let options = div().children(relation.map(|row| row.mb(px(16.)))).child(
+                    div()
+                        .layout_probe("objective-outcome")
+                        .type_prose()
+                        .child(outcome.clone()),
+                );
+                (Some(options), criteria, Some("Success criteria"))
+            }
+            [_, (_, description)] => (relation, description, None),
+            _ => unreachable!(),
+        };
+        let page = crate::compose::Page {
+            heading,
+            title: &form.fields[0].1,
+            options,
+            body,
+            body_label,
+            error: form.error.clone(),
+            buttons: self.form_buttons(form, cx),
+        };
+        Some(
+            page.draw(session, &self.focus, window)
+                .size_full()
+                .on_action(cx.listener(|this, _: &crate::input::Escape, window, cx| {
+                    this.back(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::input::Submit, window, cx| {
+                    if window.modifiers().platform {
+                        this.send(cx)
+                    } else {
+                        cx.propagate()
+                    }
+                })),
+        )
+    }
+
+    fn choices(
+        &self,
+        form: &Form,
+        choices: Vec<SharedString>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("choices")
+            .role(gpui::Role::TabList)
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                text_tab(("choice", index), choice, form.choice == index).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(form) = &mut this.form {
+                            form.choice = index;
+                        }
+                        this.keep(cx);
+                        cx.notify();
+                    },
+                ))
+            }))
+    }
+
+    fn form_buttons(&self, form: &Form, cx: &Context<Self>) -> Div {
+        let unsure = self.session.read(cx).unsure(&form.drafts).is_some();
+        let label = if unsure {
+            "Retry"
+        } else {
+            form.kind.send_label()
+        };
+        let send = Button::new("send", label).key("⌘↵").disabled(form.sending);
+        let send = if form.kind.ends_something() {
+            send.danger()
+        } else {
+            send.primary()
+        };
+        let mut cancel = Button::new("cancel", "Cancel").quiet();
+        if form.kind.page_title().is_some() {
+            cancel = cancel.key("esc");
+        }
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .child(cancel.on_click(cx.listener(|this, _, window, cx| {
+                this.form = None;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            })))
+            .child(send.on_click(cx.listener(|this, _, _, cx| this.send(cx))))
+            .when(form.sending, |el| {
+                el.child(orb("sending", Orb::Working, OrbSize::Inline))
+            })
+    }
+
+    /// Short edits such as a vote or evidence stay beside their subject.
     pub(super) fn form(
         &self,
         kind: Kind,
@@ -555,32 +740,6 @@ impl Strategy {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let form = self.form.as_ref().filter(|form| form.kind == kind)?;
-        let session = self.session.read(cx);
-        let state = session.state();
-        let choices: Vec<SharedString> = match (kind, &form.about) {
-            (Kind::Finding, _) => LEVELS
-                .map(|l| format!("{} confidence", level(l)).into())
-                .into(),
-            (Kind::NewObjective, Some(About::Objective(id))) => {
-                match state.strategy.objectives.get(id) {
-                    Some(o) if !o.status.is_closed() => vec![
-                        "On its own".into(),
-                        format!("Part of O{}", o.number).into(),
-                        format!("After O{}", o.number).into(),
-                    ],
-                    _ => vec![],
-                }
-            }
-            _ => vec![],
-        };
-        let unsure = session.unsure(&form.drafts).is_some();
-        let label = if unsure { "Retry" } else { kind.send_label() };
-        let send = Button::new("send", label).key("⌘↵").disabled(form.sending);
-        let send = if kind.ends_something() {
-            send.danger()
-        } else {
-            send.primary()
-        };
         let error = form.error.clone().map(|why| {
             div()
                 .id("error")
@@ -602,48 +761,13 @@ impl Strategy {
                         .iter()
                         .map(|(_, input)| field().child(input.clone())),
                 )
-                .when(!choices.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("choices")
-                            .role(gpui::Role::TabList)
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(2.))
-                            .children(choices.into_iter().enumerate().map(|(index, choice)| {
-                                text_tab(("choice", index), choice, form.choice == index).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        if let Some(form) = &mut this.form {
-                                            form.choice = index;
-                                        }
-                                        this.keep(cx);
-                                        cx.notify();
-                                    }),
-                                )
-                            })),
-                    )
+                .when(kind == Kind::Finding, |el| {
+                    let levels = LEVELS.map(|l| format!("{} confidence", level(l)).into());
+                    el.child(self.choices(form, levels.into(), cx))
                 })
                 .children(hint.map(|hint| div().type_label().text_color(color::MUTED).child(hint)))
                 .children(error)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Button::new("cancel", "Cancel")
-                                .quiet()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.form = None;
-                                    window.focus(&this.focus, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(send.on_click(cx.listener(|this, _, _, cx| this.send(cx))))
-                        .when(form.sending, |el| {
-                            el.child(orb("sending", Orb::Working, OrbSize::Inline))
-                        }),
-                ),
+                .child(self.form_buttons(form, cx)),
         )
     }
 }

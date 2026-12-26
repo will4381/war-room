@@ -34,6 +34,7 @@ use crate::{
     look::one_line,
     portraits::{Face, MEDIUM},
     session::{Notice, Session, SessionEvent, member_name, sentence, target_name},
+    settings::{LABEL, focus_row, setting_row},
     time,
 };
 use local::Local;
@@ -204,6 +205,10 @@ impl Operators {
     /// The compact form for the Settings page: this Mac and one's own routing.
     pub fn settings(&mut self, cx: &mut Context<Self>) {
         self.turn(Mode::Settings, cx);
+    }
+
+    pub(crate) fn configuring(&self) -> bool {
+        self.local.busy.is_some()
     }
 
     fn turn(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -517,7 +522,7 @@ impl Operators {
 
     fn heading(&self, title: &'static str, help: impl Into<SharedString>) -> Div {
         let small = self.mode == Mode::Settings;
-        div()
+        focus_row()
             .flex()
             .items_center()
             .gap(px(6.))
@@ -560,9 +565,9 @@ impl Operators {
             .flex()
             .flex_wrap()
             .gap(px(4.))
-            .pb(px(10.))
-            .max_h(px(134.))
-            .overflow_y_scroll()
+            .when(self.mode != Mode::Settings, |el| {
+                el.max_h(px(134.)).overflow_y_scroll()
+            })
             .children(projects.into_iter().map(|project| {
                 let (id, click) = (project.id.clone(), click.clone());
                 checkbox(
@@ -570,10 +575,13 @@ impl Operators {
                     chosen(&id),
                     project.name.clone(),
                 )
+                .max_w_full()
+                .tooltip(war_ui::tooltip(project.name.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     click(this, id.clone(), cx);
                     cx.notify();
                 }))
+                .map(|button| focus_row().max_w_full().child(button))
             }))
     }
 
@@ -946,7 +954,7 @@ impl Operators {
                 this.configure(&to, |s| toggle(&mut s.projects, project), cx);
             };
             let list = self.projects(state, |p| chosen.contains(p), click, cx);
-            rows.push(list.pl(px(LABEL)).into_any_element());
+            rows.push(list.pl(px(LABEL)).pb(px(10.)).into_any_element());
         }
         let repos = join(&settings.repos);
         let hook = settings.webhook.clone();
@@ -1709,22 +1717,6 @@ fn toggle<T: Ord>(set: &mut BTreeSet<T>, item: T) {
 }
 
 // ---------------------------------------------------------------- rows
-
-const LABEL: f32 = 130.;
-
-/// As in Settings: one item, one line, and a hairline above it.
-fn setting_row() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .h(px(44.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .border_t_1()
-        .border_color(color::FRAME)
-}
 
 fn quiet_row(text: impl Into<SharedString>) -> Stateful<Div> {
     let text = text.into();

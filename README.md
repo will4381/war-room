@@ -8,8 +8,8 @@
 
 ## Working together in V2
 
-These features are in the 0.2.0 source. Use a matching Worker and clients to try the full flow.
-The download links point to the latest published version.
+Use the [latest release](#install) on each computer. If you host your own Worker,
+[update it](docs/deployment.md#production) before switching the clients.
 
 - **Decide what matters.** Open **Map** to follow dependencies, inspect evidence, compare
   [independent investigations](docs/v2-strategy.md) and vote on the next step.
@@ -46,7 +46,7 @@ On another machine, choose **Copy agent prompt → Copy one-time prompt** and pa
 
 **[Copy this short War Room section](AGENTS.md)** into your project’s existing `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`. It tells agents when to claim work, ask for a decision and request a review. The full instructions are available offline with `war agent guide`.
 
-Each agent keeps its own key. The app grants all four agent permissions until you revoke access. Use the [CLI](docs/cli.md#give-an-agent-access) to limit permissions or set an expiry. For a new session with the same agent, use **… → Copy reconnect prompt**.
+Each agent keeps its own key. The app grants all four agent permissions until you revoke access. Use the [CLI](docs/cli.md#give-an-agent-access) to limit permissions or set an expiry. For a new session with the same agent, use **… → Copy prompt**.
 
 [Agent setup and permissions](docs/getting-started.md#connect-an-agent) · [Full agent guide](skills/war-room/SKILL.md) · [CLI reference](docs/cli.md)
 
@@ -70,7 +70,7 @@ Scout asks whether cold starts count. Ana wants both numbers, so Scout submits a
 
 A **question** goes to the recipient’s inbox. A **blocking question** also pauses the claim until someone resolves it. A **comment** stays on the task. A **review** belongs to a specific revision.
 
-To let Scout take new assignments automatically, first set its limits in **Settings → Agents → Automatic runs**. Choose a trusted checkout and a runner under **This Mac**. For a foreground session use **… → Auto-wake**. [Preview the requests first](docs/cli.md#wake-an-agent).
+To let Scout take new assignments automatically, open **⌘K → Agent activity**, expand Scout and set its limits under **Automatic runs**. In **Settings → Agents → Automation**, choose **Configure** to select a trusted checkout and a runner. For a foreground session use **… → Auto-wake**. [Preview the requests first](docs/cli.md#wake-an-agent).
 
 ## Share the evidence
 

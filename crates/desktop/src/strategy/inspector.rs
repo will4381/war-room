@@ -29,19 +29,6 @@ impl Strategy {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.page);
-        if self.is_writing(FormKind::NewObjective) {
-            let form = self.form(FormKind::NewObjective, None, cx);
-            let head = self.head(
-                None,
-                "New objective".into(),
-                String::new(),
-                String::new(),
-                cx,
-            );
-            return page
-                .child(column(margin).pt(px(14.)).child(head).children(form))
-                .into_any_element();
-        }
         let Some(about) = self.about() else {
             return page.into_any_element();
         };
@@ -237,7 +224,6 @@ impl Strategy {
                     .map(|m| self.remark(session, state, "closed", m)),
             )
             .child(actions)
-            .children(self.form(FormKind::Task, None, cx))
             .children(self.form(FormKind::Blocker, None, cx))
             .children(self.form(
                 FormKind::Abandon,
@@ -575,12 +561,6 @@ impl Strategy {
                         .children(choices),
                 )
             })
-            .children(self.form(
-                FormKind::ToTask,
-                Some("An ordinary task. Nobody is assigned until you choose.".into()),
-                cx,
-            ))
-            .children(self.form(FormKind::ToObjective, None, cx))
             .children(group("Became", became.into_iter().collect()))
             .children(text("impact", "Why it matters", &d.impact_detail))
             .children(text("unknown", "Not known", &d.uncertainty))

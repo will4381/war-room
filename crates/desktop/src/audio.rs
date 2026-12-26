@@ -8,9 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, Div, Global, Role, Task, Window, div, prelude::*, px};
+use crate::{
+    layout_probe::LayoutProbe,
+    settings::{CHECKBOX_INSET, line},
+};
+use gpui::{App, Div, Global, Role, Task, Window, div, prelude::*};
 use serde::{Deserialize, Serialize};
-use war_ui::{checkbox, color, tab};
+use war_ui::{Button, checkbox, text_tab};
 
 // ---------------------------------------------------------------- settings
 
@@ -493,7 +497,9 @@ fn wav(samples: &[f32]) -> Vec<u8> {
 /// The rows for Settings. `on_change` gets the complete new settings: save them, and pass them to `configure`.
 pub fn controls(
     settings: &AudioSettings,
-    on_change: impl Fn(AudioSettings, &mut Window, &mut App) + 'static,
+    expanded: bool,
+    options: Button,
+    on_change: impl Fn(&AudioSettings, &mut Window, &mut App) + 'static,
 ) -> Div {
     let on_change = Rc::new(on_change);
     // What a control does to a copy of the settings that are shown.
@@ -501,20 +507,24 @@ pub fn controls(
         let mut next = settings.clone();
         edit(&mut next);
         let on_change = on_change.clone();
-        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-            on_change(next.clone(), window, cx)
-        }
+        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| on_change(&next, window, cx)
     };
     let sound = checkbox("audio-on", !settings.muted, "Play sounds")
-        .ml(px(-5.))
+        .ml(CHECKBOX_INSET)
         .on_click(edit(&|s| s.muted = !s.muted));
-    let all = div().w_full().child(line("Sound").child(sound));
-    if settings.muted {
+    let all = div().w_full().child(
+        line("Sound")
+            .layout_probe("settings-sound")
+            .child(sound)
+            .child(div().flex_1())
+            .when(!settings.muted, |row| row.child(options)),
+    );
+    if settings.muted || !expanded {
         return all;
     }
     let levels = |name: &'static str, now: Level, set: fn(&mut AudioSettings, Level)| {
         line(name).children(Level::ALL.map(|(level, label)| {
-            tab(format!("audio-{name}-{label}"), label, now == level)
+            text_tab(format!("audio-{name}-{label}"), label, now == level)
                 .role(Role::RadioButton)
                 .aria_label(format!("{name} sounds: {label}"))
                 .on_click(edit(&|s| set(s, level)))
@@ -535,56 +545,30 @@ pub fn controls(
     let background = checkbox(
         "audio-background",
         settings.in_background,
-        "Also while another app is in front",
+        "Play when another app is active",
     );
-    let kinds = Cue::NOTIFICATIONS.map(|(cue, label)| {
-        checkbox(label, !settings.silenced.contains(&cue), label).on_click(edit(&|s| {
-            if !s.silenced.remove(&cue) {
-                s.silenced.insert(cue);
-            }
-        }))
-    });
     all.child(
-        line("In background").child(
+        line("Background").child(
             background
-                .ml(px(-5.))
+                .ml(CHECKBOX_INSET)
                 .on_click(edit(&|s| s.in_background = !s.in_background)),
         ),
     )
-    .child(
-        line("Notify about").child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .ml(px(-5.))
-                .py(px(8.))
-                .flex()
-                .flex_wrap()
-                .gap_x(px(10.))
-                .children(kinds),
-        ),
+    .children(
+        Cue::NOTIFICATIONS
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cue, label))| {
+                let toggle = checkbox(label, !settings.silenced.contains(&cue), label)
+                    .ml(CHECKBOX_INSET)
+                    .on_click(edit(&|s| {
+                        if !s.silenced.remove(&cue) {
+                            s.silenced.insert(cue);
+                        }
+                    }));
+                line(if i == 0 { "Notify about" } else { "" }).child(toggle)
+            }),
     )
-}
-
-/// The same measures as the other rows in Settings, but it grows with its content.
-fn line(label: &'static str) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .min_h(px(44.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .border_t_1()
-        .border_color(color::FRAME)
-        .child(
-            div()
-                .w(px(154.))
-                .flex_none()
-                .text_color(color::MUTED)
-                .child(label),
-        )
 }
 
 #[cfg(test)]

@@ -178,35 +178,43 @@ impl Settings {
                     .filter(|key| eligible(key, state, session))
                     .cloned()
                     .collect();
-                let hint = match keys {
-                    Err(e) => e.as_str(),
-                    Ok(_) if available.is_empty() => "No other agent keys on this Mac.",
-                    Ok(_) => "On this Mac · Full agent access until revoked.",
+                let head = match keys {
+                    Err(why) => warning("local-keys-error", why.clone()).into_any_element(),
+                    Ok(_) => {
+                        let hint = if available.is_empty() {
+                            "No other agent keys on this Mac."
+                        } else {
+                            "On this Mac · Full agent access until revoked."
+                        };
+                        setting_row()
+                            .child(one_line("local-keys", hint).flex_1())
+                            .when(available.len() > 1, |row| {
+                                let all = available.clone();
+                                row.child(Button::new("local-all", "Add all").text().on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.add_local(&all, window, cx)
+                                    }),
+                                ))
+                            })
+                            .into_any_element()
+                    }
                 };
-                let head = setting_row()
-                    .child(one_line("local-keys", hint.to_owned()))
-                    .child(div().flex_1())
-                    .when(available.len() > 1, |row| {
-                        let all = available.clone();
-                        row.child(Button::new("local-all", "Add all").text().on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.add_local(&all, window, cx)
-                            }),
-                        ))
-                    });
                 div()
                     .child(head)
                     .children(available.into_iter().enumerate().map(|(i, key)| {
                         let label = key.label.clone();
                         setting_row()
                             .id(("local", i))
-                            .child(one_line("local-name", label.clone()))
-                            .child(div().flex_1())
-                            .child(Button::new("add", format!("Add {label}")).text().on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.add_local(std::slice::from_ref(&key), window, cx)
-                                }),
-                            ))
+                            .when(i == 0, |row| row.layout_probe("local-profile"))
+                            .child(one_line("local-name", label.clone()).flex_1())
+                            .child(
+                                Button::new("add", "Add")
+                                    .aria_label(format!("Add {label}"))
+                                    .text()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.add_local(std::slice::from_ref(&key), window, cx)
+                                    })),
+                            )
                     }))
             }
         };
