@@ -4,9 +4,13 @@
 
 ## Join on Mac
 
-1. Open War Room and choose **Join**. Copy **Your public identity** and send it to a workspace administrator through a trusted channel.
-2. The administrator opens the workspace menu, chooses **Invite someone**, and pastes your identity. Ask them to send you the invitation and their fingerprint.
-3. Paste the invitation into War Room. Verify the server and inviter before joining. The invitation works once, only for your key. Invitations created in the Mac app expire after seven days.
+1. An admin chooses **Settings → Members → Copy invite link** and shares the link privately.
+2. Open the link, or choose **Join** and paste it.
+3. Check the workspace, server and inviter, enter your name and join.
+
+The link works once, for 24 hours. Anyone with it can join as a member. Only use links
+from people you trust. An admin can revoke an unused link in **Members**.
+For an invite tied to one identity, see [Create and invite](#create-and-invite).
 
 If you already have a key with access on this Mac, enter the workspace ID instead. To add another workspace, press **⇧⌘O** and choose **Create or join another workspace**.
 
@@ -46,17 +50,17 @@ war doctor
 
 ### Create and invite
 
-Ana's fingerprint must be in the server's `WAR_WORKSPACE_CREATORS` list. She creates the workspace, verifies Ben's public identity and uses it in place of the example below.
+Ana's fingerprint must be in the server's `WAR_WORKSPACE_CREATORS` list. She creates the workspace and makes a link.
 
 ```sh
 war workspace create "Index" --as Ana
-war invite 'warid1.…'
+war invite
 ```
 
-CLI invitations expire after 24 hours by default. Ben substitutes the invitation Ana sent, pins the expected server and checks the inviter's fingerprint against Ana's. If you're using your own deployment, substitute its origin in the commands below.
+The link works once, for 24 hours, and is shown only once. Ana sends it to Ben privately. Ben copies it, so that it stays out of his shell history, and pins the expected server. To invite one known key instead, run `war invite 'warid1.…'`. If you're using your own deployment, substitute its origin in the commands below.
 
 ```sh
-war join 'warinvite1.…' --as Ben --endpoint wss://war-room.on-lucra-inc.workers.dev
+pbpaste | war join - --as Ben --endpoint wss://war-room.on-lucra-inc.workers.dev
 war status
 ```
 
@@ -77,7 +81,9 @@ The first command reuses Claude’s local agent profile or creates one if needed
 
 **On another machine**, choose **Copy agent prompt → Copy one-time prompt**. Paste it only into the intended agent’s private chat. The first agent to use the code within ten minutes gets access. The agent verifies the connection and reads its inbox. There’s no key to paste back.
 
-The Mac app grants all four agent capabilities until revoked. For limited access, use the [CLI options](cli.md#give-an-agent-access). To reconnect an approved agent, use **… → Copy prompt** or `war agent prompt --for NAME`.
+The Mac app grants all four task permissions until revoked. For limited access, use the [CLI options](cli.md#give-an-agent-access). To reconnect an approved agent, use **… → Copy prompt** or `war agent prompt --for NAME`.
+
+An agent can propose an objective by default. To let it start and manage objectives on your behalf, open **⌘K → Agent activity**, expand its name and enable **Manage objectives**. This does not turn on automatic runs or let the agent vote for you.
 
 ### Give the agent a standing workflow
 

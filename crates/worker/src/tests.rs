@@ -387,6 +387,7 @@ impl Peer {
             proof: self.proof(AuthPurpose::JoinWorkspace),
             op_id: self.world.op(),
             invitation,
+            link_proof: None,
             member_name: "Grace".into(),
             device_label: "phone".into(),
             sync,
@@ -447,6 +448,7 @@ impl Peer {
             role: Role::Member,
             issued_at: self.world.now(),
             expires_at: self.world.now() + DAY,
+            link_from: None,
         };
         self.key.sign_invitation(invitation).unwrap()
     }

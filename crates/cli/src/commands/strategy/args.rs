@@ -66,7 +66,7 @@ pub(crate) struct NewObjective {
     )]
     pub criteria: Vec<String>,
     /// Project ID or name
-    #[arg(long, short)]
+    #[arg(long, short, hide = true)]
     pub project: Option<String>,
     /// Make it a branch of this objective
     #[arg(long, value_name = "OBJECTIVE")]
@@ -80,7 +80,7 @@ pub(crate) struct NewObjective {
     /// Wait for this objective (O2) or task (#12). Repeat for more
     #[arg(long, value_name = "WORK")]
     pub after: Vec<String>,
-    /// Leave it for a person to start. Always the case for agents
+    /// Leave it as a proposal. Always the case for agents that may not manage objectives
     #[arg(long)]
     pub propose: bool,
     /// Read all of it as JSON from a file, or - for stdin
@@ -131,7 +131,7 @@ pub(crate) enum ObjectiveCmd {
         #[arg(long)]
         optional: bool,
     },
-    /// Accept a proposal (people only)
+    /// Accept a proposal (people, and agents that may manage objectives)
     Start { objective: String },
     /// Meet a criterion with evidence that others can check
     Prove {
@@ -166,6 +166,9 @@ pub(crate) enum ObjectiveCmd {
         assignee: Option<String>,
         #[arg(long, value_enum, default_value_t = PriorityArg::Normal)]
         priority: PriorityArg,
+        /// Work type used by the assignee's routing rules
+        #[arg(long, value_parser = crate::args::work_type)]
+        work_type: Option<String>,
         /// Wait for this objective (O2) or task (#12). Repeat for more
         #[arg(long, value_name = "WORK")]
         after: Vec<String>,
@@ -266,7 +269,7 @@ pub(crate) struct Discover {
     #[arg(long, value_name = "OBJECTIVE")]
     pub objective: Option<String>,
     /// Project ID or name
-    #[arg(long, short)]
+    #[arg(long, short, hide = true)]
     pub project: Option<String>,
     /// Read all of it as JSON from a file, or - for stdin
     #[arg(long, value_name = "PATH", conflicts_with_all = ["kind", "title", "body", "file", "evidence", "confidence", "uncertainty", "impact", "impact_detail", "next", "objective", "project"])]
@@ -317,7 +320,7 @@ pub(crate) enum DiscoveryCmd {
         #[command(flatten)]
         body: Body,
     },
-    /// Turn it into an ordinary task (people only). Shows the task until --confirm
+    /// Turn it into an ordinary task (people, and agents that may manage objectives). Shows the task until --confirm
     Task {
         discovery: String,
         /// Defaults to the suggested next action
@@ -335,7 +338,7 @@ pub(crate) enum DiscoveryCmd {
         #[arg(long)]
         confirm: bool,
     },
-    /// Turn it into an objective (people only). Shows it until --confirm
+    /// Turn it into an objective (people, and agents that may manage objectives). Shows it until --confirm
     Objective {
         discovery: String,
         /// Defaults to the title of the discovery
@@ -462,7 +465,7 @@ pub(crate) struct Open {
     #[arg(long, value_name = "DISCOVERY")]
     pub discovery: Option<String>,
     /// Project ID or name
-    #[arg(long, short)]
+    #[arg(long, short, hide = true)]
     pub project: Option<String>,
     /// Read all of it as JSON from a file, or - for stdin
     #[arg(long, value_name = "PATH", conflicts_with_all = ["title", "question", "participants", "concealed", "objective", "discovery", "project"])]

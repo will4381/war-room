@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use war_client::{Ack, Destination, Endpoint, Mode, Start, Status, Update, doctor, new_id};
 use war_core::*;
 use war_identity::{
-    PrivateIdentity, ProfileName, decode_identity, decode_invitation, encode_identity,
-    encode_invitation,
+    InvitationLink, PrivateIdentity, ProfileName, decode_identity, decode_invitation,
+    encode_identity, encode_invitation,
 };
 use war_protocol::{Query, QueryResult};
 
@@ -629,10 +629,43 @@ async fn tasks(s: &Session, args: Tasks) -> Result<Out> {
         limit: args.limit,
         ..TaskFilter::default()
     };
-    let QueryResult::Tasks { mut tasks, next } = query(s, Query::Tasks(filter)).await? else {
-        return Err(unexpected());
+    let (mut tasks, next) = if let Some(name) = &args.objective {
+        let refs = strategy::Refs::new(s).await?;
+        let goal = refs.objective(name)?;
+        let ids = refs
+            .board
+            .plans
+            .values()
+            .filter(|p| p.objective_id.as_ref() == Some(&goal.id))
+            .map(|p| &p.task_id);
+        // Apply the same status, text and cursor semantics as an ordinary task page.
+        let limit = war_protocol::query_limit(filter.limit);
+        let now = s.now();
+        let mut matches: Vec<_> = refs
+            .tasks(ids)
+            .await?
+            .into_values()
+            .filter(|task| filter.matches(task, now))
+            .filter(|task| {
+                !args.mine
+                    || task
+                        .assignee
+                        .as_ref()
+                        .is_some_and(|a| a.includes(&s.people.me))
+            })
+            .collect();
+        matches.sort_by_key(|task| std::cmp::Reverse(task.number));
+        let more = matches.len() > limit;
+        matches.truncate(limit);
+        let next = matches.last().filter(|_| more).map(|task| task.number);
+        (matches, next)
+    } else {
+        let QueryResult::Tasks { tasks, next } = query(s, Query::Tasks(filter)).await? else {
+            return Err(unexpected());
+        };
+        (tasks, next)
     };
-    if args.mine {
+    if args.mine && args.objective.is_none() {
         tasks.retain(|t| {
             t.assignee
                 .as_ref()
@@ -754,6 +787,38 @@ async fn create(ctx: &Ctx, args: Create) -> Result<Out> {
         .map(|who| s.people.resolve(&who))
         .transpose()?;
     let (title, priority) = (args.title, args.priority.into());
+    if args.objective.is_some() || !args.after.is_empty() {
+        use war_core::strategy::{Action, Dependency, TaskDraft};
+        let refs = strategy::Refs::new(&s).await?;
+        let objective_id = args
+            .objective
+            .as_deref()
+            .map(|o| refs.objective(o).map(|o| o.id.clone()))
+            .transpose()?;
+        let mut depends_on = Vec::with_capacity(args.after.len());
+        for item in args.after {
+            depends_on.push(Dependency {
+                on: refs.node(&item).await?,
+                optional: false,
+            });
+        }
+        let task = TaskDraft {
+            title,
+            body,
+            project_id,
+            priority,
+            assignee,
+            objective_id,
+            depends_on,
+            ..TaskDraft::default()
+        };
+        return change(
+            ctx,
+            &s,
+            Command::Strategy(Box::new(Action::add_task(task, args.work_type))),
+        )
+        .await;
+    }
     let command = match args.work_type {
         // One operation, so that the task is never routed without its type.
         Some(work_type) => Command::Ops(Box::new(war_core::ops::Action::CreateTask {
@@ -902,7 +967,9 @@ fn init(ctx: &Ctx, agent: bool) -> Result<Out> {
     out.data["created"] = json!(created);
     out.human += match (created, agent) {
         (false, _) => "This key already existed. Nothing was changed.\n",
-        (true, false) => "Send the identity to a workspace administrator, who runs `war invite`.\n",
+        (true, false) => {
+            "To join a workspace, ask an administrator for an invitation link and run `war join -`.\n"
+        }
         (true, true) => "Send the identity to the agent's owner, who runs `war agent delegate`.\n",
     };
     Ok(out)
@@ -1424,7 +1491,22 @@ async fn invite(ctx: &Ctx, args: InviteArgs) -> Result<Out> {
             s
         }
     };
-    let recipient = decode_identity(args.public_identity.as_deref().unwrap_or_default())?;
+    // Without a recipient, the invitation is for a key that only the link contains.
+    let (recipient_id, link_key) = match args.public_identity.as_deref() {
+        Some(code) => (decode_identity(code)?.id, None),
+        None if args.role == RoleArg::Admin => {
+            return Err(Error::usage(
+                "a link cannot invite an administrator; pass the person's public identity",
+            ));
+        }
+        None if millis(args.expires) > limits::INVITE_LINK_TTL_MAX_MS => {
+            return Err(Error::usage("a link can last at most 24h"));
+        }
+        None => {
+            let key = InvitationLink::create()?;
+            (key.recipient_id().to_owned(), Some(key))
+        }
+    };
     let op_id = ctx.op_id();
     let key = keys()?.load(&s.place.identity)?;
     let signed = key.sign_invitation(Invitation {
@@ -1433,10 +1515,11 @@ async fn invite(ctx: &Ctx, args: InviteArgs) -> Result<Out> {
         workspace_name: s.welcome.workspace.name.clone(),
         endpoint: s.place.endpoint.to_string(),
         inviter: key.public().clone(),
-        recipient_id: recipient.id,
+        recipient_id: recipient_id.clone(),
         role: args.role.into(),
         issued_at: s_now,
         expires_at: s_now.saturating_add(millis(args.expires)),
+        link_from: link_key.is_some().then(|| s.welcome.member.name.clone()),
     })?;
     let ack = s
         .command(&op_id, Command::CreateInvite { invitation: signed })
@@ -1454,12 +1537,29 @@ async fn invite(ctx: &Ctx, args: InviteArgs) -> Result<Out> {
             .map(|i| &i.signed)
     };
     let registered = registered.or_else(pending).ok_or_else(unexpected)?;
-    let code = encode_invitation(registered);
     let v = &registered.invitation;
     let mut out = changed(&s, &op_id, &ack);
+    out.data["expires_at"] = json!(v.expires_at);
+    if let Some(key) = link_key {
+        if v.recipient_id != recipient_id {
+            return Err(Error::new(
+                Code::Conflict,
+                format!(
+                    "a link is shown only once; run `war invite revoke {op_id}` and make a new one"
+                ),
+            ));
+        }
+        let link = key.encode(registered)?;
+        out.human = format!(
+            "{link}\n\nSend this privately. Whoever has it can join once as a member. It expires {}.\n",
+            render::when(v.expires_at, s_now),
+        );
+        out.data["link"] = json!(link);
+        return Ok(out);
+    }
+    let code = encode_invitation(registered);
     out.data["invitation"] = json!(code);
     out.data["recipient"] = json!(v.recipient_id);
-    out.data["expires_at"] = json!(v.expires_at);
     out.human = format!(
         "{code}\n\nSend this to the owner of {}. It works once, only for that key, and expires {}.\n",
         v.recipient_id,
@@ -1486,32 +1586,53 @@ async fn join(ctx: &Ctx, args: Join) -> Result<Out> {
         (_, Some(path)) => input::read(path, 64 * 1024)?.to_string(),
         _ => input::read(Path::new("-"), 64 * 1024)?.to_string(),
     };
-    let signed = decode_invitation(&code)?;
+    let (signed, link_key) = if InvitationLink::is_link(&code) {
+        let (invitation, key) = InvitationLink::decode(&code)?;
+        (invitation, Some(key))
+    } else {
+        (decode_invitation(&code)?, None)
+    };
     let identity = ctx.profile_name()?;
-    let key = keys()?.load(&identity)?;
-    if key.kind() == ActorKind::Agent {
-        return Err(Error::usage(
-            "an agent does not join by invitation; its owner runs `war agent delegate`",
-        ));
-    }
+    let agent = || {
+        Error::usage("an agent does not join by invitation; its owner runs `war agent delegate`")
+    };
     let v = &signed.invitation;
-    war_identity::verify_invitation(&signed, &v.workspace_id, &key.public().id, local_now())?;
+    let recipient = match &link_key {
+        Some(key) => key.public().id.clone(),
+        None => {
+            let key = keys()?.load(&identity)?;
+            if key.kind() == ActorKind::Agent {
+                return Err(agent());
+            }
+            key.public().id.clone()
+        }
+    };
+    war_identity::verify_invitation(&signed, &v.workspace_id, &recipient, local_now())?;
     let endpoint = trusted(ctx.endpoint(None)?, v.endpoint.parse()?)?;
+    if link_key.is_some() {
+        // A link needs no key beforehand, so it may be the first thing that somebody runs.
+        ensure_key(&identity, ActorKind::Human).map_err(|e| match e.code {
+            Code::Conflict => agent(),
+            _ => e,
+        })?;
+    }
     let place = Place {
         workspace_id: v.workspace_id.clone(),
         identity,
         endpoint,
     };
     let (inviter, op_id) = (v.inviter.id.clone(), ctx.op_id());
+    let invited_by = v.link_from.clone().unwrap_or_else(|| inviter.clone());
     let start = Start::JoinWorkspace {
         op_id: op_id.clone(),
         invitation: Box::new(signed),
+        link_key,
         member_name: args.me.name,
         device_label: args.me.device,
     };
     let mut out = enter(ctx, place, start, &op_id, ErrorCode::AlreadyMember).await?;
     out.data["inviter"] = json!(inviter);
-    out.human += &format!("  invited by {}\n", line(&inviter));
+    out.human += &format!("  invited by {}\n", line(&invited_by));
     Ok(out)
 }
 

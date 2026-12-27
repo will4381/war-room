@@ -130,7 +130,7 @@ pub(super) fn server(will: &PublicIdentity) -> Server {
         will,
         0,
         plan(Plan::AddDependency {
-            of: s::Node::Objective(result),
+            of: s::Node::Objective(result.clone()),
             on: s::Node::Objective(licensing),
             optional: false,
         }),
@@ -160,7 +160,7 @@ pub(super) fn server(will: &PublicIdentity) -> Server {
         will,
         0,
         plan(Plan::CompleteObjective {
-            objective_id: corpus,
+            objective_id: corpus.clone(),
             note: "Dataset ready".into(),
         }),
     );
@@ -310,6 +310,41 @@ pub(super) fn server(will: &PublicIdentity) -> Server {
         refs:vec![intel::Reference::Objective(measure),intel::Reference::Discovery(finding),
             intel::Reference::Decision(decision),intel::Reference::Task(work),intel::Reference::PullRequest(pr)],since:None,until:None
     }))));
+    // One parallel route on the starting tree is made of ordinary tasks.
+    // The report needs both a reproducible example and the research results.
+    let step = |title: &str, body: &str, on: s::Node| {
+        plan(Plan::AddTask {
+            task: s::TaskDraft {
+                objective_id: Some(root.clone()),
+                title: title.into(),
+                body: body.into(),
+                depends_on: vec![s::Dependency {
+                    on,
+                    optional: false,
+                }],
+                ..Default::default()
+            },
+        })
+    };
+    let example = lab.run(will, 0, step(
+        "Build a sample notebook",
+        "Show how to reproduce one result from the frozen dataset. Include the dataset version and the expected output.",
+        s::Node::Objective(corpus),
+    ));
+    let verify = lab.run(will, 0, step(
+        "Run on a clean machine",
+        "Use only the notebook instructions. Record any missing setup steps and compare the output with the reference result.",
+        s::Node::Task(example),
+    ));
+    lab.run(
+        will,
+        0,
+        plan(Plan::AddDependency {
+            of: s::Node::Objective(result),
+            on: s::Node::Task(verify),
+            optional: false,
+        }),
+    );
     let presence = lab.presence();
     Server::over(lab, will, presence)
 }

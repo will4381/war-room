@@ -1,6 +1,6 @@
 [package]
 name = "war-desktop"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -13,6 +13,8 @@ path = "src/main.rs"
 # Fixture workspace for visual QA: `cargo run -p war-desktop --features demo -- --demo`.
 # Off by default, and never enabled in a release.
 demo = []
+# Local, double-clickable builds that always open the in-memory tree.
+preview = ["demo"]
 # Frame times for scripts/measure.sh. Never enabled in a release. See docs/performance.md.
 measure = ["gpui/profiler"]
 # Opt-in, ignored GPUI session tests against an isolated workerd on loopback.

@@ -44,8 +44,9 @@ Start with one trusted project and a short time limit. Check the first result in
 | `--repo` | none. Work that needs a checkout goes only to an agent and a host that list it |
 | `--max-concurrent` | 1, at most 16 |
 | `--max-run` | `1h`, at most `1437m` |
+| `--manage-objectives` | no. [Start and change objectives](v2-strategy.md#let-an-agent-manage-objectives), with or without `--enable` |
 
-These settings only narrow what the agent's key may do. `war agent update codex --can work,review` changes the key.
+Apart from `--manage-objectives`, these settings only narrow what the agent's key may do. `war agent update codex --can work,review` changes the key.
 
 `--webhook ALIAS` lets the server wake a hosted agent. The alias is a public name. An administrator binds it to an
 address and a credential on the server. Never put either in this command.

@@ -1,7 +1,10 @@
-//! One task or project in full, and the reading view for its texts.
+//! One task in full, and the reading view for its texts.
 
 mod attachments;
 mod intelligence;
+mod next;
+pub(crate) use next::next_line;
+mod writer;
 
 use std::{
     cmp::Reverse,
@@ -10,13 +13,13 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, ListAlignment, ListOffset,
-    ListState, PathBuilder, Pixels, Rgba, Role, SharedString, Task, Window, canvas, div, list,
-    point, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, FontWeight, ListAlignment,
+    ListOffset, ListState, PathBuilder, Pixels, Rgba, Role, SharedString, Task, Window, canvas,
+    div, list, point, prelude::*, px, relative,
 };
 use war_core::{
-    Actor, Id, Millis, Project, QuestionStatus, Review, ReviewStatus, State, Submission,
-    Task as Work, TaskStatus,
+    Actor, Id, Millis, QuestionStatus, Review, ReviewStatus, State, Submission, Task as Work,
+    TaskStatus,
 };
 use war_motion::sweep;
 use war_protocol::{Query, QueryResult};
@@ -25,7 +28,7 @@ use war_ui::{Button, Icon, IconButton, RADIUS, Type, color};
 use crate::{
     keys::{CopyMarkdown, DocumentActions, NextRevision, PreviousRevision, Read},
     layout_probe::LayoutProbe,
-    lists::{Scene, date_line, group, verdict_phrase, verdict_tint},
+    lists::{date_line, verdict_phrase, verdict_tint},
     look::{column, hint, leading, margin, one_line},
     portraits::{Face, SMALL},
     reader::Reader,
@@ -36,6 +39,8 @@ use crate::{
 
 /// Texts start below the name of their author, not below the portrait.
 const INDENT: f32 = SMALL + 10.;
+/// Files that stay in sight while the history is closed.
+const FILES: usize = 3;
 /// Longer texts are cut here in the timeline, and open in the reading view.
 const PREVIEW_BLOCKS: usize = 6;
 /// Holding an arrow key passes many rows. Only the one where it stops is asked for.
@@ -48,13 +53,25 @@ pub enum Subject {
     #[default]
     Nothing,
     Task(Id),
-    Project(Id),
+}
+
+/// What the window has to do.
+pub enum DetailEvent {
+    /// Choose an agent for this task. Nothing is committed yet.
+    Deploy(Id),
+    /// The control that had the focus is gone.
+    Refocus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     Head,
     Brief,
+    /// What has to happen now, followed by any dependent work.
+    Next,
+    Links,
+    /// How many entries it has, and whether they show.
+    History(usize, bool),
     PullRequest(war_core::intel::PrRef, Millis),
     /// The server has older entries than the state.
     Earlier,
@@ -65,9 +82,6 @@ enum Entry {
     Closing,
     /// Above the first entry of a day. The first one also ends what the task is.
     Date(Millis),
-    Heading(SharedString),
-    /// A task of the project.
-    Work(Id),
 }
 
 enum Body {
@@ -99,7 +113,13 @@ pub struct Detail {
     preview: Option<attachments::Preview>,
     expanded_reports: HashSet<war_core::intel::PrRef>,
     live: HashSet<Id>,
+    next: Option<next::Next>,
+    writer: Option<writer::Writer>,
+    /// `None` until the user, or what they came for, opens or closes the history.
+    unfolded: Option<bool>,
 }
+
+impl EventEmitter<DetailEvent> for Detail {}
 
 impl Detail {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -133,6 +153,9 @@ impl Detail {
             preview: None,
             expanded_reports: HashSet::new(),
             live: HashSet::new(),
+            next: None,
+            writer: None,
+            unfolded: None,
         }
     }
 
@@ -156,10 +179,16 @@ impl Detail {
         self.reading.is_some()
     }
 
+    /// Nothing that somebody else does should replace the page now.
+    pub fn is_writing(&self) -> bool {
+        self.writer.is_some()
+    }
+
     pub fn show(&mut self, subject: Subject, about: Option<Id>, cx: &mut Context<Self>) {
         if self.subject == subject {
             if self.about != about {
                 self.about = about;
+                (self.writer, self.unfolded) = (None, None);
                 self.arrive(cx);
             }
             return;
@@ -167,6 +196,7 @@ impl Detail {
         (self.subject, self.about, self.arriving) = (subject, about, true);
         (self.reading, self.older) = (None, None);
         self.preview = None;
+        (self.next, self.writer, self.unfolded) = (None, None, None);
         self.expanded_reports.clear();
         self.entries.clear();
         self.readers.clear();
@@ -181,13 +211,34 @@ impl Detail {
             item_ix: 0,
             offset_in_item: px(0.),
         });
+        self.unfolded = None;
         self.arrive(cx);
     }
 
     fn arrive(&mut self, cx: &mut Context<Self>) {
         self.arriving = true;
-        self.reveal(cx);
-        cx.notify();
+        self.sync(cx);
+    }
+
+    /// Opens the history if what the user came for is only there.
+    fn unfold(&mut self, state: &State) {
+        let Some(about) = self.about.as_ref().filter(|_| self.unfolded.is_none()) else {
+            return;
+        };
+        let known = state.submissions.contains_key(about)
+            || state.reviews.contains_key(about)
+            || state.questions.contains_key(about)
+            || state.comments.contains_key(about);
+        if known {
+            let shown = self.next.as_ref().and_then(|next| next.subject.as_ref());
+            self.unfolded = Some(shown != Some(about));
+        }
+    }
+
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.arriving = false;
+        self.unfolded = Some(!self.unfolded.unwrap_or(false));
+        self.sync(cx);
     }
 
     /// Scrolls to what the user came for. For a review that is still to be written, that is the revision.
@@ -226,7 +277,12 @@ impl Detail {
 
     fn sync(&mut self, cx: &mut Context<Self>) {
         let state = self.session.read(cx).state();
-        let entries = self.build(&state, self.session.read(cx).now());
+        // What the user is writing about stays, even if somebody else is faster.
+        if self.writer.is_none() || self.next.is_none() {
+            self.next = self.plan_next(&state, cx);
+        }
+        self.unfold(&state);
+        let entries = self.build(&state);
         let (old, new) = (self.entries.len(), entries.len());
         let same = self
             .entries
@@ -251,44 +307,17 @@ impl Detail {
         cx.notify();
     }
 
-    fn build(&self, state: &State, now: Millis) -> Vec<Entry> {
+    fn build(&self, state: &State) -> Vec<Entry> {
         match &self.subject {
             Subject::Nothing => vec![],
             Subject::Task(id) => match state.tasks.get(id) {
                 Some(task) => self.timeline(state, task),
                 None => vec![],
             },
-            Subject::Project(id) => {
-                if !state.projects.contains_key(id) {
-                    return vec![];
-                }
-                let mut tasks: Vec<_> = state
-                    .tasks
-                    .values()
-                    .filter(|t| t.project_id.as_ref() == Some(id))
-                    .collect();
-                tasks.sort_by_key(|t| {
-                    (
-                        group(t.status_at(now)),
-                        Reverse(t.priority),
-                        Reverse(t.updated_at),
-                    )
-                });
-                let mut entries = vec![Entry::Head];
-                let mut last = None;
-                for task in tasks {
-                    let status = task.status_at(now);
-                    if last.replace(status) != Some(status) {
-                        entries.push(Entry::Heading(status_word(status).into()));
-                    }
-                    entries.push(Entry::Work(task.id.clone()));
-                }
-                entries
-            }
         }
     }
 
-    /// Everything that happened to a task, oldest first.
+    /// What a task is, what it needs now, and then everything that happened to it, oldest first.
     fn timeline(&self, state: &State, task: &Work) -> Vec<Entry> {
         let submissions = state.submissions.values().filter(|s| s.task_id == task.id);
         let submissions = submissions.map(|s| (s.created_at, 0, Entry::Submission(s.id.clone())));
@@ -320,27 +349,56 @@ impl Detail {
             .status
             .is_closed()
             .then(|| (task.closed_at.unwrap_or(task.updated_at), 4, Entry::Closing));
-        let history = submissions
+        let history: Vec<_> = submissions
             .chain(reviews)
             .chain(questions)
             .chain(comments)
             .chain(closing)
             .collect();
 
+        let role = state.strategy.plans.get(&task.id).map(|plan| &plan.role);
         let mut entries = vec![Entry::Head];
-        if !task.body.trim().is_empty() {
+        let has_brief =
+            !task.body.trim().is_empty() || role.is_some_and(|role| !role.trim().is_empty());
+        // Put a direct request above the description, especially when following
+        // a link to a question. Otherwise lead with what the task is about.
+        let first = self.next.as_ref().is_some_and(|n| n.mine || n.blocking);
+        if has_brief && !first {
             entries.push(Entry::Brief);
         }
+        entries.push(Entry::Next);
+        if has_brief && first {
+            entries.push(Entry::Brief);
+        }
+        entries.push(Entry::Links);
         entries.extend(
             state
                 .intel
                 .pull_requests_for(&task.id)
                 .map(|report| Entry::PullRequest(report.pr.clone(), report.reported_at)),
         );
-        if self.older.is_some() {
-            entries.push(Entry::Earlier);
+        if history.is_empty() && self.older.is_none() {
+            return entries;
         }
-        entries.extend(dated(history));
+        let open = self.unfolded.unwrap_or(false);
+        if !open {
+            // Files are material for the work, not only a record of it.
+            let mut files: Vec<_> = state
+                .comments
+                .values()
+                .filter(|c| c.task_id == task.id && c.attachment.is_some())
+                .collect();
+            files.sort_by_key(|c| Reverse(c.created_at));
+            let files = files.into_iter().take(FILES);
+            entries.extend(files.map(|c| Entry::Comment(c.id.clone())));
+        }
+        entries.push(Entry::History(history.len(), open));
+        if open {
+            if self.older.is_some() {
+                entries.push(Entry::Earlier);
+            }
+            entries.extend(dated(history));
+        }
         entries
     }
 
@@ -603,27 +661,30 @@ impl Detail {
         };
         let last = index + 1 == self.entries.len();
         let content = match &entry {
-            Entry::Head => match &self.subject {
-                Subject::Project(id) => state.projects.get(id).map(|p| self.project_head(p)),
-                _ => self
-                    .task_id()
-                    .and_then(|id| state.tasks.get(id))
-                    .map(|task| {
+            Entry::Head => self
+                .task_id()
+                .and_then(|id| state.tasks.get(id))
+                .map(|task| {
+                    div().pt(px(16.)).pb(px(12.)).child(
                         div()
-                            .pt(px(16.))
-                            .pb(px(12.))
-                            .child(div().type_display().child(task.title.clone()))
-                    }),
-            },
+                            .id("task-title")
+                            .role(Role::Heading)
+                            .aria_label(task.title.clone())
+                            .type_display()
+                            .child(task.title.clone()),
+                    )
+                }),
             Entry::PullRequest(pr, _) => state
                 .intel
                 .pull_request(pr)
                 .map(|report| self.report(index, report, &state, session, cx)),
-            Entry::Brief => self
+            Entry::Brief => self.purpose(&state, cx),
+            Entry::Next => self.next_step(&state, cx),
+            Entry::Links => self
                 .task_id()
-                .map(str::to_owned)
-                .and_then(|id| Some((self.text(&id, &state)?, id)))
-                .map(|(reader, id)| div().pb(px(24.)).child(self.preview(reader, id, 0., cx))),
+                .and_then(|id| state.tasks.get(id))
+                .map(|task| self.unlocked(&state, task, cx)),
+            Entry::History(count, open) => Some(self.history(*count, *open, cx)),
             Entry::Date(at) => Some(div().py(px(4.)).child(date_line("date", *at))),
             Entry::Earlier => Some(
                 div().pb(px(12.)).flex().child(
@@ -663,39 +724,6 @@ impl Detail {
                 .task_id()
                 .and_then(|id| state.tasks.get(id))
                 .map(|t| self.closing(t, &state, cx)),
-            Entry::Heading(title) => Some(
-                div()
-                    .pt(px(20.))
-                    .pb(px(6.))
-                    .type_label()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color::FAINT)
-                    .child(title.clone()),
-            ),
-            Entry::Work(id) => {
-                state.tasks.get(id).map(|task| {
-                    let id = id.clone();
-                    let scene = Scene {
-                        session: self.session.read(cx),
-                        state: &state,
-                        now,
-                        live: &self.live,
-                    };
-                    let base = war_ui::row(("work", index), false)
-                        .h(px(38.))
-                        .px(px(10.))
-                        .gap(px(10.))
-                        .mx(px(-10.))
-                        .w_auto();
-                    div().child(scene.task(base, task).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            let id = id.clone();
-                            this.session
-                                .update(cx, |_, cx| cx.emit(SessionEvent::Show(id)));
-                        },
-                    )))
-                })
-            }
         };
         let subject = match &entry {
             Entry::Submission(id)
@@ -704,7 +732,13 @@ impl Detail {
             | Entry::Comment(id) => Some(id),
             _ => None,
         };
-        let fresh = subject.filter(|id| self.live.contains(*id));
+        let fresh = match &entry {
+            // Something new is behind it. The count replays the sweep.
+            Entry::History(count, false) if !self.live.is_empty() => {
+                Some(format!("history-{count}"))
+            }
+            _ => subject.filter(|id| self.live.contains(*id)).cloned(),
+        };
         // Each Markdown document restarts its block indices at zero. Scope the GPUI
         // accessibility and focus IDs to this record even as entries are inserted.
         let key = match &entry {
@@ -712,7 +746,8 @@ impl Detail {
             Entry::Review(id) => format!("review-{id}"),
             Entry::Question(id) => format!("question-{id}"),
             Entry::Comment(id) => format!("comment-{id}"),
-            Entry::Work(id) => format!("work-{id}"),
+            // The field for an answer keeps its place while other entries come and go.
+            Entry::Next => "next-step".into(),
             _ => format!("section-{index}"),
         };
         div()
@@ -727,14 +762,61 @@ impl Detail {
             .into_any_element()
     }
 
-    fn project_head(&mut self, project: &Project) -> Div {
-        let reader = self.reader(&project.id, &project.description);
+    fn history(&self, count: usize, open: bool, cx: &Context<Self>) -> Div {
+        let more = if self.older.is_some() { "+" } else { "" };
+        let arrow = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
         div()
-            .pt(px(16.))
-            .pb(px(8.))
-            .child(div().type_display().child(project.name.clone()))
-            .when(!reader.is_empty(), |el| {
-                el.child(div().mt(px(12.)).type_prose().child(reader.render()))
+            .py(px(12.))
+            .child(
+                div()
+                    .id("history")
+                    .role(Role::Button)
+                    .aria_label(format!("History, {count}{more}"))
+                    .aria_expanded(open)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .h(px(30.))
+                    .mx(px(-7.))
+                    .px(px(7.))
+                    .rounded(RADIUS)
+                    .text_color(color::MUTED)
+                    .hover(|s| s.bg(color::HOVER).text_color(color::TEXT))
+                    .focus_visible(|s| s.bg(color::CONTROL).text_color(color::TEXT))
+                    .child("History")
+                    .child(
+                        div()
+                            .type_label()
+                            .text_color(color::FAINT)
+                            .child(format!("{count}{more}")),
+                    )
+                    .child(div().flex_1())
+                    .child(war_ui::icon(arrow, color::MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
+            )
+            .when(open, |el| {
+                let session = self.session.read(cx);
+                let state = session.state();
+                let task = self.task_id().and_then(|id| state.tasks.get(id));
+                el.when_some(task, |el, task| {
+                    el.child(
+                        div()
+                            .pt(px(8.))
+                            .type_label()
+                            .text_color(color::MUTED)
+                            .child(format!(
+                                "Created {} by {}",
+                                time::short(task.created_at),
+                                within(session.who(&state, &task.creator))
+                            )),
+                    )
+                })
             })
     }
 
@@ -1020,28 +1102,7 @@ impl Detail {
             // Ends below the last button of the top line.
             .pr(px(12.))
             .gap(px(6.));
-        let created = |at: Millis, by: &Actor| {
-            format!(
-                "Created {} by {}",
-                time::short(at),
-                within(session.who(&state, by))
-            )
-        };
         let face = |actor: &Actor| Face::actor(actor).draw(session, SMALL);
-        if let Subject::Project(id) = &self.subject {
-            let Some(project) = state.projects.get(id) else {
-                return bar;
-            };
-            let bar = match project.archived_at {
-                Some(at) => bar.child(quiet(format!("Archived {}", time::short(at)))),
-                None => bar
-                    .child(face(&project.created_by))
-                    .child(quiet(created(project.created_at, &project.created_by))),
-            };
-            return bar
-                .child(div().flex_1())
-                .child(more_button("Project actions"));
-        }
         let Some(task) = self.task_id().and_then(|id| state.tasks.get(id)) else {
             return bar;
         };
@@ -1116,56 +1177,51 @@ impl Detail {
                 .child(more_button("Task details and actions"));
         }
 
-        let here: Vec<_> = session
-            .people()
-            .into_iter()
-            .filter(|p| p.task_id.as_ref() == Some(&task.id))
-            .collect();
         let readable = task.latest_version > 0 || !task.body.trim().is_empty();
-        // Keep space for the author and the document controls even on a busy task.
-        let compact = window.viewport_size().width - px(session.prefs.list_width) < px(540.);
-        let shown = if compact { 1 } else { 3 };
-        let others = here.len().saturating_sub(shown);
-        let show_name = !compact && here.len() == 1;
+        let mark = crate::lists::task_status(task, session.now());
+        let status = if mark == war_ui::Status::Blocked {
+            "Blocked"
+        } else {
+            status_word(task.status_at(session.now()))
+        };
+        let objective = state
+            .strategy
+            .plans
+            .get(&task.id)
+            .and_then(|p| p.objective_id.as_ref())
+            .and_then(|key| state.strategy.objectives.get(key));
         bar.child(
             quiet(format!("#{}", task.number))
                 .flex_none()
-                .mr(px(6.))
+                .mr(px(5.))
                 .layout_probe("task-number"),
         )
-        .child(face(&task.creator))
+        .child(crate::lists::task_mark(mark))
         .child(
-            one_line("created", created(task.created_at, &task.creator))
-                .flex_1()
-                .type_label()
-                .text_color(color::FAINT),
-        )
-        .children(here.into_iter().take(shown).map(|person| {
-            let name = session.who(&state, &person.actor);
-            let portrait = Face::actor(&person.actor);
-            if !show_name {
-                return portrait.profile(session, &name, SMALL).into_any_element();
-            }
             div()
-                .flex()
-                .min_w_0()
-                .max_w(px(160.))
-                .items_center()
-                .gap(px(5.))
-                .mr(px(6.))
+                .flex_none()
                 .type_label()
                 .text_color(color::MUTED)
-                .child(portrait.draw(session, SMALL))
-                .child(one_line("on-it", format!("{name} is on it")))
-                .into_any_element()
-        }))
-        .when(others > 0, |el| {
-            el.child(quiet(format!("+{others}")).flex_none())
+                .child(status),
+        )
+        .when_some(objective, |el, goal| {
+            el.child(quiet("·".to_owned()).flex_none()).child(
+                one_line("task-objective", goal.title.clone())
+                    .role(Role::Link)
+                    .aria_label(format!("Open objective {}", goal.title))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .text_color(color::MUTED)
+                    .type_label()
+                    .hover(|s| s.text_color(color::TEXT).underline())
+                    .focus_visible(|s| s.text_color(color::TEXT).underline())
+                    .on_click(dispatch(crate::keys::InspectRecord(goal.id.clone()))),
+            )
         })
+        .child(div().flex_1())
         .when(readable, |el| {
             let read = Button::new("read", "Read").on_click(dispatch(Read));
-            el.child(hint("Read all of it  space", read))
-                .child(copy_button())
+            el.child(read).child(copy_button())
         })
         .child(more_button("Task details and actions"))
     }
@@ -1327,7 +1383,19 @@ impl Render for Detail {
                     )
             })
             .child(self.bar(margin, window, cx))
-            .child(div().flex_1().min_h_0().child(content))
+            .child({
+                use war_motion::AnimationExt;
+                let key =
+                    SharedString::from(format!("page-{}", self.task_id().unwrap_or_default()));
+                div().flex_1().min_h_0().child(content).with_spring(
+                    key,
+                    war_motion::snap(true).from(false),
+                    |page, phase| {
+                        let shown = phase.0.clamp(0., 1.);
+                        page.opacity(0.72 + 0.28 * shown).top(px(4. * (1. - shown)))
+                    },
+                )
+            })
     }
 }
 

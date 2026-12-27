@@ -56,6 +56,7 @@ impl War {
                 role: Role::Member,
                 issued_at: war.now,
                 expires_at: war.now + 60 * MIN,
+                link_from: None,
             },
             signature: "s".repeat(86),
         };

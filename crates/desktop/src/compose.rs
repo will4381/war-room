@@ -1,13 +1,17 @@
-//! Creation pages for new tasks and projects. They keep drafts until the server confirms the create.
+//! The creation page for tasks. It keeps the draft until the server confirms the create.
 
-use std::{io::Read as _, path::PathBuf, sync::Arc};
+use std::{cmp::Reverse, io::Read as _, path::PathBuf, sync::Arc};
 
 use gpui::{
     App, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, MouseButton,
     Pixels, SharedString, Stateful, Task, Window, div, prelude::*, px,
 };
+use serde::{Deserialize, Serialize};
 use war_client::Error;
-use war_core::{Command, Event, Id, Priority, State, Target, limits};
+use war_core::{
+    Command, Event, Id, Priority, State, Target, Task as Work, TaskStatus, limits,
+    strategy::{Action, Dependency, Node, Objective, ObjectiveStatus, TaskDraft},
+};
 use war_ui::{
     Button, Type, color,
     orb::{Orb, OrbSize, orb},
@@ -22,27 +26,42 @@ use crate::{
     palette::{self, Item},
     portraits::{Face, SMALL},
     room::BAR,
-    session::{Answers, Form, Scope, Session},
+    session::{Answers, Form, Scope, Session, status_word},
 };
 
 /// Below the buttons of a page.
 const PAGE_END: Pixels = px(28.);
 /// The buttons of a page and what is below them. The notices of the window stay above that.
 pub const PAGE_FOOT: Pixels = px(56.);
+/// The part of a draft beside its texts.
+const CHOICES: &str = "choices";
+const HEADING: &str = "New task";
 /// A line on a document page.
 const ROW: Pixels = px(24.);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Purpose {
     NewTask {
-        project_id: Option<Id>,
+        objective_id: Option<Id>,
+        /// A task that must finish first. More can be added on the page.
+        after: Option<Id>,
     },
     FromBriefing {
         project_id: Option<Id>,
         briefing_id: Id,
         reference: Option<war_core::intel::Reference>,
     },
-    NewProject,
+}
+
+/// What is chosen besides the text. It is part of the draft.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Choices {
+    objective_id: Option<Id>,
+    /// Tasks that must finish first.
+    after: Vec<Id>,
+    priority: Priority,
+    work_type: Option<String>,
+    person: Option<Target>,
 }
 
 pub enum ComposeEvent {
@@ -62,10 +81,7 @@ pub struct Composer {
     purpose: Purpose,
     title: Entity<Input>,
     body: Entity<Input>,
-    project_id: Option<Id>,
-    priority: Priority,
-    work_type: Option<String>,
-    person: Option<Target>,
+    choices: Choices,
     error: Option<SharedString>,
     sending: Option<Task<()>>,
 }
@@ -79,10 +95,6 @@ impl Focusable for Composer {
 }
 
 impl Purpose {
-    fn is_project(&self) -> bool {
-        matches!(self, Self::NewProject)
-    }
-
     /// The space above a page. A low window has less to give.
     fn page_top(window: Pixels) -> Pixels {
         window * 0.1
@@ -96,17 +108,17 @@ impl Purpose {
         ["title", "body"].map(|part| self.draft_key(part))
     }
 
-    fn heading(&self) -> &'static str {
+    fn choices(&self) -> Choices {
         match self {
-            Self::NewTask { .. } | Self::FromBriefing { .. } => "New task",
-            Self::NewProject => "New project",
-        }
-    }
-    fn body_limit(&self) -> usize {
-        if self.is_project() {
-            limits::DESCRIPTION_MAX
-        } else {
-            limits::TEXT_MAX
+            Self::NewTask {
+                objective_id,
+                after,
+            } => Choices {
+                objective_id: objective_id.clone(),
+                after: after.iter().cloned().collect(),
+                ..Choices::default()
+            },
+            Self::FromBriefing { .. } => Choices::default(),
         }
     }
 }
@@ -118,19 +130,15 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (label, description, project_id) = match &purpose {
-            Purpose::NewProject => ("Project name", "What is it for? (optional)", None),
-            Purpose::NewTask { project_id } | Purpose::FromBriefing { project_id, .. } => (
-                "Task title",
-                "Describe the work, and when it is done (optional)",
-                project_id.clone(),
-            ),
-        };
-        let title = cx.new(|cx| Input::new(purpose.heading(), window, cx).label(label));
+        let title = cx.new(|cx| Input::new(HEADING, window, cx).label("Task title"));
         let body = cx.new(|cx| {
-            Input::new(description, window, cx)
-                .fill_height()
-                .label("Description")
+            Input::new(
+                "Describe the work, and when it is done (optional)",
+                window,
+                cx,
+            )
+            .fill_height()
+            .label("Description")
         });
         for (part, input) in [("title", &title), ("body", &body)] {
             if let Some(text) = session.read(cx).draft(&purpose.draft_key(part)).cloned() {
@@ -146,14 +154,21 @@ impl Composer {
             focus: cx.focus_handle(),
             title,
             body,
-            project_id,
-            priority: Priority::Normal,
-            work_type: None,
-            person: None,
+            choices: purpose.choices(),
             error: None,
             sending: None,
             purpose,
         };
+        // Without a text there is no draft, only what a sent one may have left behind.
+        if this.has_draft(cx)
+            && let Some(kept) = this
+                .session
+                .read(cx)
+                .draft(&this.purpose.draft_key(CHOICES))
+            && let Ok(kept) = serde_json::from_str(kept)
+        {
+            this.choices = kept;
+        }
         // It may have been sent before it was closed, or before another workspace was open.
         let session = this.session.read(cx);
         let form = this.purpose.form();
@@ -203,7 +218,10 @@ impl Composer {
     fn changed(&mut self, cx: &mut Context<Self>) {
         let (title, body) = self.texts(cx);
         let [title_key, body_key] = self.purpose.form();
+        let key = self.purpose.draft_key(CHOICES);
+        let choices = serde_json::to_string(&self.choices).unwrap_or_default();
         self.session.update(cx, |session, _| {
+            session.set_draft(key, choices);
             session.set_draft(title_key, title);
             session.set_draft(body_key, body);
         });
@@ -227,56 +245,87 @@ impl Composer {
     fn command(&self, cx: &gpui::App) -> Result<Command, SharedString> {
         let (title, body) = self.texts(cx);
         if title.is_empty() {
-            return Err(if self.purpose.is_project() {
-                "A project needs a name."
-            } else {
-                "A task needs a title."
-            }
-            .into());
+            return Err("A task needs a title.".into());
         }
-        Ok(match &self.purpose {
-            Purpose::NewTask { .. } if self.work_type.is_some() => {
-                let state = self.session.read(cx).state();
-                if !self
-                    .work_types(&state)
-                    .contains(self.work_type.as_ref().unwrap())
-                {
-                    return Err("Routing changed. Choose the work type again.".into());
-                }
-                Command::Ops(Box::new(war_core::ops::Action::CreateTask {
-                    title,
-                    body,
-                    project_id: self.project_id.clone(),
-                    priority: self.priority,
-                    assignee: self.person.clone(),
-                    work_type: self.work_type.clone(),
-                }))
-            }
-            Purpose::NewTask { .. } => Command::CreateTask {
-                title,
-                body,
-                project_id: self.project_id.clone(),
-                priority: self.priority,
-                assignee: self.person.clone(),
-            },
-            Purpose::FromBriefing {
-                briefing_id,
-                reference,
-                ..
-            } => Command::Intel(Box::new(war_core::intel::Action::Convert(
+        let state = self.session.read(cx).state();
+        let Choices {
+            objective_id,
+            after,
+            priority,
+            work_type,
+            person: assignee,
+        } = self.choices.clone();
+        if let Purpose::FromBriefing {
+            briefing_id,
+            reference,
+            project_id,
+        } = &self.purpose
+        {
+            // Nobody can see or change this one here, so an archived one must not be in the way.
+            let usable = |id: &Id| {
+                let project = state.projects.get(id);
+                project.is_some_and(|p| p.archived_at.is_none())
+            };
+            return Ok(Command::Intel(Box::new(war_core::intel::Action::Convert(
                 war_core::intel::Convert {
                     briefing_id: briefing_id.clone(),
                     reference: reference.clone(),
                     title,
                     body,
-                    project_id: self.project_id.clone(),
-                    priority: self.priority,
-                    assignee: self.person.clone(),
+                    project_id: project_id.clone().filter(usable),
+                    priority,
+                    assignee,
                 },
-            ))),
-            Purpose::NewProject => Command::CreateProject {
-                name: title,
-                description: body,
+            ))));
+        }
+        if work_type
+            .as_ref()
+            .is_some_and(|kind| !self.work_types(&state).contains(kind))
+        {
+            return Err("Routing changed. Choose the work type again.".into());
+        }
+        if objective_id.is_some() || !after.is_empty() {
+            // It would wait forever.
+            let mut tasks = after.iter().filter_map(|id| state.tasks.get(id));
+            if let Some(task) = tasks.find(|t| t.status == TaskStatus::Cancelled) {
+                return Err(format!(
+                    "#{} was cancelled. Remove it from what this task waits for.",
+                    task.number
+                )
+                .into());
+            }
+            let depends_on = after.into_iter().map(|id| Dependency {
+                on: Node::Task(id),
+                optional: false,
+            });
+            return Ok(Command::Strategy(Box::new(Action::add_task(
+                TaskDraft {
+                    title,
+                    body,
+                    priority,
+                    assignee,
+                    objective_id,
+                    depends_on: depends_on.collect(),
+                    ..TaskDraft::default()
+                },
+                work_type,
+            ))));
+        }
+        Ok(match work_type {
+            Some(kind) => Command::Ops(Box::new(war_core::ops::Action::CreateTask {
+                title,
+                body,
+                project_id: None,
+                priority,
+                assignee,
+                work_type: Some(kind),
+            })),
+            None => Command::CreateTask {
+                title,
+                body,
+                project_id: None,
+                priority,
+                assignee,
             },
         })
     }
@@ -338,8 +387,7 @@ impl Composer {
         let Some(path) = paths.paths().first().cloned() else {
             return;
         };
-        let limit = self.purpose.body_limit();
-        let text = cx.background_spawn(async move { read_text(path, limit) });
+        let text = cx.background_spawn(async move { read_text(path, limits::TEXT_MAX) });
         cx.spawn(async move |this, cx| {
             let text = text.await;
             this.update(cx, |this, cx| {
@@ -365,6 +413,24 @@ impl Composer {
 
     // ------------------------------------------------------------ choices
 
+    /// What was sent stays as it was until there is an answer.
+    fn is_locked(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        self.sending.is_some() || session.unsure(&self.purpose.form()).is_some()
+    }
+
+    fn pick(&self, question: &'static str, items: Vec<Item>, cx: &mut Context<Self>) {
+        if !self.is_locked(cx) {
+            cx.emit(ComposeEvent::Pick(question, items));
+        }
+    }
+
+    fn choose(&mut self, edit: impl FnOnce(&mut Choices), cx: &mut Context<Self>) {
+        edit(&mut self.choices);
+        self.changed(cx);
+        cx.notify();
+    }
+
     fn pick_people(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let state = session.state();
@@ -373,17 +439,108 @@ impl Composer {
             session,
             &state,
             Some("Nobody yet"),
-            std::slice::from_ref(&self.person),
+            std::slice::from_ref(&self.choices.person),
             move |target, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.person = target;
-                    this.error = None;
-                    cx.notify();
-                })
-                .ok();
+                this.update(cx, |this, cx| this.choose(|c| c.person = target, cx))
+                    .ok();
             },
         );
-        cx.emit(ComposeEvent::Pick("Assignee", items));
+        self.pick("Assignee", items, cx);
+    }
+
+    /// Open objectives that this person answers for. The server refuses new tasks in the others.
+    fn objectives<'a>(&self, state: &'a State, cx: &App) -> Vec<&'a Objective> {
+        let session = self.session.read(cx);
+        let me = session.me();
+        let admin = war_core::authorize(state, &me.identity_id, session.now())
+            .is_ok_and(|access| access.is_admin());
+        let mut open: Vec<_> = state
+            .strategy
+            .objectives
+            .values()
+            .filter(|o| !o.status.is_closed())
+            .filter(|o| {
+                admin
+                    || o.created_by.as_target().includes(me)
+                    || o.responsible.iter().any(|t| t.includes(me))
+            })
+            .collect();
+        open.sort_by_cached_key(|o| {
+            (
+                o.status == ObjectiveStatus::Proposed,
+                o.title.to_lowercase(),
+            )
+        });
+        open
+    }
+
+    fn pick_objective(&mut self, cx: &mut Context<Self>) {
+        let state = self.session.read(cx).state();
+        let item = |label: SharedString, id: Option<Id>| {
+            let this = cx.weak_entity();
+            let checked = id == self.choices.objective_id;
+            Item::new(label, move |_, cx| {
+                let id = id.clone();
+                // A prerequisite still matters after moving the task.
+                let edit = |c: &mut Choices| c.objective_id = id;
+                this.update(cx, |this, cx| this.choose(edit, cx)).ok();
+            })
+            .checked(checked)
+        };
+        let mut items = vec![item("No objective".into(), None)];
+        items.extend(self.objectives(&state, cx).into_iter().map(|o| {
+            let proposed = o.status == ObjectiveStatus::Proposed;
+            item(o.title.clone().into(), Some(o.id.clone())).detail(if proposed {
+                "Proposed"
+            } else {
+                ""
+            })
+        }));
+        self.pick("Which objective?", items, cx);
+    }
+
+    /// Each choice adds or removes one task. Those of the same objective come first.
+    fn pick_after(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let (state, now) = (session.state(), session.now());
+        let after = &self.choices.after;
+        let around = |task: &Work| {
+            let plan = state.strategy.plans.get(&task.id);
+            plan.and_then(|plan| plan.objective_id.as_ref())
+        };
+        let inside = |task: &Work| around(task) == self.choices.objective_id.as_ref();
+        let mut tasks: Vec<_> = state
+            .tasks
+            .values()
+            .filter(|t| !t.status.is_closed() || after.contains(&t.id))
+            .collect();
+        tasks.sort_by_key(|t| (!inside(t), Reverse(t.number)));
+        let this = cx.weak_entity();
+        let clear = Item::new("Nothing", move |_, cx| {
+            this.update(cx, |this, cx| this.choose(|c| c.after.clear(), cx))
+                .ok();
+        })
+        .checked(after.is_empty());
+        let tasks = tasks.into_iter().map(|task| {
+            let (this, id) = (cx.weak_entity(), task.id.clone());
+            let detail: SharedString = if inside(task) {
+                status_word(task.status_at(now)).into()
+            } else {
+                let objective = around(task).and_then(|id| state.strategy.objectives.get(id));
+                objective.map_or("No objective".into(), |o| o.title.clone().into())
+            };
+            Item::new(format!("#{} {}", task.number, task.title), move |_, cx| {
+                let edit = |c: &mut Choices| match c.after.iter().position(|known| *known == id) {
+                    Some(at) => drop(c.after.remove(at)),
+                    None => c.after.push(id.clone()),
+                };
+                this.update(cx, |this, cx| this.choose(edit, cx)).ok();
+            })
+            .detail(detail)
+            .checked(after.contains(&task.id))
+        });
+        let items = std::iter::once(clear).chain(tasks).collect();
+        self.pick("Which tasks must finish first?", items, cx);
     }
 
     // Offer configured labels only. A mistyped or silently reset label could
@@ -394,12 +551,21 @@ impl Composer {
             .policies
             .values()
             .filter(|p| {
-                self.person
+                self.choices
+                    .person
                     .as_ref()
                     .is_none_or(|t| p.member_id == t.member_id)
             })
             .flat_map(|p| &p.rules)
-            .filter(|r| r.project_id.is_none() || r.project_id == self.project_id)
+            .filter(|r| {
+                r.project_id.is_none()
+                    || self
+                        .choices
+                        .objective_id
+                        .as_ref()
+                        .and_then(|id| state.strategy.objectives.get(id))
+                        .is_some_and(|goal| goal.project_id == r.project_id)
+            })
             .filter_map(|r| r.work_type.clone())
             .collect()
     }
@@ -411,92 +577,47 @@ impl Composer {
             .map(|kind| {
                 let this = cx.weak_entity();
                 let label = kind.clone().unwrap_or_else(|| "No work type".into());
-                let checked = kind == self.work_type;
+                let checked = kind == self.choices.work_type;
                 Item::new(label, move |_, cx| {
-                    this.update(cx, |form, cx| {
-                        form.work_type = kind.clone();
-                        form.error = None;
-                        cx.notify();
-                    })
-                    .ok();
+                    let kind = kind.clone();
+                    this.update(cx, |this, cx| this.choose(|c| c.work_type = kind, cx))
+                        .ok();
                 })
                 .checked(checked)
             })
             .collect();
-        cx.emit(ComposeEvent::Pick("Work type", items));
-    }
-
-    fn pick_project(&mut self, cx: &mut Context<Self>) {
-        let state = self.session.read(cx).state();
-        let this = cx.weak_entity();
-        let items = palette::projects(
-            &state,
-            Some("No project"),
-            self.project_id.as_ref(),
-            move |id, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.project_id = id;
-                    cx.notify();
-                })
-                .ok();
-            },
-        );
-        cx.emit(ComposeEvent::Pick("Which project?", items));
+        self.pick("Work type", items, cx);
     }
 
     fn pick_priority(&mut self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
-        let items = palette::priorities(Some(self.priority), move |priority, _, cx| {
-            this.update(cx, |this, cx| {
-                this.priority = priority;
-                cx.notify();
-            })
-            .ok();
+        let items = palette::priorities(Some(self.choices.priority), move |priority, _, cx| {
+            this.update(cx, |this, cx| this.choose(|c| c.priority = priority, cx))
+                .ok();
         });
-        cx.emit(ComposeEvent::Pick("How urgent is it?", items));
+        self.pick("How urgent is it?", items, cx);
     }
 
     // ------------------------------------------------------------ drawing
 
     fn send_label(&self, cx: &App) -> &'static str {
-        let session = self.session.read(cx);
-        match &self.purpose {
-            purpose if session.unsure(&purpose.form()).is_some() => "Retry",
-            Purpose::NewTask { .. } | Purpose::FromBriefing { .. } => "Create task",
-            Purpose::NewProject => "Create project",
+        match self.session.read(cx).unsure(&self.purpose.form()) {
+            Some(_) => "Retry",
+            None => "Create task",
         }
     }
 
     /// What the text needs besides words.
-    fn options(&self, state: &State, cx: &mut Context<Self>) -> Option<Div> {
+    fn options(&self, state: &State, cx: &mut Context<Self>) -> Div {
         let session = self.session.read(cx);
-        if self.purpose.is_project() {
-            return None;
-        }
-        let project = self
-            .project_id
-            .as_ref()
-            .and_then(|id| state.projects.get(id))
-            .map(|p| p.name.clone().into());
-        let project = change("project", "Project", project, "None")
-            .on_click(cx.listener(|this, _, _, cx| this.pick_project(cx)));
-        let person = self
-            .person
-            .as_ref()
-            .map(|target| session.whom(state, target));
-        let face = self
-            .person
-            .as_ref()
-            .map(|target| Face::target(state, Some(target)));
-        let person = change("person", "Assignee", person, "Nobody")
-            .on_click(cx.listener(|this, _, _, cx| this.pick_people(cx)));
-        let priority = change(
-            "priority",
-            "Priority",
-            Some(priority_word(self.priority).into()),
-            "",
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.pick_priority(cx)));
+        let Choices {
+            objective_id,
+            after,
+            priority,
+            work_type,
+            person,
+        } = &self.choices;
+        let new = matches!(self.purpose, Purpose::NewTask { .. });
         let named = |name, face: Option<Face>, value: Stateful<Div>| {
             div()
                 .flex()
@@ -512,37 +633,75 @@ impl Composer {
                         .children(face.map(|face| face.draw(session, SMALL))),
                 )
         };
-        let typed = matches!(self.purpose, Purpose::NewTask { .. })
-            && (self.work_type.is_some() || !self.work_types(state).is_empty());
-        // One line. The name of a project is what gives way.
-        Some(
-            div()
-                .flex()
-                .gap(px(if typed { 12. } else { 20. }))
-                .child(named("Project", None, project))
-                .child(
-                    named(
-                        "Assignee",
-                        face,
-                        person.max_w(px(if typed { 120. } else { 200. })),
-                    )
-                    .flex_none(),
-                )
-                .child(named("Priority", None, priority).flex_none())
-                .when(typed, |el| {
-                    el.child(
-                        change(
-                            "kind",
-                            "Work type",
-                            self.work_type.clone().map(Into::into),
-                            "Work type",
-                        )
-                        .max_w(px(120.))
-                        .flex_none()
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_work_type(cx))),
-                    )
-                }),
+
+        let objective: Option<SharedString> = objective_id.as_ref().map(|id| {
+            let objective = state.strategy.objectives.get(id);
+            objective.map_or("Unknown objective".into(), |o| o.title.clone().into())
+        });
+        let offered = new && (objective.is_some() || !self.objectives(state, cx).is_empty());
+        let objective = offered.then(|| {
+            change("objective", "Objective", objective, "None")
+                .on_click(cx.listener(|this, _, _, cx| this.pick_objective(cx)))
+        });
+        // Nothing that was chosen is ever out of sight.
+        let waits = (objective_id.is_some() || !after.is_empty()).then(|| {
+            let names = after.iter().map(|id| match state.tasks.get(id) {
+                Some(task) if after.len() == 1 => format!("#{} {}", task.number, task.title),
+                Some(task) => format!("#{}", task.number),
+                None => "Unknown task".into(),
+            });
+            let names = names.collect::<Vec<_>>().join(", ");
+            let names = (!names.is_empty()).then(|| names.into());
+            change("after", "Waits for", names, "Nothing")
+                .on_click(cx.listener(|this, _, _, cx| this.pick_after(cx)))
+        });
+        let face = person
+            .as_ref()
+            .map(|target| Face::target(state, Some(target)));
+        let person = person.as_ref().map(|target| session.whom(state, target));
+        let person = change("person", "Assignee", person, "Nobody")
+            .on_click(cx.listener(|this, _, _, cx| this.pick_people(cx)));
+        let priority = change(
+            "priority",
+            "Priority",
+            Some(priority_word(*priority).into()),
+            "",
         )
+        .on_click(cx.listener(|this, _, _, cx| this.pick_priority(cx)));
+        let typed = new && (work_type.is_some() || !self.work_types(state).is_empty());
+        let kind = typed.then(|| {
+            change(
+                "kind",
+                "Work type",
+                work_type.clone().map(Into::into),
+                "Work type",
+            )
+            .max_w(px(120.))
+            .flex_none()
+            .on_click(cx.listener(|this, _, _, cx| this.pick_work_type(cx)))
+        });
+        // The title of the objective is what gives way.
+        let line = div()
+            .flex()
+            .gap(px(if typed { 12. } else { 20. }))
+            .children(objective.map(|value| named("Objective", None, value)))
+            .child(
+                named(
+                    "Assignee",
+                    face,
+                    person.max_w(px(if typed { 120. } else { 200. })),
+                )
+                .flex_none(),
+            )
+            .child(named("Priority", None, priority).flex_none())
+            .children(kind);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(self.is_locked(cx), |el| el.opacity(0.5))
+            .child(line)
+            .children(waits.map(|value| div().flex().child(named("Waits for", None, value))))
     }
 
     /// The way out and the way on, side by side.
@@ -694,9 +853,9 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.session.read(cx).state();
         let page = Page {
-            heading: self.purpose.heading(),
+            heading: HEADING,
             title: &self.title,
-            options: self.options(&state, cx),
+            options: Some(self.options(&state, cx)),
             body: &self.body,
             body_label: None,
             error: self.error.clone(),
@@ -747,8 +906,13 @@ mod tests {
     use super::*;
     use crate::{
         demo::{self, Scene},
-        keys::{self, NewProject, NewTask},
+        keys::{self, NewTask},
         room::Room,
+    };
+
+    const NEW_TASK: Purpose = Purpose::NewTask {
+        objective_id: None,
+        after: None,
     };
 
     /// The room of the demo workspace, with the keys of the app.
@@ -812,13 +976,13 @@ mod tests {
         cx.simulate_modifiers_change(Modifiers::none());
     }
 
-    fn projects(session: &Entity<Session>, cx: &mut VisualTestContext) -> Vec<String> {
+    fn tasks(session: &Entity<Session>, cx: &mut VisualTestContext) -> Vec<String> {
         session.read_with(cx, |session, _| {
             session
                 .state()
-                .projects
+                .tasks
                 .values()
-                .map(|p| p.name.clone())
+                .map(|t| t.title.clone())
                 .collect()
         })
     }
@@ -840,23 +1004,17 @@ mod tests {
         };
         for (width, height) in [(1180., 760.), (760., 480.)] {
             cx.simulate_resize(size(px(width), px(height)));
-            for project in [true, false] {
-                if project {
-                    cx.dispatch_action(NewProject)
-                } else {
-                    cx.dispatch_action(NewTask)
-                }
-                cx.run_until_parked();
-                check(width, height, "empty", cx);
-                send(cx);
-                check(width, height, "with an error", cx);
-                cx.simulate_keystrokes("enter");
-                cx.simulate_input(&"line\n".repeat(80));
-                check(width, height, "with a long text", cx);
-                // A draft would still be there in the next window.
-                cx.simulate_keystrokes("cmd-a backspace escape");
-                assert!(sheet(cx).is_none());
-            }
+            cx.dispatch_action(NewTask);
+            cx.run_until_parked();
+            check(width, height, "empty", cx);
+            send(cx);
+            check(width, height, "with an error", cx);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input(&"line\n".repeat(80));
+            check(width, height, "with a long text", cx);
+            // A draft would still be there in the next window.
+            cx.simulate_keystrokes("cmd-a backspace escape");
+            assert!(sheet(cx).is_none());
         }
 
         cx.simulate_resize(size(px(1180.), px(760.)));
@@ -876,7 +1034,7 @@ mod tests {
     #[gpui::test]
     fn a_click_on_the_page_goes_to_the_text(cx: &mut TestAppContext) {
         let (session, cx) = open(Scene::Tasks, 1180., 760., cx);
-        cx.dispatch_action(NewProject);
+        cx.dispatch_action(NewTask);
         cx.run_until_parked();
         let (page, buttons) = sheet(cx).unwrap();
         for (at, text) in [
@@ -888,7 +1046,7 @@ mod tests {
             cx.simulate_input(text);
         }
         let draft = |part| {
-            let key = Purpose::NewProject.draft_key(part);
+            let key = NEW_TASK.draft_key(part);
             session.read_with(cx, |session, _| session.draft(&key).cloned())
         };
         assert_eq!(draft("title").as_deref(), Some("title"));
@@ -900,13 +1058,13 @@ mod tests {
         let (session, cx) = open(Scene::Tasks, 1180., 760., cx);
         cx.dispatch_action(NewTask);
         cx.simulate_input("Draft");
-        // Title, three choices, text, two buttons, and around again.
-        for _ in 0..7 {
+        // Title, two choices, text, two buttons, and around again. There is no objective here.
+        for _ in 0..6 {
             cx.simulate_keystrokes("tab");
         }
         cx.simulate_input("ed");
         let draft = |session: &Entity<Session>, cx: &mut VisualTestContext| {
-            let key = Purpose::NewTask { project_id: None }.draft_key("title");
+            let key = NEW_TASK.draft_key("title");
             session.read_with(cx, |session, _| session.draft(&key).cloned())
         };
         assert_eq!(draft(&session, cx).as_deref(), Some("Drafted"));
@@ -930,20 +1088,21 @@ mod tests {
     fn command_return_sends_from_every_field(cx: &mut TestAppContext) {
         let (session, cx) = open(Scene::Empty, 1180., 760., cx);
         for (name, tabs) in [
-            ("From the name", 0),
-            ("From the text", 1),
-            ("From a button", 2),
+            ("From the title", 0),
+            ("From a choice", 1),
+            ("From the text", 3),
+            ("From a button", 4),
         ] {
-            cx.dispatch_action(NewProject);
+            cx.dispatch_action(NewTask);
             cx.run_until_parked();
             send(cx);
-            assert!(sheet(cx).is_some(), "a project needs a name");
+            assert!(sheet(cx).is_some(), "a task needs a title");
             cx.simulate_input(name);
             (0..tabs).for_each(|_| cx.simulate_keystrokes("tab"));
             send(cx);
             assert!(sheet(cx).is_none());
             assert!(
-                projects(&session, cx).iter().any(|project| project == name),
+                tasks(&session, cx).iter().any(|task| task == name),
                 "{name}"
             );
         }

@@ -1,8 +1,9 @@
-//! The open workspace: four lists, the detail beside them, and the keys that move between the two.
+//! Objectives, tasks and the personal queue share one workspace and keyboard focus.
 
 mod briefing;
 mod navigation;
 mod operations;
+mod planning;
 use operations::{MAP, Surface};
 
 use std::collections::HashSet;
@@ -25,13 +26,13 @@ use war_ui::{
 use crate::{
     app::drag_area,
     compose::{ComposeEvent, Composer, PAGE_FOOT, Purpose},
-    detail::{Detail, Subject},
+    detail::{Detail, DetailEvent, Subject},
     input::{Input, InputEvent},
     keys::*,
     layout_probe::LayoutProbe,
     lists::{self, Filter, Row, Scene, View},
-    look::{GLYPH, hint, leading, nav, one_line},
-    palette::{self, Item, Palette},
+    look::{GLYPH, hint, leading, one_line},
+    palette::{Item, Palette},
     portraits::{Face, SMALL},
     session::{Notice, Person, Session, SessionEvent, status_word},
     settings::{Section, Settings},
@@ -76,9 +77,18 @@ pub struct Room {
     session: Entity<Session>,
     focus: FocusHandle,
     view: View,
-    panes: [Pane; 4],
-    /// Things in the inbox that nobody has set aside.
-    waiting: usize,
+    panes: [Pane; View::ALL.len()],
+    last_objective: Option<Id>,
+    last_step: Option<Id>,
+    from_tree: bool,
+    /// Back from an invitation or the inbox should restore the tree, even
+    /// though there's still a task list mounted underneath the workspace.
+    return_to_tree: bool,
+    /// Personal requests, including decisions, reviews and blocked agent runs.
+    waiting: Vec<war_core::intel::Attention>,
+    // The queue keeps its scroll position while a task is open.
+    from_queue: Option<gpui::ScrollHandle>,
+    requests: lists::Requests,
     catch_up: Option<briefing::Shortcut>,
     /// Nothing in the list on screen has a document to show beside it.
     solo: bool,
@@ -102,8 +112,14 @@ pub struct Room {
 }
 
 impl Focusable for Room {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match (&self.palette, &self.composer, &self.settings) {
+            (Some((palette, _)), _, _) => palette.focus_handle(cx),
+            (None, Some(composer), _) => composer.focus_handle(cx),
+            (None, None, _) if self.surface.is_some() => self.surface_focus(cx),
+            (None, None, Some(settings)) => settings.focus_handle(cx),
+            (None, None, None) => self.focus.clone(),
+        }
     }
 }
 
@@ -123,12 +139,7 @@ impl Room {
         })
         .detach();
 
-        let placeholders = [
-            Some("Filter the inbox"),
-            Some("Filter projects"),
-            Some("Filter tasks"),
-            None,
-        ];
+        let placeholders = [Some("Search tasks"), Some("Search inbox"), None];
         let panes = placeholders.map(|placeholder| {
             let input = placeholder.map(|placeholder| {
                 let input = cx.new(|cx| Input::new(placeholder, window, cx));
@@ -145,12 +156,23 @@ impl Room {
             }
         });
         let detail = cx.new(|cx| Detail::new(session.clone(), window, cx));
+        cx.subscribe_in(&detail, window, |this, _, event, window, cx| match event {
+            DetailEvent::Deploy(id) => this.go_operators(Some(id.clone()), window, cx),
+            DetailEvent::Refocus => this.refocus(window, cx),
+        })
+        .detach();
         let mut this = Self {
             session,
             focus: cx.focus_handle(),
-            view: View::Inbox,
+            view: View::Tasks,
+            last_objective: None,
+            last_step: None,
+            from_tree: false,
+            return_to_tree: false,
             panes,
-            waiting: 0,
+            waiting: Vec::new(),
+            from_queue: None,
+            requests: lists::Requests::new(),
             catch_up: None,
             solo: false,
             detail,
@@ -167,8 +189,8 @@ impl Room {
             navigation: None,
             wave: Wave::default(),
         };
+        this.open_objectives(None, false, window, cx);
         this.sync(cx);
-        window.focus(&this.focus, cx);
         this
     }
 
@@ -178,14 +200,7 @@ impl Room {
 
     /// Where keys go when the control that had them is gone.
     pub fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = match (&self.palette, &self.composer, &self.settings) {
-            (Some((palette, _)), _, _) => palette.focus_handle(cx),
-            (None, Some(composer), _) => composer.focus_handle(cx),
-            (None, None, _) if self.surface.is_some() => self.surface_focus(cx),
-            (None, None, Some(settings)) => settings.focus_handle(cx),
-            (None, None, None) => self.focus.clone(),
-        };
-        window.focus(&handle, cx);
+        window.focus(&self.focus_handle(cx), cx);
     }
 
     /// Rebuilds the list on screen after a change, and keeps the selection where it was.
@@ -200,9 +215,22 @@ impl Room {
         }
         let pane = &self.panes[view as usize];
         let more = self.more && state.activity.front().is_some_and(|a| a.seq > 1);
-        let rows = lists::rows(view, session, &state, &pane.filter, &self.earlier, more);
         let inbox = war_core::inbox(&state, session.me(), session.now(), false);
-        self.waiting = inbox.iter().filter(|item| !item.acked).count();
+        self.requests = lists::personal_requests(session, &state, &inbox);
+        let rows = lists::rows(
+            view,
+            session,
+            &state,
+            &pane.filter,
+            &self.earlier,
+            more,
+            &self.requests,
+        );
+        let requests = war_core::intel::requests(&state, inbox, session.me(), session.now());
+        self.waiting = briefing::requests(session, &state, &requests)
+            .into_iter()
+            .cloned()
+            .collect();
         if view == View::Inbox {
             self.catch_up = briefing::shortcut(session, &state);
         }
@@ -224,7 +252,8 @@ impl Room {
             (pane.index, pane.selected) = (0, None);
         }
         // Nothing that somebody else does takes a text away while the user reads or writes.
-        if !self.is_pinned(cx) {
+        // Opening an objective shouldn't fetch a submission from the hidden task list.
+        if self.surface.is_none() && self.settings.is_none() && !self.is_pinned(cx) {
             self.show_selected(cx);
         }
         cx.notify();
@@ -234,6 +263,7 @@ impl Room {
         self.in_detail
             || self.palette.is_some()
             || self.composer.is_some()
+            || self.detail.read(cx).is_writing()
             || self.detail.read(cx).is_reading()
     }
 
@@ -249,21 +279,9 @@ impl Room {
                 Some(item.subject_id.clone()),
             ),
             Some(Row::Task(id)) => (Subject::Task(id.clone()), None),
-            Some(Row::Project(id)) => (Subject::Project(id.clone()), None),
-            Some(Row::Event(event)) => match (&event.task_id, &event.project_id) {
-                (Some(task), _) => (Subject::Task(task.clone()), Some(event.subject_id.clone())),
-                (None, _)
-                    if self
-                        .session
-                        .read(cx)
-                        .state()
-                        .projects
-                        .contains_key(&event.subject_id) =>
-                {
-                    (Subject::Project(event.subject_id.clone()), None)
-                }
-                _ => (Subject::Nothing, None),
-            },
+            Some(Row::Event(event)) if let Some(id) = &event.task_id => {
+                (Subject::Task(id.clone()), Some(event.subject_id.clone()))
+            }
             _ => (Subject::Nothing, None),
         };
         self.detail
@@ -331,21 +349,15 @@ impl Room {
     }
 
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.from_tree = false;
+        self.from_queue = None;
+        self.return_to_tree = false;
         self.navigation = None;
         self.palette = None;
         if self.view != view || self.settings.is_some() || self.surface.is_some() {
             crate::audio::play(crate::audio::Cue::Navigate, cx);
         }
-        if self.settings.is_none() {
-            let from = if matches!(self.surface, Some(Surface::Map(_))) {
-                MAP
-            } else {
-                self.view as usize
-            };
-            if from != view as usize {
-                self.wave.start(from, view as usize, window, cx);
-            }
-        }
+        self.transition_to(view.wave_index(), window, cx);
         self.leave_surface(cx);
         self.settings = None;
         self.in_detail = false;
@@ -368,16 +380,28 @@ impl Room {
                 _ => false,
             })
         };
+        let from_tree = matches!(self.surface, Some(Surface::Map(_)));
+        let queue = match &self.surface {
+            Some(Surface::Briefing {
+                scroll,
+                updates: false,
+                ..
+            }) => Some(scroll.clone()),
+            _ => None,
+        };
+        let view = if from_tree || queue.is_some() {
+            View::Tasks
+        } else {
+            self.view
+        };
+        self.go(view, window, cx);
         let mut index = here(self.pane());
-        self.go(self.view, window, cx);
         if index.is_none() {
             let state = self.session.read(cx).state();
             let Some(task) = state.tasks.get(&id) else {
                 return;
             };
-            let keep = self.view == View::Projects;
             let filter = Filter {
-                project_id: task.project_id.clone().filter(|_| keep),
                 closed: task.status.is_closed(),
                 ..Filter::default()
             };
@@ -387,6 +411,9 @@ impl Room {
         }
         if let Some(index) = index {
             self.select(index, cx);
+            self.in_detail = self.view == View::Inbox;
+            self.from_tree = from_tree;
+            self.from_queue = queue;
         }
     }
 
@@ -557,19 +584,16 @@ impl Room {
             let edit: Edit = Box::new(move |f| f.status = (!on).then_some(status));
             facets.push((status_word(status).into(), "Status", on, edit, None));
         }
-        let mut projects: Vec<_> = state
-            .projects
-            .values()
-            .filter(|p| p.archived_at.is_none())
-            .collect();
-        projects.sort_by_cached_key(|p| p.name.to_lowercase());
-        for project in projects {
-            let (on, id) = (
-                filter.project_id.as_ref() == Some(&project.id),
-                project.id.clone(),
-            );
-            let edit: Edit = Box::new(move |f| f.project_id = (!on).then(|| id.clone()));
-            facets.push((project.name.clone().into(), "Project", on, edit, None));
+        let mut goals: Vec<_> = state.strategy.objectives.values().collect();
+        goals.sort_by_cached_key(|goal| goal.title.to_lowercase());
+        for goal in goals {
+            let on = filter.objective_id.as_ref() == Some(&goal.id);
+            let id = goal.id.clone();
+            let edit: Edit = Box::new(move |f| {
+                f.project_id = None;
+                f.objective_id = (!on).then(|| id.clone());
+            });
+            facets.push((goal.title.clone().into(), "Objective", on, edit, None));
         }
         for member in state
             .members
@@ -680,7 +704,7 @@ impl Room {
                 ComposeEvent::Close => {
                     this.close_composer(cx);
                     this.sync(cx);
-                    window.focus(&this.focus, cx);
+                    this.refocus(window, cx);
                 }
                 ComposeEvent::Done(event) => this.composed(event, window, cx),
                 ComposeEvent::Pick(question, items) => {
@@ -705,42 +729,52 @@ impl Room {
     }
 
     fn composed(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composer) = self.composer.take() else {
+        if self.composer.take().is_none() {
             return;
-        };
-        let id = event.op_id.clone();
-        let text = match composer.read(cx).purpose() {
-            Purpose::NewTask { .. } | Purpose::FromBriefing { .. } => {
-                self.show_task(id, window, cx);
-                "Task created."
-            }
-            Purpose::NewProject => {
-                self.go(View::Projects, window, cx);
-                let created = self
-                    .pane()
-                    .rows
-                    .iter()
-                    .position(|row| matches!(row, Row::Project(p) if *p == id));
-                if let Some(index) = created {
-                    self.select(index, cx);
-                }
-                "Project created."
-            }
-        };
-        let notice = Notice::info(text);
-        self.session
-            .update(cx, |session, cx| session.set_notice(Some(notice), cx));
+        }
+        let id = event
+            .activity
+            .task_id
+            .clone()
+            .unwrap_or_else(|| event.op_id.clone());
+        let state = self.session.read(cx).state();
+        if let Some(Surface::Map(tree)) = &self.surface
+            && let Some(goal) = state
+                .strategy
+                .plans
+                .get(&id)
+                .and_then(|p| p.objective_id.clone())
+        {
+            tree.update(cx, |tree, cx| tree.show_step(goal, Some(id), cx));
+            self.refocus(window, cx);
+        } else {
+            self.show_task(id, window, cx);
+        }
         self.sync(cx);
-        window.focus(&self.focus, cx);
     }
 
     fn new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let project_id = match self.detail.read(cx).subject() {
-            Subject::Project(id) => Some(id.clone()),
-            _ if self.view == View::Tasks => self.pane().filter.project_id.clone(),
+        let objective_id = match &self.surface {
+            Some(Surface::Map(tree)) => tree.read(cx).editable_objective(cx),
+            None if self.view == View::Tasks => self.pane().filter.objective_id.clone(),
             _ => None,
         };
-        self.compose(Purpose::NewTask { project_id }, window, cx);
+        self.compose(
+            Purpose::NewTask {
+                objective_id,
+                after: None,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn new_objective(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_composer(cx);
+        self.go_map(None, window, cx);
+        if let Some(Surface::Map(tree)) = &self.surface {
+            tree.update(cx, |tree, cx| tree.create(window, cx));
+        }
     }
 
     // ------------------------------------------------------------ palette
@@ -789,40 +823,6 @@ impl Room {
         let detail = self.detail.read(cx);
         match detail.subject() {
             Subject::Nothing => {}
-            Subject::Project(id) => {
-                let mut items = Vec::new();
-                let Some(project) = state.projects.get(id) else {
-                    return;
-                };
-                if project.archived_at.is_none() {
-                    items.push(action("Add task", NewTask).key("N"));
-                }
-                // Even a read-only archived project can be opened in the Tasks list.
-                let project_id = id.clone();
-                let this = cx.weak_entity();
-                items.insert(
-                    0,
-                    Item::new("View tasks", move |window, cx| {
-                        this.update(cx, |this, cx| {
-                            this.edit_filter(
-                                |filter| {
-                                    *filter = Filter {
-                                        project_id: Some(project_id.clone()),
-                                        ..Filter::default()
-                                    }
-                                },
-                                window,
-                                cx,
-                            );
-                        })
-                        .ok();
-                    }),
-                );
-
-                items.extend(self.link_commands(cx));
-                let menu = cx.new(|cx| Palette::document(None, items, cx));
-                self.present_palette(menu, window, cx);
-            }
             Subject::Task(id) => {
                 let Some(task) = state.tasks.get(id) else {
                     return;
@@ -852,12 +852,6 @@ impl Room {
     }
 
     fn task_commands(case: &Case<'_>, cx: &Context<Self>) -> Vec<Item> {
-        let strategy = &case.state.strategy;
-        let objective = strategy
-            .plans
-            .get(&case.task.id)
-            .and_then(|plan| plan.objective_id.as_ref())
-            .and_then(|id| strategy.objectives.get(id));
         TABLE
             .iter()
             .filter_map(|&(verb, ..)| {
@@ -871,9 +865,7 @@ impl Room {
                     .key(verb.cap()),
                 )
             })
-            .chain(objective.map(|o| {
-                action("View objective", InspectRecord(o.id.clone())).detail(o.title.clone())
-            }))
+            .chain(Self::planning_items(case, cx))
             .collect()
     }
 
@@ -909,10 +901,15 @@ impl Room {
             items.push(action("Mark as read", Clear).key("X"));
         }
         items.push(action("New task", NewTask).key("N"));
-        items.push(action("New project", NewProject).key("⇧N"));
-        items.extend(View::ALL.map(|view| action(view.label(), Go(view)).key(view.key())));
-        items.push(action("Strategy map", ShowMap).key("5"));
-        items.push(action("Catch up", ShowBriefing).key("⇧⌘B"));
+        items.push(action("New objective", NewObjective).key("⇧N"));
+        items.extend(
+            [View::Tasks, View::Activity]
+                .map(|view| action(view.label(), Go(view)).key(view.key())),
+        );
+        items.push(action("All messages", Go(View::Inbox)));
+        items.push(action("Objectives", ShowMap).key("1"));
+        items.push(action("Needs you", ShowBriefing).key("3"));
+        items.push(action("Updates", ShowUpdates));
         items.push(action("Agent activity", ShowOperators));
         items.push(action("Filter tasks", Facets).key("F"));
         type Edit = Box<dyn Fn(&mut Filter)>;
@@ -942,7 +939,9 @@ impl Room {
             // Not `checked`: the palette would open on it instead of on its first command.
             item.detail(if on { "Filter, on" } else { "Filter" })
         }));
-        items.push(action("Invite someone", Invite));
+        if crate::settings::is_admin(session, &session.state()) {
+            items.push(action("Copy invite link", Invite));
+        }
         items.push(action("Copy agent prompt", CopyAgentPrompt));
         items.push(action("Add agent", AddAgent));
         items.push(action("Settings", ShowSettings).key("⌘,"));
@@ -979,25 +978,32 @@ impl Room {
             }));
         }
         let this = cx.weak_entity();
-        let projects = palette::projects(&state, None, None, {
-            let this = this.clone();
-            move |project_id, window, cx| {
-                this.update(cx, |this, cx| {
-                    this.edit_filter(
-                        |f| {
-                            *f = Filter {
-                                project_id,
-                                ..Filter::default()
-                            }
-                        },
-                        window,
-                        cx,
-                    );
-                })
-                .ok();
-            }
-        });
-        items.extend(projects.into_iter().map(|item| item.detail("Project")));
+        let board = &state.strategy;
+        let records = board
+            .objectives
+            .values()
+            .map(|o| (&o.id, &o.title, "Objective"))
+            .chain(
+                board
+                    .decisions
+                    .values()
+                    .map(|d| (&d.id, &d.title, "Decision")),
+            )
+            .chain(
+                board
+                    .discoveries
+                    .values()
+                    .map(|d| (&d.id, &d.title, "Finding")),
+            )
+            .chain(
+                board
+                    .investigations
+                    .values()
+                    .map(|i| (&i.id, &i.title, "Investigation")),
+            );
+        items.extend(records.map(|(id, title, kind)| {
+            action(title.clone(), InspectRecord(id.clone())).detail(kind)
+        }));
         let mut tasks: Vec<_> = state.tasks.values().collect();
         tasks.sort_by_key(|t| (t.status.is_closed(), std::cmp::Reverse(t.updated_at)));
         items.extend(tasks.into_iter().map(|task| {
@@ -1049,7 +1055,9 @@ impl Room {
         items.push(Item::new("Create or join another workspace", |_, cx| {
             Session::global(cx).update(cx, |session, cx| session.onboard(cx));
         }));
-        items.push(action("Invite someone", Invite));
+        if crate::settings::is_admin(session, &session.state()) {
+            items.push(action("Copy invite link", Invite));
+        }
         items.push(action("Settings", ShowSettings).key("⌘,"));
         if let Some(id) = current {
             items.push(Item::new("Forget this workspace…", move |window, cx| {
@@ -1089,20 +1097,11 @@ impl Room {
         if !self.focus.is_focused(window) || self.settings.is_some() || self.surface.is_some() {
             return cx.propagate();
         }
-        let pane = self.pane();
-        if let Some(Row::Project(id)) = pane.rows.get(pane.index).cloned() {
-            return self.edit_filter(
-                |f| {
-                    *f = Filter {
-                        project_id: Some(id),
-                        ..Filter::default()
-                    }
-                },
-                window,
-                cx,
-            );
+        let opening_message = self.messages_page(cx);
+        self.in_detail = self.pane().selected.is_some();
+        if self.in_detail && opening_message {
+            self.detail.update(cx, |detail, cx| detail.reveal_link(cx));
         }
-        self.in_detail = pane.selected.is_some();
         cx.notify();
     }
 
@@ -1113,15 +1112,22 @@ impl Room {
         } else if self.surface.is_some() {
             return self.close_surface(window, cx);
         } else if self.settings.take().is_some() {
+            if self.return_to_tree {
+                return self.go_map(None, window, cx);
+            }
         } else if reading {
             self.detail.update(cx, |detail, cx| detail.stop_reading(cx));
+        } else if self.from_queue.is_some() {
+            return self.go_briefing(window, cx);
         } else if self.in_detail {
             self.in_detail = false;
+        } else if self.from_tree {
+            return self.go_map(None, window, cx);
         } else if self.pane().filter != Filter::default() {
             return self.clear_filter(window, cx);
         }
         self.sync(cx);
-        window.focus(&self.focus, cx);
+        self.refocus(window, cx);
     }
 
     fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1164,6 +1170,7 @@ impl Room {
     }
 
     fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Settings> {
+        self.remember_tree();
         self.leave_surface(cx);
         self.palette = None;
         self.close_composer(cx);
@@ -1177,9 +1184,8 @@ impl Room {
         settings
     }
 
-    fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_settings(window, cx)
-            .update(cx, |settings, cx| settings.invite(window, cx));
+    fn invite(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, Session::copy_invite_link);
     }
 
     // ------------------------------------------------------------ drawing
@@ -1200,26 +1206,34 @@ impl Room {
         };
         let sized = |el: Stateful<Div>| el.h(px(30.)).px(px(if roomy { 11. } else { 8. }));
 
-        let tabs = View::ALL.map(|view| {
-            let on = self.settings.is_none() && self.surface.is_none() && self.view == view;
-            let count = (view == View::Inbox && self.waiting > 0).then_some(self.waiting);
-            sized(text_tab(view.label(), view.label(), on))
-                .when(view == View::Activity, |el| el.layout_probe("activity-tab"))
-                .when_some(count, |el, n| {
-                    el.gap(px(6.))
-                        .aria_label(format!("{}, {n} waiting", view.label()))
-                        .child(
-                            div()
-                                .type_label()
-                                .text_color(color::FAINT)
-                                .child(n.to_string()),
-                        )
-                })
-                .child(self.wave.source(view as usize))
-                .tooltip(tooltip(format!("{}  {}", view.label(), view.key())))
-                // Every click on a tab arrives here, also on the open one, and nothing else does.
-                .on_click(cx.listener(move |this, _, window, cx| this.go(view, window, cx)))
-        });
+        let on_tasks =
+            self.surface.is_none() && self.settings.is_none() && self.view == View::Tasks;
+        let on_inbox = matches!(self.surface, Some(Surface::Briefing { .. }))
+            || self.surface.is_none() && self.settings.is_none() && self.view != View::Tasks;
+        let objectives = sized(text_tab(
+            "map",
+            "Objectives",
+            matches!(self.surface, Some(Surface::Map(_))),
+        ))
+        .layout_probe("map-tab")
+        .child(self.wave.source(MAP))
+        .on_click(dispatch(ShowMap));
+        let tasks = sized(text_tab("Tasks", "Tasks", on_tasks))
+            .child(self.wave.source(View::Tasks.wave_index()))
+            .on_click(dispatch(Go(View::Tasks)));
+        let inbox = sized(text_tab("attention", "Needs you", on_inbox))
+            .child(self.wave.source(View::Inbox.wave_index()))
+            .when(!self.waiting.is_empty(), |el| {
+                el.gap(px(6.))
+                    .aria_label(format!("Needs you, {} requests", self.waiting.len()))
+                    .child(
+                        div()
+                            .type_label()
+                            .text_color(color::ACTION)
+                            .child(self.waiting.len().to_string()),
+                    )
+            })
+            .on_click(dispatch(ShowBriefing));
 
         let people = if shown == 0 { vec![] } else { session.people() };
         let hidden = people.len().saturating_sub(shown);
@@ -1349,7 +1363,6 @@ impl Room {
             .when(!narrow, |el| {
                 el.w(px(220.)).flex_shrink(9999.).child(keycap("⌘K"))
             })
-            .tooltip(tooltip("Find a task, a text or a command  ⌘K"))
             .on_click(dispatch(Commands));
 
         div()
@@ -1367,18 +1380,9 @@ impl Room {
                     .flex()
                     .flex_none()
                     .gap(px(if width < 900. { 2. } else { 6. }))
-                    .children(tabs)
-                    .child(
-                        sized(text_tab(
-                            "map",
-                            "Map",
-                            matches!(self.surface, Some(Surface::Map(_))),
-                        ))
-                        .layout_probe("map-tab")
-                        .child(self.wave.source(MAP))
-                        .tooltip(tooltip("Strategy map  5"))
-                        .on_click(dispatch(ShowMap)),
-                    ),
+                    .child(objectives)
+                    .child(tasks)
+                    .child(inbox),
             )
             .child(drag_area().flex_1().min_w(px(16.)))
             .child(
@@ -1396,16 +1400,18 @@ impl Room {
             )
     }
 
+    /// Browse messages across the window. Reveal the document beside its
+    /// list only once someone opens one, keeping search and selection intact.
+    fn messages_page(&self, cx: &App) -> bool {
+        self.view == View::Inbox && !self.scrolls_detail(cx) && !self.detail.read(cx).is_writing()
+    }
+
     /// A list, and above it what makes it shorter or adds to it.
     fn list(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = self.view;
         let session = self.session.read(cx);
         let me = session.me().member_id.clone();
-        let archived = session
-            .state()
-            .projects
-            .values()
-            .any(|p| p.archived_at.is_some());
+        let messages = self.messages_page(cx);
         let (count, filter) = (self.pane().rows.len(), self.pane().filter.clone());
         let search = self.pane().input.clone().map(|input| {
             let handle = input.focus_handle(cx);
@@ -1416,7 +1422,6 @@ impl Room {
                 // A 20-point line and four points on either side match the +.
                 .min_h(px(28.))
                 .py(px(4.))
-                .when(!focused, |el| el.tooltip(tooltip("Filter this list  ⌘F")))
                 .on_click(move |_, window, cx| window.focus(&handle, cx))
                 .child(
                     icon(
@@ -1445,10 +1450,6 @@ impl Room {
         });
         let add = |id, label| IconButton::new(id, Icon::Plus, label);
         let new = match view {
-            View::Projects => Some((
-                "new-project",
-                add("new-project", "New project").on_click(dispatch(NewProject)),
-            )),
             View::Tasks => Some((
                 "new-task",
                 add("new-task", "New task").on_click(dispatch(NewTask)),
@@ -1463,14 +1464,6 @@ impl Room {
             hint("Show everything in this list", button)
         };
         let mut tools: Vec<AnyElement> = vec![];
-        if view == View::Projects && archived {
-            let toggle =
-                switch("Show archived", filter.closed).on_click(cx.listener(|this, _, _, cx| {
-                    this.pane().filter.closed ^= true;
-                    this.refresh_filtered_rows(cx);
-                }));
-            tools.push(toggle.into_any_element());
-        }
         if view == View::Tasks {
             let mine = filter.member_id.as_ref() == Some(&me);
             tools.extend(self.chips(&filter, mine, cx));
@@ -1487,14 +1480,9 @@ impl Room {
         }
 
         let body = if count == 0 {
-            let project = Filter {
-                project_id: filter.project_id.clone(),
-                ..Filter::default()
-            };
             let (why, label) = match view {
-                View::Projects => ("No project matches.", "Clear filter"),
-                View::Tasks if filter == project => {
-                    ("This project has no open tasks.", "Show all tasks")
+                View::Tasks if filter.objective_id.is_some() && filter.text.is_empty() => {
+                    ("No matching tasks in this objective.", "Show all tasks")
                 }
                 View::Tasks => ("No task matches these filters.", "Clear filters"),
                 // Without a filter, Activity never gets here.
@@ -1539,16 +1527,64 @@ impl Room {
                         .key_context("Filter")
                         .h(BAR)
                         .gap(px(6.))
+                        .when(messages, |el| {
+                            el.h(px(68.)).px(px(12.)).child(
+                                div()
+                                    .id("messages-title")
+                                    .role(gpui::Role::Heading)
+                                    .aria_label("All messages")
+                                    .type_display()
+                                    .flex_1()
+                                    .child("All messages"),
+                            )
+                        })
+                        .when(view == View::Inbox && !messages, |el| {
+                            el.child(
+                                IconButton::new(
+                                    "back-to-messages",
+                                    Icon::ArrowLeft,
+                                    "Back to all messages",
+                                )
+                                .on_click(dispatch(Go(View::Inbox))),
+                            )
+                        })
+                        .when(view == View::Tasks && self.from_queue.is_some(), |el| {
+                            el.child(
+                                IconButton::new(
+                                    "back-to-queue",
+                                    Icon::ArrowLeft,
+                                    "Back to Needs you",
+                                )
+                                .on_click(dispatch(ShowBriefing)),
+                            )
+                        })
+                        .when(view == View::Tasks && self.from_tree, |el| {
+                            el.child(
+                                IconButton::new(
+                                    "back-to-tree",
+                                    Icon::ArrowLeft,
+                                    "Back to objective",
+                                )
+                                .on_click(dispatch(ShowMap)),
+                            )
+                        })
                         .child(
                             div()
                                 .layout_probe("list-search")
                                 .flex_1()
                                 .min_w_0()
+                                .when(messages, |el| el.max_w(px(260.)))
                                 .child(search),
                         )
                         .children(new)
-                        .when(view == View::Inbox && filter.text.is_empty(), |el| {
-                            el.children(self.catch_up.map(briefing::Shortcut::button))
+                        .when(messages, |el| {
+                            el.child(
+                                Button::new("requests", "Needs you")
+                                    .on_click(dispatch(ShowBriefing)),
+                            )
+                            .child(
+                                Button::new("updates", "Updates").on_click(dispatch(ShowUpdates)),
+                            )
                         }),
                 ),
                 // The first line stands level with the head of the document.
@@ -1568,6 +1604,13 @@ impl Room {
         let mut chips: Vec<Chip> = vec![];
         if mine {
             chips.push(("My tasks".into(), None, |f| f.member_id = None));
+        }
+        if let Some(goal) = filter
+            .objective_id
+            .as_ref()
+            .and_then(|id| state.strategy.objectives.get(id))
+        {
+            chips.push((goal.title.clone(), None, |f| f.objective_id = None));
         }
         if let Some(project) = filter
             .project_id
@@ -1635,6 +1678,7 @@ impl Room {
             self.load_earlier(cx);
         }
         let active = !self.scrolls_detail(cx);
+        let messages = self.messages_page(cx);
         let session = self.session.read(cx);
         let state = session.state();
         let scene = Scene {
@@ -1647,11 +1691,14 @@ impl Room {
         let rows = range.filter_map(|index| Some((index, pane.rows.get(index)?)));
         rows.map(|(index, item)| {
             let selected = pane.selected.is_some() && index == pane.index;
-            let row = scene.row(index, item, selected);
+            let row = match item {
+                Row::Inbox(i) if messages => briefing::message(&scene, i, index, selected),
+                _ => scene.row(index, item, selected, &self.requests),
+            };
             let slot = div()
                 .w_full()
                 .h(px(self.view.row_height()))
-                .px(px(8.))
+                .px(px(if messages { 0. } else { 8. }))
                 .py(px(1.));
             if item.key().is_none() {
                 return slot.child(row).into_any_element();
@@ -1662,7 +1709,7 @@ impl Room {
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         window.focus(&this.focus, cx);
                         this.select(index, cx);
-                        if event.click_count() == 2 {
+                        if this.view == View::Inbox || event.click_count() == 2 {
                             this.open(window, cx);
                         }
                     })),
@@ -1703,10 +1750,6 @@ impl Room {
                 "Everything is done",
                 "Finished tasks are kept, with all their work.",
             ),
-            View::Projects => (
-                "No projects yet",
-                "A project keeps the tasks for one goal together.",
-            ),
             View::Activity => (
                 "Nothing has happened yet",
                 "Everything that people and agents do appears here.",
@@ -1726,7 +1769,7 @@ impl Room {
             View::Inbox if !fresh => vec![
                 new_task(false),
                 hint(
-                    "Tasks  3",
+                    "Tasks  2",
                     button("See all tasks", false).on_click(dispatch(Go(View::Tasks))),
                 )
                 .into_any_element(),
@@ -1742,16 +1785,10 @@ impl Room {
                         .into_any_element(),
                 ]
             }
-            View::Projects => {
-                let button = button("Create project", true)
-                    .key("⇧N")
-                    .on_click(dispatch(NewProject));
-                vec![hint("Create project  ⇧N", button).into_any_element()]
-            }
             _ => {
                 let invite =
                     cx.listener(|this, _: &ClickEvent, window, cx| this.invite(window, cx));
-                let invite = button("Invite someone", false).on_click(invite);
+                let invite = button("Copy invite link", false).on_click(invite);
                 [new_task(true)]
                     .into_iter()
                     .chain(admin.then(|| invite.into_any_element()))
@@ -1927,8 +1964,9 @@ impl Room {
                     scroll,
                     recap,
                     expanded,
+                    updates,
                 } => self
-                    .briefing(scroll, recap, expanded, cx)
+                    .briefing(scroll, recap, expanded, *updates, cx)
                     .into_any_element(),
                 Surface::Operators(operators) => operators.clone().into_any_element(),
             };
@@ -1956,6 +1994,15 @@ impl Room {
             } else {
                 self.nothing(cx)
             };
+        }
+        if self.messages_page(cx) {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(crate::look::QUEUE_INSET)
+                .child(self.list(window, cx))
+                .into_any_element();
         }
         if self.solo {
             let list = div()
@@ -2046,19 +2093,6 @@ impl Room {
             .child(self.detail_pane(window, cx))
             .into_any_element()
     }
-}
-
-/// Something that a list shows or leaves out. Its fill is stronger while it is on.
-fn switch(label: &'static str, on: bool) -> Stateful<Div> {
-    nav(label, label, on)
-        .h(px(28.))
-        .px(px(9.))
-        .role(gpui::Role::Button)
-        .aria_toggled(if on {
-            gpui::Toggled::True
-        } else {
-            gpui::Toggled::False
-        })
 }
 
 /// For `on_click`: does what the key for it does.
@@ -2218,6 +2252,9 @@ impl Render for Room {
             .on_action(
                 cx.listener(|this, _: &ShowBriefing, window, cx| this.go_briefing(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ShowUpdates, window, cx| this.show_updates(window, cx)),
+            )
             .on_action(cx.listener(|this, a: &InspectRecord, window, cx| {
                 this.go_map(Some(a.0.clone()), window, cx)
             }))
@@ -2265,9 +2302,9 @@ impl Render for Room {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewTask, window, cx| this.new_task(window, cx)))
-            .on_action(cx.listener(|this, _: &NewProject, window, cx| {
-                this.compose(Purpose::NewProject, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &NewObjective, window, cx| this.new_objective(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
                 drop(this.show_settings(window, cx))
             }))

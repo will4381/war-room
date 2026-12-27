@@ -94,6 +94,7 @@ impl War {
                 role,
                 issued_at: self.now,
                 expires_at: self.now + 60 * MIN,
+                link_from: None,
             },
             signature: "s".repeat(86),
         };
@@ -1540,6 +1541,7 @@ fn signing_input_is_frozen() {
         role: Role::Admin,
         issued_at: 1,
         expires_at: 2,
+        link_from: None,
     };
     let k = key("k");
     assert_eq!(

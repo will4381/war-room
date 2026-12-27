@@ -117,6 +117,12 @@ impl Root {
                     let session = self.session.clone();
                     self.onboarding = Some(cx.new(|cx| Onboarding::new(session, window, cx)));
                 }
+                let link = self
+                    .session
+                    .update(cx, |session, _| session.take_invitation());
+                if let (Some(link), Some(onboarding)) = (link, &self.onboarding) {
+                    onboarding.update(cx, |form, cx| form.accept(link, window, cx));
+                }
             }
             Phase::Starting | Phase::Stuck(_) => {
                 // Later, a button of the error keeps the focus while the app tries again.

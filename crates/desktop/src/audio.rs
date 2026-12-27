@@ -4,7 +4,6 @@
 use std::{
     collections::BTreeSet,
     f32::consts::{PI, TAU},
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -12,9 +11,9 @@ use crate::{
     layout_probe::LayoutProbe,
     settings::{CHECKBOX_INSET, line},
 };
-use gpui::{App, Div, Global, Role, Task, Window, div, prelude::*};
+use gpui::{App, Div, Global, Task, Window, prelude::*};
 use serde::{Deserialize, Serialize};
-use war_ui::{Button, checkbox, text_tab};
+use war_ui::checkbox;
 
 // ---------------------------------------------------------------- settings
 
@@ -43,16 +42,6 @@ pub enum Cue {
 }
 
 impl Cue {
-    const NOTIFICATIONS: [(Self, &str); 7] = [
-        (Self::Question, "Questions"),
-        (Self::Assignment, "Assignments"),
-        (Self::Deployed, "Deployments"),
-        (Self::Objective, "Completed objectives"),
-        (Self::Decision, "Decisions"),
-        (Self::Discovery, "Discoveries"),
-        (Self::Arrival, "Arrivals"),
-    ];
-
     fn is_interface(self) -> bool {
         matches!(self, Self::Navigate | Self::Select)
     }
@@ -68,13 +57,6 @@ pub enum Level {
 }
 
 impl Level {
-    const ALL: [(Self, &str); 4] = [
-        (Self::Off, "Off"),
-        (Self::Low, "Low"),
-        (Self::Medium, "Medium"),
-        (Self::High, "High"),
-    ];
-
     fn volume(self) -> f32 {
         match self {
             Self::Off => 0.,
@@ -494,80 +476,17 @@ fn wav(samples: &[f32]) -> Vec<u8> {
 
 // ---------------------------------------------------------------- controls
 
-/// The rows for Settings. `on_change` gets the complete new settings: save them, and pass them to `configure`.
+/// One switch. Keep the mix and any per-cue mutes stored by earlier builds.
 pub fn controls(
     settings: &AudioSettings,
-    expanded: bool,
-    options: Button,
     on_change: impl Fn(&AudioSettings, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let on_change = Rc::new(on_change);
-    // What a control does to a copy of the settings that are shown.
-    let edit = |edit: &dyn Fn(&mut AudioSettings)| {
-        let mut next = settings.clone();
-        edit(&mut next);
-        let on_change = on_change.clone();
-        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| on_change(&next, window, cx)
-    };
-    let sound = checkbox("audio-on", !settings.muted, "Play sounds")
-        .ml(CHECKBOX_INSET)
-        .on_click(edit(&|s| s.muted = !s.muted));
-    let all = div().w_full().child(
-        line("Sound")
-            .layout_probe("settings-sound")
-            .child(sound)
-            .child(div().flex_1())
-            .when(!settings.muted, |row| row.child(options)),
-    );
-    if settings.muted || !expanded {
-        return all;
-    }
-    let levels = |name: &'static str, now: Level, set: fn(&mut AudioSettings, Level)| {
-        line(name).children(Level::ALL.map(|(level, label)| {
-            text_tab(format!("audio-{name}-{label}"), label, now == level)
-                .role(Role::RadioButton)
-                .aria_label(format!("{name} sounds: {label}"))
-                .on_click(edit(&|s| set(s, level)))
-        }))
-    };
-    let all = all
-        .child(levels("Interface", settings.interface, |s, level| {
-            s.interface = level
-        }))
-        .child(levels(
-            "Notifications",
-            settings.notifications,
-            |s, level| s.notifications = level,
-        ));
-    if settings.notifications == Level::Off {
-        return all;
-    }
-    let background = checkbox(
-        "audio-background",
-        settings.in_background,
-        "Play when another app is active",
-    );
-    all.child(
-        line("Background").child(
-            background
-                .ml(CHECKBOX_INSET)
-                .on_click(edit(&|s| s.in_background = !s.in_background)),
-        ),
-    )
-    .children(
-        Cue::NOTIFICATIONS
-            .into_iter()
-            .enumerate()
-            .map(|(i, (cue, label))| {
-                let toggle = checkbox(label, !settings.silenced.contains(&cue), label)
-                    .ml(CHECKBOX_INSET)
-                    .on_click(edit(&|s| {
-                        if !s.silenced.remove(&cue) {
-                            s.silenced.insert(cue);
-                        }
-                    }));
-                line(if i == 0 { "Notify about" } else { "" }).child(toggle)
-            }),
+    let mut toggled = settings.clone();
+    toggled.muted = !settings.muted;
+    line("Sound").layout_probe("settings-sound").child(
+        checkbox("audio-on", !settings.muted, "Play sounds")
+            .ml(CHECKBOX_INSET)
+            .on_click(move |_, window, cx| on_change(&toggled, window, cx)),
     )
 }
 

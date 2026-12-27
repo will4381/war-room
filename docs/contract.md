@@ -29,6 +29,7 @@ Both crates are pure: no I/O, clock, randomness or cryptography, native and `was
 | Fingerprint (`PublicIdentity.id`) | base64url(SHA-256(`identity.fingerprint_bytes()`)), 43 characters |
 | Challenge response (`AuthProof.signature`) | sign `challenge.signing_bytes(identity.id, purpose, authority)` |
 | Invitation (`SignedInvitation.signature`) | sign `invitation.signing_bytes()` |
+| Invitation link | the same, under `war-room/invitation-link/v1` with `link_from` as the last field |
 | Agent setup (`SignedAgentPass.signature`) | sign `grant.signing_bytes()` under `war-room/agent-pass/v1` |
 
 `signing_bytes(domain, fields)` prefixes each part with its u32 big-endian length, domain first. The challenge fields are, in
@@ -48,7 +49,7 @@ so accounts survive a change of key or algorithm.
 S→C challenge { protocol, challenge { session_id, workspace_id, nonce, expires_at }, server_time }
 C→S authenticate { proof, sync }
   | create_workspace { proof, op_id, workspace_name, member_name, device_label, restore, sync }
-  | join_workspace   { proof, op_id, invitation, member_name, device_label, sync }
+  | join_workspace   { proof, op_id, invitation, link_proof?, member_name, device_label, sync }
   | enroll_agent    { proof, pass, label, sync }
 S→C welcome { session_id, workspace, member, identity, seq, server_time, presence }
 S→C snapshot… | events…        (per `sync`)
@@ -61,6 +62,15 @@ S→C snapshot… | events…        (per `sync`)
   `resync { sync }` changes it later and restarts delivery from there.
 - Workspace creation needs no extra secret: the Worker checks the **proven** fingerprint against its allow-list.
 - Create or join whose welcome was lost: retrying returns `workspace_exists` / `already_member`; then `authenticate`.
+
+### Invitation links
+
+A link is `warroom://join/<warinvite1 code>.<seed>`. The inviter's client makes a key for it, and registers an ordinary invitation
+whose `recipient_id` is that key's fingerprint and whose `link_from` is the inviter's name. Only the link contains the
+seed. It never reaches the server, a snapshot, an event or an export. The one who joins signs the challenge with their own
+key (`proof`) and with the link's key (`link_proof`), and becomes a member with their own. The Worker requires `link_proof` exactly
+when `link_from` is set. Links are for members only and last at most 24 hours. Expiry, revocation, single use and the
+inviter's current authority work as for every invitation. A server without this feature refuses to register a link.
 
 ### One-time agent enrollment
 
@@ -178,7 +188,7 @@ let Decision { event, bodies } = decide(&store, &op, command)?;   // authorizes 
 - `create_workspace(&store, &op, workspace_id, &identity, …)` and `join_workspace(&store, &op, workspace_id, &identity, …)`
   return the same `Decision`. `op.identity_id` is the proven key.
 - **The Worker must, using `war-identity`:** verify the proof (fingerprint = key, and its own authority); for `create_invite` and
-  `join_workspace`, verify the invitation signature; for `authorize_device`, `authorize_agent` and `replace_key`,
+  `join_workspace`, verify the invitation signature, and for a link also `link_proof`; for `authorize_device`, `authorize_agent` and `replace_key`,
   check that the fingerprint matches the key. Core checks shape, authority and state, not cryptography.
 - Call `authorize(&store, identity_id, now)` before answering queries, and before sending to a socket whose identity
   has `expires_at`. On `revoked`, close with `4403`.

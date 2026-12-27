@@ -18,7 +18,7 @@ actions!(
         PageDown,
         Home,
         End,
-        /// Moves from the list to the detail, or opens the selected project.
+        /// Opens the selected task or objective.
         Open,
         /// Undoes the last step inwards: reading, detail, filter, list.
         Back,
@@ -36,7 +36,7 @@ actions!(
         Facets,
         Workspaces,
         NewTask,
-        NewProject,
+        NewObjective,
         Invite,
         CopyAgentPrompt,
         AddAgent,
@@ -44,6 +44,7 @@ actions!(
         ShowMap,
         ShowOperators,
         ShowBriefing,
+        ShowUpdates,
         CheckForUpdates,
         Reconnect,
         Narrower,
@@ -118,11 +119,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("/", FocusFilter, KEYS),
         KeyBinding::new("cmd-n", NewTask, ROOM),
         KeyBinding::new("n", NewTask, KEYS),
-        KeyBinding::new("cmd-shift-n", NewProject, ROOM),
-        KeyBinding::new("shift-n", NewProject, KEYS),
+        KeyBinding::new("cmd-shift-n", NewObjective, ROOM),
+        KeyBinding::new("shift-n", NewObjective, KEYS),
         KeyBinding::new("cmd-k", Commands, ROOM),
-        KeyBinding::new("5", ShowMap, KEYS),
-        KeyBinding::new("cmd-5", ShowMap, ROOM),
+        KeyBinding::new("1", ShowMap, KEYS),
+        KeyBinding::new("cmd-1", ShowMap, ROOM),
+        KeyBinding::new("3", ShowBriefing, KEYS),
+        KeyBinding::new("cmd-3", ShowBriefing, ROOM),
         KeyBinding::new("cmd-shift-b", ShowBriefing, ROOM),
         KeyBinding::new("cmd-shift-p", Commands, ROOM),
         KeyBinding::new("cmd-shift-o", Workspaces, ROOM),
@@ -140,8 +143,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-q", Quit, None),
     ];
-    for view in View::ALL {
-        let menu = ["cmd-1", "cmd-2", "cmd-3", "cmd-4"][view as usize];
+    for view in [View::Tasks, View::Activity] {
+        let menu = ["cmd-2", "cmd-3", "cmd-4"][view as usize];
         keys.push(KeyBinding::new(menu, Go(view), ROOM));
         keys.push(KeyBinding::new(view.key(), Go(view), KEYS));
     }
@@ -178,9 +181,9 @@ pub fn set_menus(cx: &mut App) {
         ]),
         Menu::new("File").items([
             MenuItem::action("New Task", NewTask),
-            MenuItem::action("New Project", NewProject),
+            MenuItem::action("New Objective", NewObjective),
             MenuItem::separator(),
-            MenuItem::action("Invite Someone…", Invite),
+            MenuItem::action("Copy Invite Link", Invite),
             MenuItem::action("Copy Agent Prompt", CopyAgentPrompt),
             MenuItem::action("Add Agent…", AddAgent),
             MenuItem::separator(),
@@ -200,12 +203,12 @@ pub fn set_menus(cx: &mut App) {
         ]),
         Menu::new("Task").items([verb(Verb::Claim), verb(Verb::Renew), verb(Verb::Release)]),
         Menu::new("View").items([
-            MenuItem::action("Inbox", Go(View::Inbox)),
-            MenuItem::action("Projects", Go(View::Projects)),
+            MenuItem::action("Objectives", ShowMap),
             MenuItem::action("Tasks", Go(View::Tasks)),
+            MenuItem::action("Needs you", ShowBriefing),
+            MenuItem::action("Updates", ShowUpdates),
+            MenuItem::action("All messages", Go(View::Inbox)),
             MenuItem::action("Activity", Go(View::Activity)),
-            MenuItem::action("Map", ShowMap),
-            MenuItem::action("Catch up", ShowBriefing),
             MenuItem::action("Agent activity", ShowOperators),
             MenuItem::separator(),
             MenuItem::action("Read", Read),

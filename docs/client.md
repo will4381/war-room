@@ -51,7 +51,7 @@ cx.spawn(async move |cx| while let Some(update) = updates.next().await { /* cx.u
 ```rust
 Start::Authenticate                                        // default
 Start::CreateWorkspace { op_id: new_id(), workspace_name, member_name, device_label, restore: false }
-Start::JoinWorkspace { op_id: new_id(), invitation: Box::new(signed), member_name, device_label }
+Start::JoinWorkspace { op_id: new_id(), invitation: Box::new(signed), link_key: None, member_name, device_label }
 ```
 
 - For a new workspace, choose `workspace_id` yourself, for example `new_id()`.

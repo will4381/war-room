@@ -8,7 +8,9 @@ use gpui::{
 };
 use war_client::{Endpoint, new_id};
 use war_core::{Id, SignedInvitation, is_valid_id};
-use war_identity::{PrivateIdentity, decode_invitation, encode_identity, verify_invitation};
+use war_identity::{
+    InvitationLink, PrivateIdentity, decode_invitation, encode_identity, verify_invitation,
+};
 use war_ui::{
     Button, Type, checkbox, color, field, mark,
     orb::{Orb, OrbSize, orb},
@@ -25,9 +27,13 @@ use crate::{
     time,
 };
 
+/// How an invitation to one key starts.
+const FOR_KEY: &str = "warinvite1.";
+
 /// What somebody pasted to join with.
 enum Code {
-    Invitation(Box<SignedInvitation>),
+    /// With the key inside a link, or without for an invitation to this device's key.
+    Invitation(Box<SignedInvitation>, Option<Arc<PrivateIdentity>>),
     /// Of a workspace that this key already belongs to.
     Workspace(Id),
 }
@@ -66,7 +72,7 @@ impl Onboarding {
         let device = input("For example Studio Mac", "This device", cx);
         let workspace = input("For example Research", "Name of the workspace", cx);
         let server = input("war.example.com", "Server", cx);
-        let code = input("warinvite1.…", "Invitation or workspace ID", cx);
+        let code = input("Paste invite link", "Invite link", cx);
         if let Ok(endpoint) = session.read(cx).default_endpoint() {
             // The scheme is noise, except where it says that nothing is encrypted.
             let secure = endpoint.as_str().strip_prefix("wss://").map(str::to_owned);
@@ -146,6 +152,10 @@ impl Onboarding {
                 self.error = None;
                 if *input == self.code {
                     self.trusted = false;
+                    self.need_key(cx);
+                    if matches!(self.code(cx), Ok(Code::Invitation(_, Some(_)))) {
+                        window.focus(&self.name.focus_handle(cx), cx);
+                    }
                 }
                 cx.notify();
             }
@@ -156,7 +166,9 @@ impl Onboarding {
                     .into_iter()
                     .skip_while(|f| f != input)
                     .nth(1);
-                match next.filter(|next| next.read(cx).text().is_empty()) {
+                // A suggested name is no answer yet to who invites.
+                let read = *input == self.code && matches!(self.code(cx), Ok(Code::Invitation(..)));
+                match next.filter(|next| read || next.read(cx).text().is_empty()) {
                     Some(next) => window.focus(&next.focus_handle(cx), cx),
                     None => self.submit(cx),
                 }
@@ -185,8 +197,15 @@ impl Onboarding {
         match (self.joining, self.code(cx)) {
             (false, _) => vec![name, device, workspace, server],
             (true, Ok(Code::Workspace(_))) => vec![code, server],
+            (true, Ok(Code::Invitation(_, Some(_)))) => vec![name],
             (true, _) => vec![code, name, device],
         }
+    }
+
+    /// A link does not ask for it, so there is always one.
+    fn device_name(&self, cx: &gpui::App) -> String {
+        let name = self.text(&self.device, cx);
+        if name.is_empty() { "Mac".into() } else { name }
     }
 
     fn text(&self, input: &Entity<Input>, cx: &gpui::App) -> String {
@@ -196,34 +215,31 @@ impl Onboarding {
     fn code(&self, cx: &gpui::App) -> Result<Code, SharedString> {
         let text = self.text(&self.code, cx);
         if text.is_empty() {
-            return Err("Paste the invitation.".into());
+            return Err("Paste invite link.".into());
         }
         if text.starts_with("warid1.") {
-            return Err(
-                "This is an identity. Paste the invitation, which starts with warinvite1.".into(),
-            );
+            return Err("Ask an admin for an invite link.".into());
         }
-        if !text.starts_with("warinvite1.") && is_valid_id(&text) {
+        let said = |why: war_identity::IdentityError| sentence(&why.to_string());
+        if !text.starts_with(FOR_KEY) && is_valid_id(&text) {
             return Ok(Code::Workspace(text));
         }
-        let Some((_, key)) = &self.key else {
-            return Err("Your key is not ready yet.".into());
+        let (signed, link_key) = if InvitationLink::is_link(&text) {
+            let (invitation, key) = InvitationLink::decode(&text).map_err(said)?;
+            (invitation, Some(key))
+        } else {
+            (decode_invitation(&text).map_err(said)?, None)
+        };
+        let recipient = match (&link_key, &self.key) {
+            (Some(key), _) | (None, Some((_, key))) => &key.public().id,
+            (None, None) => return Err("Your key is not ready yet.".into()),
         };
         let now = SystemTime::UNIX_EPOCH
             .elapsed()
             .map_or(0, |d| d.as_millis() as i64);
-        let signed = decode_invitation(&text).and_then(|signed| {
-            verify_invitation(
-                &signed,
-                &signed.invitation.workspace_id,
-                &key.public().id,
-                now,
-            )
-            .map(|()| signed)
-        });
-        signed
-            .map(|signed| Code::Invitation(Box::new(signed)))
-            .map_err(|why| sentence(&why.to_string()))
+        verify_invitation(&signed, &signed.invitation.workspace_id, recipient, now)
+            .map_err(said)?;
+        Ok(Code::Invitation(Box::new(signed), link_key))
     }
 
     // ------------------------------------------------------------ steps
@@ -233,13 +249,39 @@ impl Onboarding {
             return;
         }
         (self.joining, self.error) = (joining, None);
-        let first = if joining { &self.code } else { &self.name };
-        window.focus(&first.focus_handle(cx), cx);
-        // An invitation is made for one key, so the key comes first. After a failure only Retry asks for it again.
-        if joining && self.key.is_none() && self.key_error.is_none() {
+        window.focus(&self.focus_handle(cx), cx);
+        self.need_key(cx);
+        cx.notify();
+    }
+
+    /// Fills in an invitation link that was opened from elsewhere.
+    pub fn accept(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working.is_some() {
+            return;
+        }
+        (self.joining, self.trusted, self.error) = (true, false, None);
+        self.code.update(cx, |input, cx| input.set_text(link, cx));
+        self.need_key(cx);
+        let ready = matches!(self.code(cx), Ok(Code::Invitation(..)));
+        let next = if ready { &self.name } else { &self.code };
+        window.focus(&next.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Only an invitation to this device's key needs the key before joining. A link does not.
+    fn by_key(&self, cx: &gpui::App) -> bool {
+        self.joining && self.text(&self.code, cx).starts_with(FOR_KEY)
+    }
+
+    /// After a failure only Retry asks for the key again.
+    fn need_key(&mut self, cx: &mut Context<Self>) {
+        if self.by_key(cx)
+            && self.key.is_none()
+            && self.key_error.is_none()
+            && self.working.is_none()
+        {
             self.make_key(cx);
         }
-        cx.notify();
     }
 
     fn make_key(&mut self, cx: &mut Context<Self>) {
@@ -260,8 +302,8 @@ impl Onboarding {
     }
 
     /// Nothing can be joined, because the key could not be read or made.
-    fn lacks_key(&self) -> bool {
-        self.joining && self.key.is_none() && self.key_error.is_some()
+    fn lacks_key(&self, cx: &gpui::App) -> bool {
+        self.by_key(cx) && self.key.is_none() && self.key_error.is_some()
     }
 
     /// What to do, as one text that is equal for the same attempt, and what is still missing.
@@ -298,13 +340,15 @@ impl Onboarding {
         let code = self.code(cx)?;
         let server = match &code {
             Code::Workspace(_) => endpoint(&need(&self.server, "a server")?)?,
-            Code::Invitation(signed) => {
+            Code::Invitation(signed, link_key) => {
                 let server = endpoint(&signed.invitation.endpoint)?;
                 if !self.trusted && !self.is_usual(&server, cx) {
                     return Err(format!("Confirm that you trust {} first.", server.host()).into());
                 }
                 need(&self.name, "your name")?;
-                need(&self.device, "a name for this device")?;
+                if link_key.is_none() {
+                    need(&self.device, "a name for this device")?;
+                }
                 server
             }
         };
@@ -320,7 +364,7 @@ impl Onboarding {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.working.is_some() || self.lacks_key() {
+        if self.working.is_some() || self.lacks_key(cx) {
             return;
         }
         let (what, code, endpoint) = match self.plan(cx) {
@@ -335,15 +379,16 @@ impl Onboarding {
             _ => new_id(),
         };
         self.attempt = Some((what, id.clone()));
-        let (name, device) = (self.text(&self.name, cx), self.text(&self.device, cx));
+        let (name, device) = (self.text(&self.name, cx), self.device_name(cx));
         let entry = match code {
             None => Entry::Create {
                 id,
                 name: self.text(&self.workspace, cx),
             },
-            Some(Code::Invitation(invitation)) => Entry::Join {
+            Some(Code::Invitation(invitation, link_key)) => Entry::Join {
                 op_id: id,
                 invitation,
+                link_key,
             },
             Some(Code::Workspace(id)) => Entry::Open { id },
         };
@@ -351,7 +396,8 @@ impl Onboarding {
             Some(key) => Task::ready(Ok(key.clone())),
             None => self.session.read(cx).make_key(cx),
         };
-        (self.error, self.step) = (None, "Creating your key".into());
+        (self.error, self.key_error) = (None, None);
+        self.step = "Creating your key".into();
         self.working = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let key = key.await.inspect_err(|why| {
@@ -429,6 +475,7 @@ impl Onboarding {
 
     /// Whom and what the invitation names. Anyone can write one, so the user compares before connecting.
     fn invitation(&self, signed: &SignedInvitation, cx: &Context<Self>) -> Div {
+        let link_from = signed.invitation.link_from.clone();
         let invitation = &signed.invitation;
         let fact = |label: &'static str, value: Stateful<Div>| {
             div()
@@ -463,20 +510,29 @@ impl Onboarding {
                 "Workspace",
                 one_line("workspace", invitation.workspace_name.clone()),
             ))
-            .child(fact("You will be", one_line("role", role)))
+            .children(
+                link_from
+                    .clone()
+                    .map(|name| fact("Invited by", one_line("inviter", name))),
+            )
+            .when(link_from.is_none(), |el| {
+                el.child(fact("You will be", one_line("role", role)))
+            })
             // The end of a host says whose it is, so a long one is cut at its start.
             .child(fact("Server", one_line("host", host).text_ellipsis_start()))
-            // Small, so that all of the fingerprint fits.
-            .child(fact(
-                "Invited by",
-                one_line("inviter", inviter)
-                    .type_label()
-                    .line_height(px(20.)),
-            ))
-            .child(fact(
-                "Valid until",
-                one_line("expiry", time::long(invitation.expires_at)),
-            ))
+            .when(link_from.is_none(), |el| {
+                // Small, so that all of the fingerprint fits.
+                el.child(fact(
+                    "Invited by",
+                    one_line("inviter", inviter)
+                        .type_label()
+                        .line_height(px(20.)),
+                ))
+                .child(fact(
+                    "Valid until",
+                    one_line("expiry", time::long(invitation.expires_at)),
+                ))
+            })
             .when(unusual, |el| {
                 let label = "I trust this server. This Mac normally uses another one";
                 el.child(
@@ -502,7 +558,11 @@ fn labelled(label: &'static str) -> Div {
 
 impl Focusable for Onboarding {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
-        if self.joining { &self.code } else { &self.name }.focus_handle(cx)
+        if self.joining && !matches!(self.code(cx), Ok(Code::Invitation(_, Some(_)))) {
+            self.code.focus_handle(cx)
+        } else {
+            self.name.focus_handle(cx)
+        }
     }
 }
 
@@ -517,35 +577,44 @@ impl Render for Onboarding {
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(joining, window, cx)))
         };
         let code = self.code(cx);
+        let pasted = !self.text(&self.code, cx).is_empty();
         let fields = match (self.joining, &code) {
             (false, _) => div()
                 .child(self.field("Your name", &self.name))
                 .child(self.field("This device", &self.device))
                 .child(self.field("Name of the workspace", &self.workspace))
                 .child(self.field("Server", &self.server)),
+            (true, Ok(Code::Invitation(signed, Some(_)))) => div()
+                .child(self.invitation(signed, cx))
+                .child(self.field("Your name", &self.name)),
             (true, code) => {
-                let pasted = !self.text(&self.code, cx).is_empty();
                 let wrong = code
                     .as_ref()
                     .err()
-                    .filter(|_| pasted && self.key.is_some())
+                    .filter(|_| pasted && (self.key.is_some() || !self.by_key(cx)))
                     .cloned();
-                let fields = div().child(self.identity(cx)).child(
-                    self.field("Invitation or workspace ID", &self.code)
-                        .children(wrong.map(|why| {
-                            div()
-                                .id("wrong")
-                                .role(gpui::Role::Alert)
-                                .aria_label(why.clone())
-                                .text_color(color::ACTION)
-                                .child(why)
-                        })),
+                let by_key = self.by_key(cx);
+                let fields = div().when(by_key, |el| el.child(self.identity(cx))).child(
+                    self.field(
+                        if by_key { "Invitation" } else { "Invite link" },
+                        &self.code,
+                    )
+                    .children(wrong.map(|why| {
+                        div()
+                            .id("wrong")
+                            .role(gpui::Role::Alert)
+                            .aria_label(why.clone())
+                            .text_color(color::ACTION)
+                            .child(why)
+                    })),
                 );
                 match code {
-                    Ok(Code::Invitation(signed)) => fields
+                    Ok(Code::Invitation(signed, link_key)) => fields
                         .child(self.invitation(signed, cx))
                         .child(self.field("Your name", &self.name))
-                        .child(self.field("This device", &self.device)),
+                        .when(link_key.is_none(), |el| {
+                            el.child(self.field("This device", &self.device))
+                        }),
                     Ok(Code::Workspace(_)) => fields.child(self.field("Server", &self.server)),
                     Err(_) => fields,
                 }
@@ -560,7 +629,7 @@ impl Render for Onboarding {
             .flex()
             .items_center()
             .gap(px(6.))
-            .when(!self.lacks_key(), |el| {
+            .when(!self.lacks_key(cx), |el| {
                 el.child(
                     Button::new("go", label)
                         .primary()
@@ -568,6 +637,22 @@ impl Render for Onboarding {
                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 )
             })
+            .when(
+                self.joining && matches!(&code, Ok(Code::Invitation(_, Some(_)))) && !working,
+                |el| {
+                    el.child(
+                        Button::new("replace-link", "Use another link")
+                            .text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.code.update(cx, |input, cx| input.set_text("", cx));
+                                this.trusted = false;
+                                this.error = None;
+                                window.focus(&this.code.focus_handle(cx), cx);
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .when(further && !working, |el| {
                 let back = Button::new("back", "Back")
                     .quiet()

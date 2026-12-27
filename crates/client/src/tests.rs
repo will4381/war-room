@@ -640,6 +640,7 @@ impl Server {
                 member_name,
                 device_label,
                 sync,
+                ..
             } => {
                 check(&proof, AuthPurpose::JoinWorkspace)?;
                 verify_invitation(&invitation, WORKSPACE, &proof.identity.id, now())?;
@@ -895,12 +896,14 @@ async fn create_invite_join_and_collaborate_live() {
             role: Role::Member,
             issued_at: now(),
             expires_at: now() + 60_000,
+            link_from: None,
         })
         .unwrap();
     let mut joining = server.options(&guest, Mode::Live);
     joining.start = Start::JoinWorkspace {
         op_id: new_id(),
         invitation: Box::new(invitation.clone()),
+        link_key: None,
         member_name: "Alex".into(),
         device_label: "Linux".into(),
     };

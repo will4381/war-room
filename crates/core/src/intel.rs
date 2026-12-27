@@ -6,7 +6,9 @@ mod recap;
 #[cfg(test)]
 mod tests;
 
-pub use recap::{Attention, Recap, Section, Update, last_action, recap, recap_tasks, summarize};
+pub use recap::{
+    Attention, Recap, Section, Update, last_action, recap, recap_tasks, requests, summarize,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

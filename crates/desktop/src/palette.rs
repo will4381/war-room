@@ -17,7 +17,7 @@ use war_ui::{
     beam::{TURN, beam},
     color, icon, keycap,
     orb::{Orb, OrbSize, orb},
-    row, separator, status,
+    row, separator,
 };
 
 use crate::{
@@ -420,11 +420,13 @@ fn task_facts(id: &Id, cx: &App) -> Option<Div> {
         .assignee
         .as_ref()
         .map(|target| session.whom(&state, target));
-    let project = task
-        .project_id
-        .as_ref()
-        .and_then(|project| state.projects.get(project))
-        .map_or("None", |project| &project.name);
+    let objective = state
+        .strategy
+        .plans
+        .get(id)
+        .and_then(|p| p.objective_id.as_ref())
+        .and_then(|id| state.strategy.objectives.get(id))
+        .map_or("Standalone", |goal| goal.title.as_str());
     let row = |name: &'static str, value: SharedString, glyph: Option<gpui::AnyElement>| {
         div()
             .id(name)
@@ -453,10 +455,10 @@ fn task_facts(id: &Id, cx: &App) -> Option<Div> {
             .child(row(
                 "Status",
                 note.into(),
-                Some(status(("status", task.number as u64), mark).into_any_element()),
+                Some(crate::lists::task_mark(mark).into_any_element()),
             ))
             .child(row("Assignee", who.unwrap_or("Nobody".into()), face))
-            .child(row("Project", project.to_string().into(), None))
+            .child(row("Objective", objective.to_string().into(), None))
             .child(row("Priority", priority_word(task.priority).into(), None)),
     )
 }
@@ -487,7 +489,7 @@ impl Render for Palette {
                     .aria_label(if facts.is_some() {
                         "Task details"
                     } else {
-                        "Project actions"
+                        "Actions"
                     })
                     .shadow_lg()
             })
@@ -675,31 +677,6 @@ fn agents(state: &State, now: Millis) -> Vec<Target> {
             && i.capabilities.contains(&Capability::Work)
     });
     agents.map(|i| i.actor().as_target()).collect()
-}
-
-pub fn projects(
-    state: &State,
-    none: Option<&'static str>,
-    chosen: Option<&Id>,
-    run: impl Fn(Option<Id>, &mut Window, &mut App) + Clone + 'static,
-) -> Vec<Item> {
-    let mut projects: Vec<_> = state
-        .projects
-        .values()
-        .filter(|p| p.archived_at.is_none())
-        .collect();
-    projects.sort_by_cached_key(|p| p.name.to_lowercase());
-    let named = projects
-        .into_iter()
-        .map(|p| (p.name.clone().into(), Some(p.id.clone())));
-    let none = none.map(|label| (SharedString::from(label), None));
-    none.into_iter()
-        .chain(named)
-        .map(|(label, id)| {
-            let (run, checked) = (run.clone(), chosen == id.as_ref());
-            Item::new(label, move |window, cx| run(id.clone(), window, cx)).checked(checked)
-        })
-        .collect()
 }
 
 pub fn priorities(

@@ -705,16 +705,14 @@ async fn establish(
             );
             return Err(DomainError::new(ErrorCode::UnsupportedVersion, why).into());
         }
-        let prove = |purpose| {
+        let prove_with = |key: &war_identity::PrivateIdentity, purpose| {
             // The authority is the one TLS verified, never a value from the server. It keeps another
             // host from forwarding this challenge and using the answer.
             let authority = options.endpoint.authority();
-            let proof =
-                options
-                    .identity
-                    .prove(&challenge, &options.workspace_id, purpose, authority);
-            proof.map_err(|e| Error::Protocol(e.to_string()))
+            key.prove(&challenge, &options.workspace_id, purpose, authority)
+                .map_err(|e| Error::Protocol(e.to_string()))
         };
+        let prove = |purpose| prove_with(&options.identity, purpose);
         let message = match start {
             Start::EnrollAgent { pass, label } => ClientMessage::EnrollAgent {
                 proof: prove(AuthPurpose::EnrollAgent)?,
@@ -744,10 +742,14 @@ async fn establish(
             Start::JoinWorkspace {
                 op_id,
                 invitation,
+                link_key,
                 member_name,
                 device_label,
             } => ClientMessage::JoinWorkspace {
                 proof: prove(AuthPurpose::JoinWorkspace)?,
+                link_proof: link_key
+                    .map(|key| prove_with(&key, AuthPurpose::JoinWorkspace))
+                    .transpose()?,
                 op_id,
                 invitation: *invitation,
                 member_name,

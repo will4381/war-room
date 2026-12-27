@@ -256,7 +256,12 @@ impl<'a, S: Store> Cx<'a, S> {
             "a webhook alias has up to 32 lowercase letters, digits and dashes. \
              The address and credential belong in the server's settings",
         )?;
-        let detail = if s.enabled { "opted in" } else { "opted out" };
+        let detail = match (s.enabled, s.manage_objectives) {
+            (true, false) => "opted in",
+            (false, false) => "opted out",
+            (true, true) => "opted in, manages objectives",
+            (false, true) => "opted out, manages objectives",
+        };
         let paused = self
             .store
             .ops()?

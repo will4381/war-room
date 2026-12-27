@@ -104,6 +104,7 @@ impl Show<'_> {
             let (prefix, what) = match w.kind {
                 WaitingKind::Vote => ('D', "needs your vote"),
                 WaitingKind::Disagreement => ('D', "has no agreement yet"),
+                WaitingKind::FollowUp => ('D', "has follow-up work to approve"),
                 WaitingKind::Finding => ('I', "needs your finding"),
                 WaitingKind::Comparison => ('I', "is ready to compare"),
                 WaitingKind::Proposal => ('O', "waits for you to start or abandon it"),

@@ -1,6 +1,9 @@
-//! The four lists: what is in them, in which order, and how a row looks.
+//! Task lists and history: what is in them, in which order, and how a row looks.
 
-use std::{cmp::Reverse, collections::HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 use gpui::{Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px};
 use pulldown_cmark::{Event, Tag, TagEnd};
@@ -9,11 +12,10 @@ use war_core::{
     TaskFilter, TaskStatus, Verdict, text_matches,
 };
 use war_motion::sweep;
-use war_ui::{Icon, Status, Type, color, icon, row, separator, status, tag};
+use war_ui::{Icon, Status, Type, color, icon, row, separator};
 
 use crate::{
     input::is_unsafe,
-    look::GLYPH,
     portraits::{Face, MEDIUM, SMALL},
     session::{Session, status_word},
     time,
@@ -21,33 +23,39 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum View {
-    Inbox,
-    Projects,
     Tasks,
+    Inbox,
     Activity,
 }
 
 impl View {
-    pub const ALL: [Self; 4] = [Self::Inbox, Self::Projects, Self::Tasks, Self::Activity];
+    pub const ALL: [Self; 3] = [Self::Tasks, Self::Inbox, Self::Activity];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
-            Self::Projects => "Projects",
             Self::Tasks => "Tasks",
             Self::Activity => "Activity",
         }
     }
 
+    /// The tree comes first. Both history views belong to the same inbox control.
+    pub fn wave_index(self) -> usize {
+        match self {
+            Self::Tasks => 1,
+            Self::Inbox | Self::Activity => 2,
+        }
+    }
+
     pub fn key(self) -> &'static str {
-        ["1", "2", "3", "4"][self as usize]
+        ["2", "3", "4"][self as usize]
     }
 
     /// All rows of a list are equally high, so that thousands of them cost nothing.
     pub fn row_height(self) -> f32 {
         match self {
-            Self::Inbox | Self::Projects => 60.,
-            Self::Tasks => 40.,
+            Self::Inbox => 60.,
+            Self::Tasks => 54.,
             Self::Activity => 36.,
         }
     }
@@ -57,13 +65,15 @@ impl View {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
     pub text: String,
+    pub objective_id: Option<Id>,
+    /// Restrict an old shared link to its original set of tasks.
     pub project_id: Option<Id>,
     /// Assigned to this member or their agents, or claimed by them.
     pub member_id: Option<Id>,
     pub status: Option<TaskStatus>,
     pub min_priority: Option<Priority>,
     pub blocked: bool,
-    /// Also finished tasks and archived projects.
+    /// Also finished tasks.
     pub closed: bool,
 }
 
@@ -104,7 +114,6 @@ pub enum Row {
     /// Above the first event of a day.
     Date(Millis),
     Inbox(InboxItem),
-    Project(Id),
     Task(Id),
     Event(Activity),
     /// Asks the server for more when it comes into view.
@@ -117,19 +126,70 @@ impl Row {
         match self {
             Self::Heading(_) | Self::Date(_) | Self::Earlier => None,
             Self::Inbox(item) => Some(item.id.clone()),
-            Self::Project(id) | Self::Task(id) => Some(id.clone()),
+            Self::Task(id) => Some(id.clone()),
             Self::Event(event) => has_document(event).then(|| event.seq.to_string()),
         }
     }
 }
 
-/// Who joined or which device was added leads nowhere. The rest is about a task or a project.
+/// Only activity with a task has a document beside the list.
 fn has_document(event: &Activity) -> bool {
     event.task_id.is_some()
-        || matches!(
-            event.kind,
-            ActivityKind::ProjectCreated | ActivityKind::ProjectUpdated
-        )
+}
+
+/// An instruction on a task, shared by the list and the objective tree.
+/// A task can have several requests. Always lead with its most urgent one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Request {
+    Answer,
+    Review,
+    Check,
+    Assigned,
+}
+
+impl Request {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Answer => "Answer a question",
+            Self::Review => "Review the work",
+            Self::Check => "Check the result",
+            Self::Assigned => "Assigned to you",
+        }
+    }
+}
+
+pub type Requests = HashMap<Id, Request>;
+
+pub fn personal_requests(session: &Session, state: &State, inbox: &[InboxItem]) -> Requests {
+    let mut requests = Requests::new();
+    let reports = state.intel.latest_briefings();
+    for item in inbox {
+        if item.acked && !item.blocking {
+            continue;
+        }
+        let action = match item.kind {
+            InboxKind::QuestionAsked => Request::Answer,
+            InboxKind::ReviewRequested => Request::Review,
+            InboxKind::Assigned if item.from.principal_id() != session.me().principal_id() => {
+                Request::Assigned
+            }
+            InboxKind::SubmissionReceived
+                if !state.tasks.get(&item.task_id).is_some_and(|t| {
+                    reports
+                        .iter()
+                        .any(|b| b.task_id == t.id && t.latest_version == b.version)
+                }) =>
+            {
+                Request::Check
+            }
+            _ => continue,
+        };
+        requests
+            .entry(item.task_id.clone())
+            .and_modify(|r| *r = (*r).min(action))
+            .or_insert(action);
+    }
+    requests
 }
 
 /// Everything in one list, in order. `earlier` is activity from before the state, newest first, if there is more
@@ -141,6 +201,7 @@ pub fn rows(
     filter: &Filter,
     earlier: &[Activity],
     more: bool,
+    requests: &Requests,
 ) -> Vec<Row> {
     let now = session.now();
     let text = filter.text.trim();
@@ -157,29 +218,25 @@ pub fn rows(
             })
             .map(Row::Inbox)
             .collect(),
-        View::Projects => {
-            let mut projects: Vec<_> = state
-                .projects
-                .values()
-                .filter(|p| {
-                    (filter.wants_closed() || p.archived_at.is_none())
-                        && found(&[&p.name, &p.description])
-                })
-                .collect();
-            projects.sort_by_cached_key(|p| (p.archived_at.is_some(), p.name.to_lowercase()));
-            projects
-                .into_iter()
-                .map(|p| Row::Project(p.id.clone()))
-                .collect()
-        }
         View::Tasks => {
             let mut tasks: Vec<_> = state
                 .tasks
                 .values()
                 .filter(|t| filter.matches(t, now))
+                .filter(|t| {
+                    filter.objective_id.as_ref().is_none_or(|goal| {
+                        state
+                            .strategy
+                            .plans
+                            .get(&t.id)
+                            .and_then(|p| p.objective_id.as_ref())
+                            == Some(goal)
+                    })
+                })
                 .collect();
             tasks.sort_by_key(|t| {
                 (
+                    requests.get(&t.id).map_or(4, |r| *r as u8),
                     group(t.status_at(now)),
                     Reverse(t.priority),
                     Reverse(t.updated_at),
@@ -188,9 +245,13 @@ pub fn rows(
             let mut rows = Vec::with_capacity(tasks.len() + 5);
             let mut last = None;
             for task in tasks {
-                let status = task.status_at(now);
-                if last.replace(status) != Some(status) {
-                    rows.push(Row::Heading(status_word(status).into()));
+                let label = if requests.contains_key(&task.id) {
+                    "Needs you"
+                } else {
+                    status_word(task.status_at(now))
+                };
+                if last.replace(label) != Some(label) {
+                    rows.push(Row::Heading(label.into()));
                 }
                 rows.push(Row::Task(task.id.clone()));
             }
@@ -240,6 +301,55 @@ pub fn task_status(task: &Task, now: Millis) -> Status {
         TaskStatus::InReview => Status::Review,
         TaskStatus::Done => Status::Done,
         TaskStatus::Cancelled => Status::Queued,
+    }
+}
+
+/// A fixed footprint keeps titles aligned across states. The compositor
+/// scales the bars in place and holds their first pose with reduced motion.
+pub fn task_mark(mark: Status) -> Div {
+    use gpui::{Easing, TimedTransformation, Transformation, size, svg};
+    use std::time::Duration;
+    const BAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 15"><rect width="3" height="15" rx="1.5" fill="white"/></svg>"#;
+
+    let slot = div()
+        .flex_none()
+        .size(px(18.))
+        .flex()
+        .items_center()
+        .justify_center();
+    match mark {
+        Status::Idle => slot.child(
+            div()
+                .size(px(13.))
+                .rounded(px(3.5))
+                .border(px(1.5))
+                .border_color(color::MUTED),
+        ),
+        Status::Working => slot.gap(px(2.)).children(
+            [(0.44, 0.83, 560), (1., 0.52, 710), (0.62, 0.96, 460)]
+                .into_iter()
+                .map(|(from, to, ms)| {
+                    svg()
+                        .data(BAR)
+                        .w(px(3.))
+                        .h(px(15.))
+                        .text_color(color::WORKING)
+                        .with_timed_transformation(
+                            TimedTransformation::new(Duration::from_millis(ms))
+                                .from(Transformation::scale(size(1., from)))
+                                .to(Transformation::scale(size(1., to)))
+                                .with_easing(Easing::EaseInOut)
+                                .alternate()
+                                .with_max_fps(20.),
+                        )
+                }),
+        ),
+        Status::Review => slot.child(icon(Icon::Eye, color::REVIEW).size(px(18.))),
+        Status::Done => slot.child(icon(Icon::Check, color::SUCCESS).size(px(17.))),
+        Status::Queued => slot.child(icon(Icon::Cross, color::FAINT).size(px(16.))),
+        Status::Blocked | Status::Failed => {
+            slot.child(icon(Icon::AlertTriangle, color::ACTION).size(px(16.)))
+        }
     }
 }
 
@@ -300,7 +410,13 @@ pub struct Scene<'a> {
 
 impl Scene<'_> {
     /// Fills the height that the list gives it.
-    pub fn row(&self, index: usize, item: &Row, selected: bool) -> Stateful<Div> {
+    pub fn row(
+        &self,
+        index: usize,
+        item: &Row,
+        selected: bool,
+        requests: &Requests,
+    ) -> Stateful<Div> {
         let base = match item.key() {
             Some(_) => row(("row", index), selected),
             // Nothing happens on a click, so nothing promises that.
@@ -328,9 +444,8 @@ impl Scene<'_> {
                 .child(title.clone()),
             Row::Date(at) => date_line(("row", index), *at).size_full().px(px(10.)),
             Row::Inbox(item) => self.inbox(base, item),
-            Row::Project(id) => self.project(base, id),
             Row::Task(id) => match self.state.tasks.get(id) {
-                Some(task) => self.task(base, task),
+                Some(task) => self.task(base, task, requests.get(id).copied()),
                 None => base,
             },
             Row::Event(event) => self.event(base, event),
@@ -423,130 +538,78 @@ impl Scene<'_> {
         }
     }
 
-    fn project(&self, base: Stateful<Div>, id: &Id) -> Stateful<Div> {
-        let Some(project) = self.state.projects.get(id) else {
-            return base;
-        };
-        let tasks = self
-            .state
-            .tasks
-            .values()
-            .filter(|t| t.project_id.as_ref() == Some(id) && !t.status.is_closed());
-        let (mut counts, mut blocked) = ([0; 3], 0);
-        for task in tasks {
-            counts[usize::from(group(task.status_at(self.now)))] += 1;
-            blocked += usize::from(task.is_blocked());
-        }
-        let parts = [
-            (counts[0], "in review"),
-            (counts[1], "in progress"),
-            (counts[2], "open"),
-        ];
-        let parts: Vec<_> = parts
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, what)| format!("{n} {what}"))
-            .collect();
-        let summary = match (project.archived_at, parts.is_empty()) {
-            (Some(at), _) => format!("Archived {}", time::short(at)),
-            (None, true) => "Nothing open".into(),
-            (None, false) => parts.join(", "),
-        };
-        let title = if project.archived_at.is_some() {
-            color::MUTED
-        } else {
-            color::TEXT
-        };
-        let folder = icon(Icon::Folder, color::MUTED).size(GLYPH).mt(px(2.));
-        base.aria_label(format!("{}. {summary}", project.name))
-            .child(two_lines(
-                folder,
-                title,
-                project.name.clone(),
-                String::new(),
-                color::FAINT,
-                summary,
-            ))
-            .when(blocked > 0, |el| {
-                el.child(tag(format!("{blocked} blocked"), color::ACTION))
-            })
-            .children(self.live(id, color::WORKING))
-    }
-
-    pub fn task(&self, base: Stateful<Div>, task: &Task) -> Stateful<Div> {
+    fn task(&self, base: Stateful<Div>, task: &Task, request: Option<Request>) -> Stateful<Div> {
         let mark = task_status(task, self.now);
         let closed = task.status.is_closed();
-        let person = match task.active_claim(self.now) {
-            Some(claim) => Some((
-                Face::actor(&claim.holder),
-                self.session.who(self.state, &claim.holder),
-            )),
-            None => task.assignee.as_ref().map(|target| {
-                (
-                    Face::target(self.state, Some(target)),
-                    self.session.whom(self.state, target),
-                )
-            }),
+        let priority = (!closed && matches!(task.priority, Priority::High | Priority::Urgent))
+            .then(|| priority_word(task.priority));
+        let board = &self.state.strategy;
+        let objective = board
+            .plans
+            .get(&task.id)
+            .and_then(|p| p.objective_id.as_ref())
+            .and_then(|key| board.objectives.get(key));
+        let waiting = || {
+            use war_core::strategy::{Gate, Node, gates};
+            let gate = gates(board, &Node::Task(task.id.clone()), &|id| {
+                self.state.tasks.get(id).map(|t| t.status_at(self.now))
+            })
+            .into_iter()
+            .next()?;
+            Some(match gate {
+                Gate::WaitsFor(Node::Task(id)) => {
+                    format!("Waits for #{}", self.state.tasks.get(&id)?.number)
+                }
+                Gate::WaitsFor(Node::Objective(id)) => {
+                    format!("Waits for {}", board.objectives.get(&id)?.title)
+                }
+                Gate::Blocked { .. } => "Blocked".to_string(),
+                _ => "Waiting".to_string(),
+            })
         };
-        let urgent = match task.priority {
-            _ if closed => None,
-            Priority::Urgent => Some(color::ACTION),
-            Priority::High => Some(color::MUTED),
-            Priority::Normal | Priority::Low => None,
+        let note = match request {
+            Some(r @ (Request::Answer | Request::Review | Request::Check)) => {
+                Some(r.label().to_owned())
+            }
+            _ if !closed && task.is_blocked() => Some("Blocked".to_owned()),
+            _ if task.status_at(self.now) == TaskStatus::Open
+                && let Some(reason) = waiting() =>
+            {
+                Some(reason)
+            }
+            Some(r) => Some(r.label().to_owned()),
+            None => None,
         };
-        let important = if urgent.is_some() {
-            format!(", {}", priority_word(task.priority))
+        let context = note
+            .as_deref()
+            .or_else(|| objective.map(|o| o.title.as_str()));
+        let state = status_word(task.status_at(self.now));
+        let hint = match (priority, context) {
+            (Some(p), Some(item)) => format!("{p} · {item}"),
+            (Some(p), None) => format!("{p} priority"),
+            (None, Some(item)) => item.to_owned(),
+            (None, None) => format!("Task #{}", task.number),
+        };
+        let attention = request.is_some() || !closed && task.is_blocked();
+        let number = if context.is_some() || priority.is_some() {
+            format!("#{}", task.number)
         } else {
             String::new()
         };
-        base.aria_label(format!(
-            "#{} {}, {}{important}",
-            task.number,
-            task.title,
-            mark.label()
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .justify_center()
-                .w(GLYPH)
-                .child(status(("task", task.number as u64), mark)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(!closed, |el| el.font_weight(FontWeight::MEDIUM))
-                .text_color(if closed { color::MUTED } else { color::TEXT })
-                .child(task.title.clone()),
-        )
-        .children(person.map(|(face, name)| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .max_w(px(140.))
-                .child(face.draw(self.session, SMALL))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .type_label()
-                        .text_color(color::FAINT)
-                        .child(name),
-                )
-        }))
-        // Always there, so that the names above and below line up.
-        .child(
-            div()
-                .flex_none()
-                .w(px(14.))
-                .children(urgent.map(|tint| icon(Icon::ArrowUp, tint))),
-        )
-        .children(self.live(&task.id, mark.color()))
+        base.aria_label(format!("#{} {}, {state}, {hint}", task.number, task.title))
+            .child(two_lines(
+                task_mark(mark).mt(px(1.)),
+                if closed { color::MUTED } else { color::TEXT },
+                task.title.clone(),
+                number,
+                if attention || priority.is_some() && task.priority == Priority::Urgent {
+                    color::ACTION
+                } else {
+                    color::MUTED
+                },
+                hint,
+            ))
+            .children(self.live(&task.id, mark.color()))
     }
 
     fn event(&self, base: Stateful<Div>, event: &Activity) -> Stateful<Div> {

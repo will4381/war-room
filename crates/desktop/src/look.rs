@@ -11,6 +11,8 @@ pub use war_ui::avatar::portrait;
 
 use crate::session::Session;
 
+/// Horizontal inset for the full-window queues, including the hover surface.
+pub const QUEUE_INSET: Pixels = px(20.);
 /// Icons beside body text.
 pub const GLYPH: Pixels = px(16.);
 /// A comfortable line of text.
@@ -90,15 +92,6 @@ pub fn one_line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stat
             tooltip(line.clone())(window, cx)
         }
     })
-}
-
-/// A word that leads somewhere, such as a view or a page.
-pub fn nav(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    tab(id, label, selected).h(px(30.)).px(px(11.))
 }
 
 /// Names a control and its key while the pointer rests on it.

@@ -490,6 +490,40 @@ impl<S: Store> Cx<'_, S> {
             Err(DomainError::forbidden(format!("only a person can {what}")))
         }
     }
+    /// People, and agents whose owner lets them manage objectives in this project
+    /// and that of the parent. Stewardship and capabilities are checked apart.
+    fn manages(&self, project: Option<&Id>, parent: Option<&Id>) -> Result<bool> {
+        let me = self.actor();
+        if me.is_human() {
+            return Ok(true);
+        }
+        let ops = self.store.ops()?;
+        let operator = ops.operators.get(&me.identity_id).filter(|o| {
+            o.member_id == me.member_id
+                && o.settings.manage_objectives
+                && o.paused.is_none()
+                && ops.control.paused.is_none()
+        });
+        let Some(operator) = operator else {
+            return Ok(false);
+        };
+        let allowed = &operator.settings.projects;
+        let within = |p: Option<&Id>| allowed.is_empty() || p.is_some_and(|p| allowed.contains(p));
+        let parent = parent.and_then(|id| self.board.objectives.get(id));
+        Ok(within(project) && parent.is_none_or(|p| within(p.project_id.as_ref())))
+    }
+    fn manage(&self, project: Option<&Id>, parent: Option<&Id>, what: &str) -> Result<()> {
+        if self.manages(project, parent)? {
+            Ok(())
+        } else {
+            Err(DomainError::forbidden(format!(
+                "only a person, or an agent whose owner lets it manage objectives here, can {what}"
+            )))
+        }
+    }
+    fn manage_objective(&self, o: &Objective, what: &str) -> Result<()> {
+        self.manage(o.project_id.as_ref(), o.parent.as_ref(), what)
+    }
     fn allow(&self, ok: bool, why: &str) -> Result<()> {
         if ok || self.access.is_admin() {
             Ok(())
@@ -818,7 +852,7 @@ impl<S: Store> Cx<'_, S> {
             } => {
                 let mut o = self.stewarded(&objective_id, Capability::Create)?;
                 if o.status == ObjectiveStatus::Active {
-                    self.human("change an objective that has started")?;
+                    self.manage_objective(&o, "change an objective that has started")?;
                 }
                 if let Some(value) = new_title {
                     o.title = title(&value)?;
@@ -827,7 +861,12 @@ impl<S: Store> Cx<'_, S> {
                     o.outcome = required("outcome", &value, bounds::DETAIL)?;
                 }
                 if let Some(texts) = criteria {
-                    o.criteria = self.criteria(&texts, &o.criteria)?;
+                    let criteria = self.criteria(&texts, &o.criteria)?;
+                    let kept = |old: &Criterion| criteria.iter().any(|c| c.text == old.text);
+                    if !o.criteria.iter().all(kept) {
+                        self.loosen(&o.created_by)?;
+                    }
+                    o.criteria = criteria;
                 }
                 if let Some(targets) = responsible {
                     o.responsible = self.people(targets, Capability::Work)?;
@@ -841,10 +880,15 @@ impl<S: Store> Cx<'_, S> {
             } => {
                 let mut o = self.stewarded(&objective_id, Capability::Create)?;
                 if o.status == ObjectiveStatus::Active {
-                    self.human("move an objective that has started")?;
+                    const MOVE: &str = "move an objective that has started";
+                    self.manage_objective(&o, MOVE)?;
+                    self.manage(o.project_id.as_ref(), parent.as_ref(), MOVE)?;
                     // An active branch counts toward its parent.
                     if let Some(old) = &o.parent {
                         self.stewards(&self.objective(old)?)?;
+                        if !o.optional && (optional || parent.as_ref() != Some(old)) {
+                            self.loosen(&o.created_by)?;
+                        }
                     }
                     if let Some(new) = &parent {
                         self.stewards(&self.objective(new)?)?;
@@ -858,8 +902,9 @@ impl<S: Store> Cx<'_, S> {
                 Ok(Draft::new(Record::Objective(o), "Objective moved"))
             }
             A::StartObjective { objective_id } => {
-                self.human("start an objective")?;
+                self.can(Capability::Create)?;
                 let mut o = self.objective(&objective_id)?;
+                self.manage_objective(&o, "start an objective")?;
                 if o.status != ObjectiveStatus::Proposed {
                     return Err(DomainError::conflict("objective is not a proposal"));
                 }
@@ -909,18 +954,26 @@ impl<S: Store> Cx<'_, S> {
                     self.stewards(&o)?;
                 }
                 if !(o.status == ObjectiveStatus::Proposed && self.is_me(&o.created_by)) {
-                    self.human("abandon this objective")?;
+                    self.manage_objective(&o, "abandon this objective")?;
+                    if o.status == ObjectiveStatus::Active {
+                        self.loosen(&o.created_by)?;
+                    }
                 }
                 o.status = ObjectiveStatus::Abandoned;
                 o.closed = Some(self.mark(required("reason", &reason, bounds::NOTE)?));
                 Ok(Draft::new(Record::Objective(o), "Objective abandoned"))
             }
             A::ReopenObjective { objective_id } => {
-                self.human("reopen an objective")?;
+                self.can(Capability::Create)?;
                 let mut o = self.objective(&objective_id)?;
+                self.manage_objective(&o, "reopen an objective")?;
                 self.stewards(&o)?;
                 if !o.status.is_closed() {
                     return Err(DomainError::conflict("objective is not closed"));
+                }
+                // An agent cannot undo someone else's decision to close it.
+                if let Some(closed) = &o.closed {
+                    self.loosen(&closed.by)?;
                 }
                 if let Some(parent) = &o.parent {
                     self.stewards(&self.open_objective(parent)?)?;
@@ -956,12 +1009,8 @@ impl<S: Store> Cx<'_, S> {
                 Ok(Draft::new(Record::Objective(o), "Blocker cleared"))
             }
 
-            A::AddTask { task } => {
-                if task.objective_id.is_none() {
-                    return Err(DomainError::invalid("name an objective for the task"));
-                }
-                self.create_task(task, None, false)
-            }
+            A::AddTask { task } => self.planned_task(task, None),
+            A::AddTypedTask { task, work_type } => self.planned_task(task, Some(work_type)),
             A::LinkTask {
                 task_id,
                 objective_id,
@@ -1002,10 +1051,13 @@ impl<S: Store> Cx<'_, S> {
             } => {
                 self.can(Capability::Discuss)?;
                 let mut d = self.open_discovery(&discovery_id)?;
-                self.allow(
-                    self.actor().is_human() || self.is_me(&d.by),
-                    "only a person or the agent that reported it can do that",
-                )?;
+                if !self.is_me(&d.by) {
+                    self.manage(
+                        d.project_id.as_ref(),
+                        None,
+                        "triage someone else's discovery",
+                    )?;
+                }
                 let did = match disposition {
                     Disposition::Investigating => "Investigating discovery",
                     Disposition::Saved => "Discovery saved",
@@ -1025,11 +1077,12 @@ impl<S: Store> Cx<'_, S> {
                 discovery_id,
                 mut task,
             } => {
-                self.human("turn a discovery into work")?;
                 let d = self.open_discovery(&discovery_id)?;
                 if task.project_id.is_none() && task.objective_id.is_none() {
                     task.project_id = d.project_id.clone();
                 }
+                let objective = task.objective_id.as_ref();
+                self.convert(&d, task.project_id.clone(), objective)?;
                 let became = Node::Task(self.op.op_id.clone());
                 Ok(self
                     .create_task(task, None, false)?
@@ -1039,11 +1092,12 @@ impl<S: Store> Cx<'_, S> {
                 discovery_id,
                 mut objective,
             } => {
-                self.human("turn a discovery into work")?;
                 let d = self.open_discovery(&discovery_id)?;
                 if objective.project_id.is_none() && objective.parent.is_none() {
                     objective.project_id = d.project_id.clone();
                 }
+                let parent = objective.parent.as_ref();
+                self.convert(&d, objective.project_id.clone(), parent)?;
                 let o = self.new_objective(objective)?;
                 let became = Node::Objective(o.id.clone());
                 Ok(
@@ -1193,7 +1247,9 @@ impl<S: Store> Cx<'_, S> {
 
     fn new_objective(&self, draft: ObjectiveDraft) -> Result<Objective> {
         self.can(Capability::Create)?;
-        let proposed = draft.propose || !self.actor().is_human();
+        let project_id = self.scope(draft.project_id, draft.parent.as_ref())?;
+        let proposed =
+            draft.propose || !self.manages(project_id.as_ref(), draft.parent.as_ref())?;
         if let Some(id) = &draft.parent {
             let parent = self.open_objective(id)?;
             if !proposed {
@@ -1213,7 +1269,7 @@ impl<S: Store> Cx<'_, S> {
             title: title(&draft.title)?,
             outcome: required("outcome", &draft.outcome, bounds::DETAIL)?,
             criteria: self.criteria(&draft.criteria, &[])?,
-            project_id: self.scope(draft.project_id, draft.parent.as_ref())?,
+            project_id,
             optional: draft.optional && draft.parent.is_some(),
             parent: draft.parent,
             responsible,
@@ -1305,14 +1361,23 @@ impl<S: Store> Cx<'_, S> {
 
     // ------------------------------------------------------------ plan
 
-    /// `approved` skips stewardship: the parties agreed to the task.
+    fn planned_task(&self, task: TaskDraft, work_type: Option<String>) -> Result<Draft> {
+        if task.objective_id.is_none() && task.depends_on.is_empty() {
+            return Err(DomainError::invalid(
+                "name an objective or a prerequisite for this task",
+            ));
+        }
+        self.create_task(task, work_type, false)
+    }
+
+    /// Approved follow-ups and investigation assignments already have authorization.
     fn create_task(
         &self,
         draft: TaskDraft,
-        assignee: Option<Target>,
+        work_type: Option<String>,
         approved: bool,
     ) -> Result<Draft> {
-        let assignee = assignee.or(draft.assignee);
+        let assignee = draft.assignee;
         if let Some(id) = &draft.objective_id {
             let o = self.open_objective(id)?;
             if !approved {
@@ -1332,10 +1397,12 @@ impl<S: Store> Cx<'_, S> {
         plan.optional = draft.optional && draft.objective_id.is_some();
         let project_id = self.scope(draft.project_id, draft.objective_id.as_ref())?;
         plan.objective_id = draft.objective_id;
-        let task = extension::base(
+        let task = crate::ops::decide(
             self.store,
             self.op,
-            Command::CreateTask {
+            self.access,
+            crate::ops::Action::CreateTask {
+                work_type,
                 title: draft.title,
                 body: draft.body,
                 project_id,
@@ -1459,6 +1526,15 @@ impl<S: Store> Cx<'_, S> {
             remarks: vec![],
         };
         Ok(Draft::new(Record::Discovery(d), "Discovery"))
+    }
+
+    /// Whether the actor may turn `d` into work in this place.
+    fn convert(&self, d: &Discovery, project: Option<Id>, objective: Option<&Id>) -> Result<()> {
+        const WHAT: &str = "turn a discovery into work";
+        self.can(Capability::Create)?;
+        self.manage(d.project_id.as_ref(), None, WHAT)?;
+        let project = self.scope(project, objective)?;
+        self.manage(project.as_ref(), objective, WHAT)
     }
 
     fn converted(&self, mut d: Discovery, became: Node) -> Record {
@@ -1734,9 +1810,8 @@ impl<S: Store> Cx<'_, S> {
         if task.project_id.is_none() && task.objective_id.is_none() {
             task.project_id = d.project_id.clone();
         }
-        Ok(self
-            .create_task(task, assignee, true)?
-            .and(Record::Decision(d)))
+        task.assignee = assignee.or(task.assignee);
+        Ok(self.create_task(task, None, true)?.and(Record::Decision(d)))
     }
 
     // ------------------------------------------------------------ investigations
@@ -1832,13 +1907,14 @@ impl<S: Store> Cx<'_, S> {
         self.ensure_investigator_stopped(&i, &operator)?;
         let mut draft = self.create_task(TaskDraft {
             title: i.title,
+            assignee: Some(agent),
             body: format!("Independent investigation I{0}. Read it with war investigations show I{0}. Return your finding only with war investigations submit I{0}. Keep the analysis out of shared tasks, comments and attachments.", i.number),
             project_id: i.project_id,
             objective_id: i.objective_id,
             role: format!("Independent investigation I{}", i.number),
             optional: true,
             ..TaskDraft::default()
-        }, Some(agent), true)?;
+        }, None, true)?;
         let [Record::Plan(plan)] = draft.records.as_mut_slice() else {
             return Err(DomainError::conflict("missing investigation plan"));
         };

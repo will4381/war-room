@@ -47,6 +47,8 @@ pub enum WaitingKind {
     Vote,
     /// Everyone answered, and not alike.
     Disagreement,
+    /// The chosen option has work a person can approve.
+    FollowUp,
     /// An investigation needs your finding.
     Finding,
     /// Findings that you asked for are ready to compare.
@@ -203,6 +205,15 @@ pub fn waiting(board: &Board, actor: &Actor) -> Vec<Waiting> {
             } else if d.responded.len() == d.parties.len() {
                 push(WaitingKind::Disagreement, &d.id, d.number, &d.title);
             }
+        } else if actor.is_human()
+            && (party || d.created_by.as_target().includes(actor))
+            && d.status == DecisionStatus::Agreed
+            && d.follow_ups.iter().any(|step| {
+                step.approved.is_none() && (step.option.is_none() || step.option == d.outcome)
+            })
+        {
+            // An admin can also approve, but don't summon uninvolved admins.
+            push(WaitingKind::FollowUp, &d.id, d.number, &d.title);
         }
     }
     let me = actor.principal_id();

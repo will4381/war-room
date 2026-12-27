@@ -83,6 +83,9 @@ pub enum ClientMessage {
         /// Becomes the new member's ID.
         op_id: Id,
         invitation: SignedInvitation,
+        /// For an invitation link: the same challenge, signed by the link's own key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_proof: Option<AuthProof>,
         member_name: String,
         device_label: String,
         #[serde(default)]

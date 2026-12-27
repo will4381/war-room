@@ -98,6 +98,9 @@ impl Scene {
                 break name.to_owned();
             }
         };
+        if name == "objectives" {
+            return Ok(Some(Self::Map));
+        }
         let known = Self::ALL.iter().find(|(n, _)| *n == name);
         known.map(|(_, scene)| Some(*scene)).ok_or_else(|| {
             let names: Vec<_> = Self::ALL.iter().map(|(n, _)| *n).collect();
@@ -139,7 +142,7 @@ pub fn open(scene: Scene, session: &Entity<Session>, cx: &mut App) {
         )
         .expect("a valid workspace"),
         Scene::Splash => Server::research(key.public()).connecting(),
-        Scene::Map | Scene::Operators | Scene::Briefing | Scene::Engineering => {
+        Scene::Map | Scene::Projects | Scene::Operators | Scene::Briefing | Scene::Engineering => {
             operations::server(key.public())
         }
         Scene::ManyTasks => Server::many_tasks(key.public()),
@@ -149,9 +152,12 @@ pub fn open(scene: Scene, session: &Entity<Session>, cx: &mut App) {
     session.update(cx, |session, cx| session.start_demo(key, server, cx));
 }
 
-/// Goes from the inbox to the scene, through the same actions as the keyboard.
+/// Goes from the tree to the scene, through the same actions as the keyboard.
 pub fn stage(scene: Scene, window: &mut Window, cx: &mut App) {
     let session = Session::global(cx);
+    if matches!(scene, Scene::Reading | Scene::Review | Scene::Inbox) {
+        window.dispatch_action(Box::new(Go(View::Inbox)), cx);
+    }
     if let Scene::Reading | Scene::LongReading | Scene::Review = scene {
         let state = session.read(cx).state();
         let long = state
@@ -180,7 +186,7 @@ pub fn stage(scene: Scene, window: &mut Window, cx: &mut App) {
                 .clone();
             return session.update(cx, |_, cx| cx.emit(SessionEvent::Show(id)));
         }
-        Scene::Projects => Box::new(Go(View::Projects)),
+        Scene::Projects => Box::new(crate::keys::ShowMap),
         Scene::Tasks | Scene::ManyTasks => Box::new(Go(View::Tasks)),
         Scene::Activity => Box::new(Go(View::Activity)),
         Scene::Reading | Scene::LongReading => Box::new(Read),

@@ -4,12 +4,13 @@
 mod form;
 mod graph;
 mod inspector;
+mod path;
 #[cfg(all(test, feature = "demo"))]
 mod tests;
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
 };
 
@@ -36,8 +37,8 @@ use war_ui::{
 use crate::{
     keys::{Back, Down, End, Home, Open, PageDown, PageUp, Up},
     layout_probe::LayoutProbe,
-    look::{change, one_line},
-    palette::{self, Item, Palette},
+    look::one_line,
+    palette::{Item, Palette},
     portraits::Face,
     reader::Reader,
     room::BAR,
@@ -45,7 +46,7 @@ use crate::{
     time,
 };
 use form::{Form, Kind as FormKind};
-use graph::{Kind, NODE, Plan, Way};
+use graph::{NODE, Plan, Way};
 
 actions!(strategy, [Previous, Next]);
 
@@ -60,6 +61,12 @@ pub fn init(cx: &mut App) {
 
 pub enum StrategyEvent {
     OpenTask(Id),
+    Prerequisites(Id),
+    Tasks(Id),
+    NewTask {
+        objective_id: Id,
+        after: Option<Id>,
+    },
     /// Asks for a runner for this task. Nothing is committed yet.
     Deploy(Id),
     /// The objective that this person looks at now.
@@ -71,14 +78,6 @@ enum Tab {
     Objectives,
     Intelligence,
     Decisions,
-}
-
-impl Tab {
-    const ALL: [(Self, &str); 3] = [
-        (Self::Objectives, "Objectives"),
-        (Self::Intelligence, "Findings"),
-        (Self::Decisions, "Decisions"),
-    ];
 }
 
 /// One record of the board.
@@ -212,8 +211,16 @@ pub struct Strategy {
     selected: [Option<About>; 3],
     /// Shows the objectives as rows instead of the graph.
     listed: bool,
-    /// Only the objectives of one project.
-    project: Option<Id>,
+    /// The task in focus is independent of the outcome being explored.
+    cursor: Option<Id>,
+    hovered: Option<Id>,
+    details: bool,
+    /// Follow the next available step until the user chooses a specific one.
+    follow: bool,
+    requests: crate::lists::Requests,
+    /// Action eligibility runs the core rules. Recompute on selection or state
+    /// changes, never on a portrait or transition frame.
+    step_summary: Option<(bool, String)>,
 
     standing: BTreeMap<Id, Standing>,
     plan: Plan,
@@ -231,6 +238,7 @@ pub struct Strategy {
     announced: Option<Id>,
 
     canvas: ScrollHandle,
+    viewport: gpui::Size<Pixels>,
     /// Bring this objective into view with the next frame.
     reveal: bool,
     drag: Option<Drag>,
@@ -281,7 +289,12 @@ impl Strategy {
             tab: Tab::Objectives,
             selected: [None, None, None],
             listed: false,
-            project: None,
+            cursor: None,
+            hovered: None,
+            details: false,
+            follow: true,
+            requests: HashMap::new(),
+            step_summary: None,
             standing: BTreeMap::new(),
             plan: Plan::default(),
             planned: graph::Topology::default(),
@@ -292,6 +305,7 @@ impl Strategy {
             watching: vec![],
             announced: None,
             canvas: ScrollHandle::new(),
+            viewport: Default::default(),
             reveal: false,
             drag: None,
             list: UniformListScrollHandle::new(),
@@ -375,40 +389,51 @@ impl Strategy {
         }
         let waiting: HashSet<Id> = waiting.into_iter().map(|w| w.id).collect();
         self.rows = self.list_rows(&state, session.me(), &waiting);
-        let first = self.rows.iter().find_map(Row::about).cloned();
-        if !self.shows_graph() && self.about().is_none() {
-            self.selected[self.tab as usize] = first;
+        if self.about().is_none() {
+            let first = self.rows.iter().find_map(Row::about).cloned();
+            // Enter an active tree at its root. A blocker on a branch shouldn't
+            // make the rest of the objective disappear on first launch.
+            self.selected[self.tab as usize] = if self.tab == Tab::Objectives {
+                board
+                    .objectives
+                    .values()
+                    .filter(|o| o.parent.is_none() && o.status == ObjectiveStatus::Active)
+                    .max_by_key(|o| (o.updated_at, o.number))
+                    .map(|o| About::Objective(o.id.clone()))
+                    .or(first)
+            } else {
+                first
+            };
         }
 
-        let topology = graph::Topology::of(board, &self.shown(board));
+        let goal = self.goal(board);
+        let topology = goal.map_or_else(graph::Topology::default, |o| {
+            graph::Topology::path(&state, o)
+        });
         if self.planned != topology {
             self.plan = topology.layout();
+            self.hovered = None;
             self.planned = topology;
+            self.reveal = true;
         }
+        self.requests = crate::lists::personal_requests(
+            session,
+            &state,
+            &war_core::inbox(&state, session.me(), session.now(), false),
+        );
+        if self.follow
+            || self
+                .cursor
+                .as_deref()
+                .is_none_or(|id| self.plan.at(id).is_none())
+        {
+            let next = self.next_step(session, &state);
+            self.reveal |= self.cursor != next;
+            self.cursor = next;
+        }
+        self.refresh_step_summary(session, &state);
         self.announce(cx);
         cx.notify();
-    }
-
-    fn in_project(&self, o: &Objective) -> bool {
-        self.project.is_none() || o.project_id == self.project
-    }
-
-    /// The objectives in the graph. An abandoned one only shows while something hangs on it, or while it is open.
-    fn shown(&self, board: &Board) -> BTreeSet<Id> {
-        let abandoned = |o: &Objective| o.status == ObjectiveStatus::Abandoned;
-        let used = |id: &Id| {
-            let on = |d: &strategy::Dependency| matches!(&d.on, Node::Objective(on) if on == id);
-            board.objectives.values().any(|o| {
-                !abandoned(o) && (o.parent.as_ref() == Some(id) || o.depends_on.iter().any(on))
-            })
-        };
-        let open = self.selected[0].as_ref().map(About::id);
-        board
-            .objectives
-            .values()
-            .filter(|o| open == Some(&o.id) || self.in_project(o) && (!abandoned(o) || used(&o.id)))
-            .map(|o| o.id.clone())
-            .collect()
     }
 
     fn list_rows(&self, state: &State, me: &Actor, waiting: &HashSet<Id>) -> Vec<Row> {
@@ -419,7 +444,7 @@ impl Strategy {
         };
         let heads: &[&'static str] = match self.tab {
             Tab::Objectives => {
-                for o in board.objectives.values().filter(|o| self.in_project(o)) {
+                for o in board.objectives.values() {
                     let group = match self.standing[&o.id].stage {
                         _ if waiting.contains(&o.id) => 0,
                         Stage::Blocked => 1,
@@ -429,7 +454,7 @@ impl Strategy {
                         Stage::Done => 5,
                         Stage::Abandoned => 6,
                     };
-                    add(group, o.number.into(), About::Objective(o.id.clone()));
+                    add(group, -o.updated_at, About::Objective(o.id.clone()));
                 }
                 &[
                     "Waiting for you",
@@ -521,6 +546,12 @@ impl Strategy {
 
     fn select(&mut self, about: Option<About>, cx: &mut Context<Self>) {
         if self.about() != about.as_ref() {
+            if self.tab == Tab::Objectives {
+                self.cursor = None;
+                self.follow = true;
+                self.details = false;
+                self.canvas.set_offset(Point::default());
+            }
             // What was written stays as a draft.
             self.form = None;
             self.asked = None;
@@ -544,6 +575,7 @@ impl Strategy {
             return;
         }
         self.tab = tab;
+        self.details = false;
         self.form = None;
         self.asked = None;
         self.inside = false;
@@ -557,25 +589,24 @@ impl Strategy {
     /// Follows a link to another record.
     fn go(&mut self, about: About, cx: &mut Context<Self>) {
         self.turn_to(about.tab(), cx);
-        let state = self.session.read(cx).state();
-        // The filter must not hide what somebody asked for.
-        if let About::Objective(id) = &about
-            && let Some(o) = state.strategy.objectives.get(id)
-            && !self.in_project(o)
-        {
-            self.project = None;
+        if self.tab == Tab::Objectives {
+            self.listed = false;
         }
         self.select(Some(about), cx);
+        if self.shows_graph() {
+            self.show_details(cx);
+        }
     }
 
     fn step(&mut self, way: Way, cx: &mut Context<Self>) {
         if self.shows_graph() {
-            let next = match self.about() {
-                Some(about) => self.plan.beside(about.id(), way).cloned(),
-                None => self.start(),
-            };
-            if let Some(id) = next {
-                self.select(Some(About::Objective(id)), cx);
+            if let Some(id) = self
+                .cursor
+                .as_deref()
+                .and_then(|id| self.plan.beside(id, way))
+                .cloned()
+            {
+                self.choose_step(id, cx);
             }
             return;
         }
@@ -591,13 +622,6 @@ impl Strategy {
         }
     }
 
-    /// Where the keys begin in the graph: with work that can go on.
-    fn start(&self) -> Option<Id> {
-        let nodes = || self.plan.nodes.iter().map(|(id, _)| id);
-        let live = |id: &&Id| matches!(self.standing[*id].stage, Stage::Active | Stage::Ready);
-        nodes().find(live).or_else(|| nodes().next()).cloned()
-    }
-
     fn end(&mut self, last: bool, cx: &mut Context<Self>) {
         if self.inside {
             let y = if last {
@@ -608,11 +632,14 @@ impl Strategy {
             self.page.set_offset(point(px(0.), y));
             return cx.notify();
         }
-        let about = if self.shows_graph() {
+        if self.shows_graph() {
             let nodes = &self.plan.nodes;
-            let node = if last { nodes.last() } else { nodes.first() };
-            node.map(|(id, _)| About::Objective(id.clone()))
-        } else {
+            if let Some((id, _)) = if last { nodes.last() } else { nodes.first() } {
+                self.choose_step(id.clone(), cx);
+            }
+            return;
+        }
+        let about = {
             let mut items = self.rows.iter().filter_map(Row::about);
             let item = if last {
                 items.next_back()
@@ -655,8 +682,17 @@ impl Strategy {
         if self.form.take().is_some() || self.asked.take().is_some() {
         } else if self.inside {
             self.inside = false;
-        } else if self.shows_graph() && self.about().is_some() {
-            self.select(None, cx);
+        } else if self.details {
+            self.dismiss_details(cx);
+        } else if !self.shows_graph() {
+            self.return_to_tree(cx);
+        } else if !self.follow {
+            self.follow = true;
+            self.sync(cx);
+        } else if self.parent(cx).is_some() {
+            self.up_branch(cx);
+        } else if !self.plan.nodes.is_empty() {
+            self.reveal = true;
         } else {
             return false;
         }
@@ -688,106 +724,6 @@ impl Strategy {
         cx.notify();
     }
 
-    fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = self.session.read(cx).state();
-        let this = cx.weak_entity();
-        let items = palette::projects(
-            &state,
-            Some("All projects"),
-            self.project.as_ref(),
-            move |id, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.project = id;
-                    this.canvas.set_offset(Point::default());
-                    this.select(None, cx);
-                })
-                .ok();
-            },
-        );
-        self.pick("Which project?", items, window, cx);
-    }
-
-    // ------------------------------------------------------------ the bar
-
-    fn bar(&self, state: &State, cx: &Context<Self>) -> Div {
-        let tabs = Tab::ALL.map(|(tab, label)| {
-            let count = self.waiting[tab as usize];
-            text_tab(label, label, self.tab == tab)
-                .gap(px(6.))
-                .when(count > 0, |el| {
-                    el.aria_label(format!("{label}, {count} for you")).child(
-                        div()
-                            .type_label()
-                            .text_color(color::FAINT)
-                            .child(count.to_string()),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    window.focus(&this.focus, cx);
-                    this.turn_to(tab, cx);
-                }))
-        });
-        let objectives = self.tab == Tab::Objectives && !state.strategy.objectives.is_empty();
-        let project = self.project.as_ref().and_then(|id| state.projects.get(id));
-        let project = project.map(|p| p.name.clone().into());
-        // With one project there is nothing to choose.
-        let choose = objectives
-            && (project.is_some()
-                || state
-                    .strategy
-                    .objectives
-                    .values()
-                    .any(|o| o.project_id.is_some()));
-        let (glyph, label) = if self.listed {
-            (Icon::Network, "Show as a graph")
-        } else {
-            (Icon::List, "Show as a list")
-        };
-        div()
-            .layout_probe("strategy-bar")
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(BAR)
-            .w_full()
-            .px(px(16.))
-            .gap(px(6.))
-            .child(
-                div()
-                    .id("tabs")
-                    .role(gpui::Role::TabList)
-                    .aria_label("Strategy")
-                    .flex()
-                    .flex_none()
-                    .gap(px(2.))
-                    .children(tabs),
-            )
-            .child(div().flex_1())
-            .when(choose, |el| {
-                el.child(
-                    change("project", "Project", project, "All projects")
-                        .max_w(px(180.))
-                        .on_click(cx.listener(|this, _, window, cx| this.pick_project(window, cx))),
-                )
-            })
-            .when(objectives, |el| {
-                el.child(IconButton::new("shape", glyph, label).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.listed = !this.listed;
-                        window.focus(&this.focus, cx);
-                        this.select(this.about().cloned(), cx);
-                    },
-                )))
-            })
-            .when(self.tab == Tab::Objectives, |el| {
-                el.child(
-                    IconButton::new("new", Icon::Plus, "New objective").on_click(cx.listener(
-                        |this, _, window, cx| this.begin(FormKind::NewObjective, window, cx),
-                    )),
-                )
-            })
-    }
-
     // ------------------------------------------------------------ the graph
 
     /// Beside the graph, a document takes a fixed part of the window and never less than it needs.
@@ -796,16 +732,17 @@ impl Strategy {
     }
 
     fn is_panel_open(&self) -> bool {
-        self.about().is_some()
+        self.details && self.about().is_some()
     }
 
     /// Moves the graph only as far as the selected node needs.
-    fn bring_into_view(&mut self, view: gpui::Size<Pixels>) {
+    fn bring_into_view(&mut self, view: gpui::Size<Pixels>, spacing: graph::Spacing) {
         const AROUND: Pixels = px(24.);
-        if !std::mem::take(&mut self.reveal) {
+        if !std::mem::take(&mut self.reveal) && view == self.viewport {
             return;
         }
-        let Some(at) = self.about().and_then(|about| self.plan.at(about.id())) else {
+        self.viewport = view;
+        let Some(at) = self.cursor.as_deref().and_then(|id| self.plan.at(id)) else {
             return;
         };
         let offset = self.canvas.offset();
@@ -816,7 +753,7 @@ impl Strategy {
             offset.min(most).max(least).min(px(0.))
         };
         self.canvas.set_offset(point(
-            fit(offset.x, at.x, NODE.width, view.width),
+            fit(offset.x, spacing.left(at.x), spacing.caption, view.width),
             fit(offset.y, at.y, NODE.height, view.height),
         ));
     }
@@ -834,40 +771,33 @@ impl Strategy {
         } else {
             window.viewport_size() - size(px(0.), BAR * 2.)
         };
-        self.bring_into_view(size(window.viewport_size().width - covered, whole.height));
+        let view = size(window.viewport_size().width - covered, whole.height);
+        let spacing = graph::Spacing::fit(self.plan.size.width, view.width);
+        self.bring_into_view(view, spacing);
 
-        let selected = self.about().map(|a| a.id().clone());
-        let links = self.plan.links.iter().map(|link| {
-            let near = selected
-                .as_ref()
-                .is_some_and(|id| link.from == *id || link.to == *id);
-            let met = self
-                .standing
-                .get(&link.from)
-                .is_some_and(|s| match link.kind {
-                    // A branch can go on as soon as what it belongs to has started.
-                    Kind::Branch => !matches!(s.stage, Stage::Proposed | Stage::Abandoned),
-                    Kind::Required | Kind::Optional => s.stage == Stage::Done,
-                });
-            line(link, met, near)
-        });
-        let links: Vec<_> = links.collect();
-        let here = self.here(session, &state);
-        let nodes: Vec<_> = self
+        let Some(goal) = self.goal(&state.strategy) else {
+            return self.nothing(cx);
+        };
+        let selected = self.hovered.as_ref().or(self.cursor.as_ref());
+        let links = self
+            .plan
+            .links
+            .iter()
+            .map(|link| {
+                let near = selected.is_some_and(|id| link.from == *id || link.to == *id);
+                let met = self.fulfilled(&link.from, &state);
+                line(link, spacing, met, near)
+            })
+            .collect::<Vec<_>>();
+        let nodes = self
             .plan
             .nodes
             .iter()
             .filter_map(|(id, at)| {
-                let o = state.strategy.objectives.get(id)?;
-                let faces = here.get(id).map(Vec::as_slice).unwrap_or_default();
-                let chosen = selected.as_ref() == Some(id);
-                Some(
-                    self.node(session, &state, o, faces, chosen, cx)
-                        .left(at.x)
-                        .top(at.y),
-                )
+                let node = self.step_node(session, &state, goal, id, cx)?;
+                Some(node.w(spacing.caption).left(spacing.left(at.x)).top(at.y))
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         let field = div()
             .id("graph")
@@ -906,7 +836,7 @@ impl Strategy {
                 this.drag = None;
                 window.focus(&this.focus, cx);
                 if !was_dragged(event) && this.form.is_none() {
-                    this.select(None, cx);
+                    this.dismiss_details(cx);
                 }
             }))
             .child(
@@ -918,14 +848,14 @@ impl Strategy {
                     .size_full()
                     // Center a small network in the usable space. A larger one
                     // still pans from its own origin, including under the panel.
-                    .min_w(self.plan.size.width + covered)
+                    .min_w(spacing.width + covered)
                     .min_h(self.plan.size.height)
                     .pr(covered)
                     .child(
                         div()
                             .relative()
                             .flex_none()
-                            .w(self.plan.size.width)
+                            .w(spacing.width)
                             .h(self.plan.size.height)
                             .children(links)
                             .children(nodes),
@@ -939,7 +869,6 @@ impl Strategy {
             .w_full()
             .overflow_hidden()
             .child(field)
-            .children(self.legend())
             .child(
                 div()
                     .layout_probe("strategy-panel")
@@ -959,52 +888,6 @@ impl Strategy {
                     }),
             )
             .into_any_element()
-    }
-
-    /// What the kinds of lines mean, if there is more than one.
-    fn legend(&self) -> Option<Div> {
-        let kinds: BTreeSet<Kind> = self.plan.links.iter().map(|l| l.kind).collect();
-        if kinds.len() < 2 {
-            return None;
-        }
-        let sample = |kind: Kind| {
-            let word = match kind {
-                Kind::Required => "Required first",
-                Kind::Branch => "Part of",
-                Kind::Optional => "Helps",
-            };
-            let line = canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let y = bounds.size.height / 2.;
-                    let ends = [point(px(0.), y), point(bounds.size.width, y)];
-                    if let Some(path) = graph::trace(&ends, bounds.origin, kind, 1.) {
-                        window.paint_path(path, Hsla::from(color::MUTED));
-                    }
-                },
-            );
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(line.w(px(20.)).h(px(9.)))
-                .child(word)
-        };
-        Some(
-            div()
-                .absolute()
-                .left(px(12.))
-                .bottom(px(10.))
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(RADIUS)
-                .bg(color::BG)
-                .flex()
-                .gap(px(16.))
-                .type_micro()
-                .text_color(color::FAINT)
-                .children(kinds.into_iter().map(sample)),
-        )
     }
 
     /// Everyone else at an objective: those who work on one of its tasks, and those who have it open.
@@ -1066,131 +949,6 @@ impl Strategy {
             }
             Stage::Proposed | Stage::Abandoned => (faint, standing.stage.word().into()),
         }
-    }
-
-    fn node(
-        &self,
-        session: &Session,
-        state: &State,
-        o: &Objective,
-        faces: &[Actor],
-        selected: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let standing = &self.standing[&o.id];
-        let (tint, line) = self.state_line(state, o);
-        let quiet = matches!(
-            standing.stage,
-            Stage::Locked | Stage::Proposed | Stage::Done | Stage::Abandoned
-        );
-        // Solid while there is work to do, an outline before and after that, dashed until somebody agreed to it.
-        let fill = match (selected, quiet) {
-            (true, _) => color::BG.blend(color::CONTROL_SELECTED),
-            (false, true) => color::BG,
-            (false, false) => color::CONTROL,
-        };
-        let edge = Hsla::from(color::TEXT).opacity(if quiet { 0.16 } else { 0. });
-        let names: Vec<_> = faces
-            .iter()
-            .map(|a| session.who(state, a).to_string())
-            .collect();
-        let mut label = format!(
-            "Objective {}. {}. {}. {line}",
-            o.number,
-            o.title,
-            standing.stage.word()
-        );
-        if !names.is_empty() {
-            label += &format!(". Here: {}", names.join(", "));
-        }
-        let id = o.id.clone();
-        let hint = format!("{} · {line}", o.title);
-        div()
-            .id(SharedString::from(format!("node-{}", o.id)))
-            .role(gpui::Role::ListItem)
-            .aria_label(label)
-            .aria_selected(selected)
-            .absolute()
-            .w(NODE.width)
-            .h(NODE.height)
-            .flex()
-            .items_center()
-            .px(px(12.))
-            .overflow_hidden()
-            .rounded(RADIUS)
-            .border_1()
-            .border_color(edge)
-            .when(standing.stage == Stage::Proposed, |el| el.border_dashed())
-            .bg(fill)
-            .when(!selected, |el| {
-                el.hover(|s| s.bg(color::BG.blend(color::CONTROL_HOVER)))
-            })
-            .when(self.finished.contains(&o.id), |el| {
-                el.child(sweep(
-                    SharedString::from(format!("done-{}", o.id)),
-                    color::SUCCESS,
-                ))
-            })
-            // Together in the middle, with the mark level with the first row of the title.
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .gap(px(10.))
-                    .child(div().flex_none().pt(px(5.)).child(status(
-                        SharedString::from(o.id.clone()),
-                        standing.stage.mark(),
-                    )))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .line_clamp(2)
-                                    .text_ellipsis()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if quiet { color::MUTED } else { color::TEXT })
-                                    .when(standing.stage == Stage::Abandoned, |el| {
-                                        el.line_through()
-                                    })
-                                    .child(o.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .h(px(18.))
-                                    .type_label()
-                                    .text_color(color::FAINT)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(tint)
-                                            .child(line),
-                                    )
-                                    .children(
-                                        faces
-                                            .iter()
-                                            .take(3)
-                                            .map(|a| Face::actor(a).draw(session, 16.)),
-                                    ),
-                            ),
-                    ),
-            )
-            .tooltip(tooltip(hint))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.drag = None;
-                if !was_dragged(event) {
-                    window.focus(&this.focus, cx);
-                    this.select(Some(About::Objective(id.clone())), cx);
-                }
-            }))
     }
 
     // ------------------------------------------------------------ the lists
@@ -1391,8 +1149,8 @@ impl Strategy {
     fn nothing(&self, cx: &Context<Self>) -> AnyElement {
         let (title, text) = match self.tab {
             Tab::Objectives => (
-                "No objectives yet",
-                "An objective says what should be true, and what has to happen first.",
+                "What are you working toward?",
+                "Set a goal, then add the tasks that get you there.",
             ),
             Tab::Intelligence => (
                 "Nothing reported yet",
@@ -1445,39 +1203,55 @@ struct Entry {
 }
 
 /// A line of the graph. When what it waits for is done, the light runs along it once.
-fn line(link: &graph::Link, met: bool, near: bool) -> impl IntoElement + use<> {
+fn line(
+    link: &graph::Link,
+    spacing: graph::Spacing,
+    met: bool,
+    near: bool,
+) -> impl IntoElement + use<> {
     let id = SharedString::from(format!("{} {}", link.from, link.to));
-    let (path, kind) = (link.path.clone(), link.kind);
-    let base = Hsla::from(color::TEXT);
+    let (path, kind) = (spacing.wire(link), link.kind);
+    let emphasis = SharedString::from(format!("hover-{} {}", link.from, link.to));
     div()
         .absolute()
         .inset_0()
         .with_spring(id, settle(met), move |el, lit| {
             let (path, lit) = (path.clone(), lit.0.clamp(0., 1.));
-            el.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let resting = if near { 0.5 } else { 0.24 };
-                        for (part, strength) in [(1., resting), (lit, if near { 1. } else { 0.62 })]
-                        {
-                            if let Some(path) = graph::trace(&path, bounds.origin, kind, part) {
-                                window.paint_path(path, base.opacity(strength));
-                            }
-                        }
-                        // The gate at the end: open once the line is lit.
-                        if let Some(end) = path.last() {
-                            let shade = if lit >= 1. { 1. } else { resting + 0.1 };
-                            let gate = gpui::Bounds::centered_at(
-                                bounds.origin + *end - point(px(2.), px(0.)),
-                                size(px(4.), px(4.)),
-                            );
-                            window.paint_quad(gpui::fill(gate, base.opacity(shade)));
-                        }
-                    },
-                )
-                .size_full(),
-            )
+            el.child(div().absolute().inset_0().with_spring(
+                emphasis.clone(),
+                war_motion::snap(near),
+                move |el, focus| {
+                    let path = path.clone();
+                    let focus = focus.0.clamp(0., 1.);
+                    el.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let mut stroke = |part, color: Hsla| {
+                                    if let Some(line) =
+                                        graph::trace(&path, bounds.origin, kind, part)
+                                    {
+                                        window.paint_path(line, color);
+                                    }
+                                };
+                                if lit < 1. {
+                                    stroke(
+                                        1.,
+                                        Hsla::from(color::TEXT).opacity(0.21 + focus * 0.48),
+                                    );
+                                }
+                                if lit > 0. {
+                                    stroke(
+                                        lit,
+                                        Hsla::from(color::SUCCESS).opacity(0.43 + focus * 0.45),
+                                    );
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                },
+            ))
         })
 }
 
@@ -1503,7 +1277,7 @@ fn record_id(record: &Record) -> &str {
 
 fn tab_of(kind: WaitingKind) -> Tab {
     match kind {
-        WaitingKind::Vote | WaitingKind::Disagreement => Tab::Decisions,
+        WaitingKind::Vote | WaitingKind::Disagreement | WaitingKind::FollowUp => Tab::Decisions,
         WaitingKind::Finding | WaitingKind::Comparison => Tab::Intelligence,
         WaitingKind::Proposal => Tab::Objectives,
     }
@@ -1632,7 +1406,18 @@ impl Render for Strategy {
         let body = if empty {
             self.nothing(cx)
         } else if self.shows_graph() {
-            self.graph(window, cx)
+            let graph = self.graph(window, cx);
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(graph)
+                .when(!self.is_panel_open(), |el| {
+                    el.children(self.step_bar(&state, cx))
+                })
+                .into_any_element()
         } else {
             self.list_and_document(window, cx)
         };
@@ -1677,8 +1462,12 @@ impl Render for Strategy {
                 if !this.focus.is_focused(window) {
                     return cx.propagate();
                 }
-                this.inside = this.about().is_some();
-                cx.notify();
+                if this.shows_graph() && !this.is_panel_open() {
+                    this.open_step(cx);
+                } else {
+                    this.inside = this.about().is_some();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &Back, window, cx| {
                 if !this.back(window, cx) {

@@ -73,9 +73,10 @@ war workspace list | select WORKSPACE | add WORKSPACE_ID | rename NAME
 war workspace export --output FILE
 war workspace restore FILE [--as WHO] [--device NAME]
 
+war invite [--expires 24h]                   make a private link that works once, for a member
 war invite PUBLIC [--role member|admin] [--expires 24h]
 war invite list | revoke INVITE
-war join INVITATION|- --as MY_NAME [--file PATH] [--device NAME]
+war join LINK|INVITATION|- --as MY_NAME [--file PATH] [--device NAME]
 war member list | rename WHO NAME | role WHO member|admin | revoke WHO
 war member revoke-key FINGERPRINT | replace-key FINGERPRINT PUBLIC
 
@@ -96,17 +97,14 @@ war inbox [--all] [--limit N] [--after CURSOR]
 war inbox --wait [--all] [--limit N] [--count N]
 war inbox ack ITEM...
 war status
-war projects [list [--all]] | create NAME [--description TEXT]
-war projects edit PROJECT [--name NAME] [--description TEXT] | archive PROJECT [--undo]
-war tasks [--project P] [--status S,…] [--assignee WHO|--mine] [--query TEXT] [--limit N] [--before NUMBER]
+war tasks [--objective O1] [--status S,…] [--assignee WHO|--mine] [--query TEXT] [--limit N] [--before NUMBER]
 war task TASK                                task number, ID or War Room link
 war link TASK [--revision N | --entry ID]
-war link --project PROJECT
 war attach TASK PATH
 war download ATTACHMENT_ID_OR_LINK --output NEW_PATH
 war submission ID [--output FILE]            one revision's Markdown
-war create TITLE [--project P] [--assignee WHO] [--work-type TYPE] [--priority P] [--body TEXT|--file PATH]
-war edit TASK [--title T] [--priority P] [--body TEXT|--file PATH] | --project P | --no-project
+war create TITLE [--objective O1] [--after '#7'|--after O2]... [--assignee WHO] [--work-type TYPE] [--priority P] [--body TEXT|--file PATH]
+war edit TASK [--title T] [--priority P] [--body TEXT|--file PATH]
 war assign TASK (WHO | --none) [--work-type TYPE | --no-work-type]
 war claim TASK [--lease 30m] [--renew|--release]
 war submit TASK TEXT|- | --file PATH [--title T] [--claim ID] [--reviewer WHO|anyone]...
@@ -120,7 +118,7 @@ war withdraw QUESTION
 war comment TASK TEXT
 war done TASK [--note T] [--force] | cancel TASK [--note T] | reopen TASK
 war search TEXT [--limit N]
-war activity [--task TASK] [--project P] [--before SEQ] [--limit N]
+war activity [--task TASK] [--before SEQ] [--limit N]
 war watch [--since SEQ] [--kind KIND,…] [--task TASK] [--count N]
 war doctor                                   negotiated TLS version, key exchange and cipher
 war update [--online] [--check]
@@ -145,6 +143,8 @@ selecting them. `war agent add` reuses the saved workspace address and leaves th
 - A machine that has only an agent's key has no `default` profile. Pass `--profile`, also to `war workspace add`.
 - `war join` connects only to the configured server. If the invitation names another one, the command stops, and
   you must repeat it with a matching `--endpoint`.
+- `war invite` without a recipient returns `link`. Treat it as a secret until it is used, and pass it to `war join -` on stdin.
+  It cannot be shown again. If it is lost, revoke it and make another.
 
 ### Give an agent access
 

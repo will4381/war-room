@@ -27,7 +27,6 @@ pub(super) enum Kind {
     /// For the criterion with this ID.
     Evidence(u32),
     Blocker,
-    Task,
     Abandon,
     /// For an option, counted from 1, or for none of them.
     Vote(Option<u32>),
@@ -83,7 +82,7 @@ impl Kind {
     fn page_title(self) -> Option<&'static str> {
         match self {
             Self::NewObjective | Self::ToObjective => Some("New objective"),
-            Self::Task | Self::ToTask => Some("New task"),
+            Self::ToTask => Some("New task"),
             _ => None,
         }
     }
@@ -107,18 +106,14 @@ impl Kind {
                     discovery.map(|d| &d.title),
                     spec("Objective title", "New objective", 1),
                 ),
-                spec("Outcome", "What do you want to achieve?", 3),
-                spec("Success criteria", "Add one measurable result per line", 3),
+                spec("Description", "Add context (optional)", 3),
+                spec("Done when", "One result per line", 3),
             ],
             Self::Evidence(_) => vec![
                 spec("Evidence", "What shows that it is met?", 2),
                 spec("Source", "Where to check: #12, F3, I2 or a web address", 1),
             ],
             Self::Blocker => vec![spec("Blocker", "What holds it up?", 2)],
-            Self::Task => vec![
-                spec("Task title", "New task", 1),
-                spec("Description", "Describe the work (optional)", 2),
-            ],
             Self::ToTask => vec![
                 with(title, spec("Task title", "New task", 1)),
                 with(
@@ -144,7 +139,7 @@ impl Kind {
             Self::NewObjective | Self::ToObjective => "Create objective",
             Self::Evidence(_) => "Add evidence",
             Self::Blocker => "Report blocker",
-            Self::Task | Self::ToTask => "Create task",
+            Self::ToTask => "Create task",
             Self::Abandon => "Abandon objective",
             Self::Vote(Some(_)) => "Vote for this",
             Self::Vote(None) => "Vote for none",
@@ -159,7 +154,7 @@ impl Kind {
     fn done(self) -> Option<&'static str> {
         Some(match self {
             Self::NewObjective | Self::ToObjective => "Objective created.",
-            Self::Task | Self::ToTask => "Task created.",
+            Self::ToTask => "Task created.",
             Self::Vote(_) => "Your vote is in.",
             Self::Finding => "Your finding is in.",
             _ => return None,
@@ -217,13 +212,31 @@ fn lines(text: &str) -> Vec<String> {
 
 impl Strategy {
     pub(super) fn begin(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_form(kind, false, window, cx)
+    }
+
+    pub(super) fn begin_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_form(Kind::NewObjective, true, window, cx);
+    }
+
+    fn begin_form(
+        &mut self,
+        kind: Kind,
+        branch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.asked = None;
         if let Some(form) = &self.form
             && form.kind == kind
         {
             return window.focus(&form.fields[0].1.focus_handle(cx), cx);
         }
-        let about = self.about().cloned();
+        let about = if kind == Kind::NewObjective && !branch {
+            None
+        } else {
+            self.about().cloned()
+        };
         let session = self.session.read(cx);
         let state = session.state();
         let key = format!("strategy {kind:?} {about:?}");
@@ -259,7 +272,7 @@ impl Strategy {
             about,
             fields,
             // Medium confidence, or on its own.
-            choice: choice.unwrap_or(usize::from(kind == Kind::Finding)),
+            choice: choice.unwrap_or(usize::from(branch || kind == Kind::Finding)),
             drafts: drafts.clone(),
             error: None,
             sending: false,
@@ -345,14 +358,13 @@ impl Strategy {
                 title: text(0),
                 outcome: text(1),
                 criteria: lines(&text(2)),
-                project_id: self.project.clone(),
                 ..ObjectiveDraft::default()
             };
             if draft.outcome.is_empty() {
-                return Err("Say what is true when it is reached.");
+                draft.outcome = draft.title.clone();
             }
             if draft.criteria.is_empty() {
-                return Err("Add at least one criterion.");
+                return Err("What needs to be true for this to be done?");
             }
             if let (Kind::NewObjective, Some(About::Objective(id))) = (form.kind, &form.about) {
                 match form.choice {
@@ -404,9 +416,6 @@ impl Strategy {
                 objective_id: id,
                 task_id: None,
                 note: text(0),
-            },
-            Kind::Task => Action::AddTask {
-                task: task(Some(id)),
             },
             Kind::ToTask => {
                 let state = self.session.read(cx).state();
@@ -535,7 +544,7 @@ impl Strategy {
         // The ID of a created record is the operation ID.
         let id = event.op_id.clone();
         let notice = kind.done().map(|done| match kind {
-            Kind::Task | Kind::ToTask => Notice::info(done).action("Open", move |_, cx| {
+            Kind::ToTask => Notice::info(done).action("Open", move |_, cx| {
                 cx.emit(SessionEvent::Show(id.clone()));
             }),
             _ => Notice::info(done),
@@ -545,7 +554,7 @@ impl Strategy {
                 .update(cx, |session, cx| session.set_notice(notice, cx));
         }
         if shown && matches!(kind, Kind::NewObjective | Kind::ToObjective) {
-            self.go(About::Objective(event.op_id.clone()), cx);
+            self.show_step(event.op_id.clone(), None, cx);
         }
     }
 
@@ -597,26 +606,17 @@ impl Strategy {
                             .gap(px(12.))
                             .child(self.choices(
                                 form,
-                                vec![
-                                    "On its own".into(),
-                                    format!("Part of O{}", o.number).into(),
-                                    format!("After O{}", o.number).into(),
-                                ],
+                                vec!["On its own".into(), "Part of".into(), "After".into()],
                                 cx,
                             ))
-                            .child(one_line("objective", o.title.clone()).flex_1()),
+                            .when(form.choice != 0, |el| {
+                                el.child(one_line("objective", o.title.clone()).flex_1())
+                            }),
                     )
                 } else {
-                    self.project
-                        .as_ref()
-                        .and_then(|id| state.projects.get(id))
-                        .map(|project| {
-                            div().child(one_line("project", format!("Project · {}", project.name)))
-                        })
+                    None
                 }
             }
-            Kind::Task => objective
-                .map(|o| div().child(one_line("objective", format!("Objective · {}", o.title)))),
             Kind::ToTask | Kind::ToObjective => source.map(|d| {
                 div()
                     .flex()
@@ -644,7 +644,7 @@ impl Strategy {
                         .type_prose()
                         .child(outcome.clone()),
                 );
-                (Some(options), criteria, Some("Success criteria"))
+                (Some(options), criteria, Some("Done when"))
             }
             [_, (_, description)] => (relation, description, None),
             _ => unreachable!(),

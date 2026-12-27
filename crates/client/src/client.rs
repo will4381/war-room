@@ -65,6 +65,8 @@ pub enum Start {
         /// Becomes the new member's ID.
         op_id: Id,
         invitation: Box<SignedInvitation>,
+        /// The key inside an invitation link, or `None` for an invitation to `identity`.
+        link_key: Option<Arc<PrivateIdentity>>,
         member_name: String,
         device_label: String,
     },

@@ -225,6 +225,7 @@ fn invitation(inviter: &PublicIdentity, recipient: &PublicIdentity) -> Invitatio
         role: Role::Member,
         issued_at: NOW,
         expires_at: NOW + 3_600_000,
+        link_from: None,
     }
 }
 

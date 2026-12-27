@@ -170,7 +170,7 @@ pub(super) fn references(text: &str) -> impl Iterator<Item = (usize, &str, Cow<'
 pub(super) fn label(href: &str) -> Option<String> {
     if let Some(location) = Location::parse(href) {
         return Some(match location.destination {
-            Destination::Project(_) => "War Room project".to_owned(),
+            Destination::Project(_) => "Related tasks".to_owned(),
             Destination::Task(n) => format!("Task #{n}"),
             Destination::Revision(n, v) => format!("Task #{n} · revision {v}"),
             Destination::Entry(n, _) => format!("Task #{n} · entry"),

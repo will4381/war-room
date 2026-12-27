@@ -16,7 +16,7 @@ war --profile=scout --workspace=ID agent runtime install codex --cwd ~/code/app
 war --profile=scout --workspace=ID agent runtime doctor
 ```
 
-The owner also enables dispatch in Settings or with
+The owner enables **Automatic runs** in **⌘K → Agent activity** or with
 `war --workspace=ID agent capabilities scout --enable --category work` on their own profile.
 Until then the runtime waits. Previous assignments need an explicit deployment.
 Each host reports its permitted categories, repository names and available capacity.

@@ -46,7 +46,8 @@ pub struct ObjectiveDraft {
     pub responsible: Vec<Target>,
     #[serde(default)]
     pub depends_on: Vec<Dependency>,
-    /// Leave it for a person to start. Always the case for agents.
+    /// Leave it as a proposal. Always the case for agents that may not manage
+    /// objectives.
     #[serde(default)]
     pub propose: bool,
 }
@@ -154,8 +155,10 @@ pub enum Subject {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     // Objectives. A steward is the creator, a responsible participant or an admin.
+    // A manager is a person, or an agent with `ops::Settings::manage_objectives`.
     CreateObjective(ObjectiveDraft),
-    /// Steward. Absent fields are unchanged. Once started, people only.
+    /// Steward. Absent fields are unchanged. Once started, managers only.
+    /// An agent can drop criteria only from an objective that it created.
     EditObjective {
         objective_id: Id,
         #[serde(default)]
@@ -168,14 +171,15 @@ pub enum Action {
         #[serde(default)]
         responsible: Option<Vec<Target>>,
     },
-    /// Steward. Makes it a branch of `parent`, or top level.
+    /// Steward. Makes it a branch of `parent`, or top level. Once started,
+    /// managers only.
     MoveObjective {
         objective_id: Id,
         parent: Option<Id>,
         #[serde(default)]
         optional: bool,
     },
-    /// People only: a steward of it or its parent accepts a proposal.
+    /// Manager who is a steward of its parent, or of it if it has none.
     StartObjective {
         objective_id: Id,
     },
@@ -194,12 +198,13 @@ pub enum Action {
         #[serde(default)]
         note: String,
     },
-    /// Human steward, or the agent that proposed it before it starts.
+    /// Steward who is a manager, or the agent that proposed it before it starts.
+    /// Once started, an agent can only abandon what it created.
     AbandonObjective {
         objective_id: Id,
         reason: String,
     },
-    /// Human steward.
+    /// Steward who is a manager. An agent only reopens what it closed.
     ReopenObjective {
         objective_id: Id,
     },
@@ -219,9 +224,15 @@ pub enum Action {
     },
 
     // Plan
-    /// Creates an ordinary task in `task.objective_id`, which is required here.
+    /// Creates a task with an objective or prerequisites.
     AddTask {
         task: TaskDraft,
+    },
+    /// A separate wire variant prevents older servers from ignoring a type and
+    /// automatically routing the assignment to the wrong operator.
+    AddTypedTask {
+        task: TaskDraft,
+        work_type: String,
     },
     /// Task participant and steward. `None` unlinks it.
     LinkTask {
@@ -246,19 +257,19 @@ pub enum Action {
 
     // Discoveries
     RecordDiscovery(DiscoveryDraft),
-    /// Any person, or the agent that reported it. Not `new` or `converted`.
+    /// Any manager, or the agent that reported it. Not `new` or `converted`.
     DisposeDiscovery {
         discovery_id: Id,
         disposition: Disposition,
         #[serde(default)]
         note: String,
     },
-    /// People only.
+    /// Managers only.
     DiscoveryToTask {
         discovery_id: Id,
         task: TaskDraft,
     },
-    /// People only.
+    /// Managers only.
     DiscoveryToObjective {
         discovery_id: Id,
         objective: ObjectiveDraft,
@@ -324,4 +335,14 @@ pub enum Action {
         on: Subject,
         body: String,
     },
+}
+
+impl Action {
+    /// Keep the existing wire representation when no routing type is requested.
+    pub fn add_task(task: TaskDraft, work_type: Option<String>) -> Self {
+        match work_type {
+            Some(work_type) => Self::AddTypedTask { task, work_type },
+            None => Self::AddTask { task },
+        }
+    }
 }

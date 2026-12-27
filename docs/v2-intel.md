@@ -91,8 +91,7 @@ The first edition has no `until` to read; publish it by hand. Text in `recap.jso
 
 ## Coming back
 
-On the desktop, **Catch up** (⇧⌘B) puts questions and decisions first, then combines recent
-changes into one timeline. **Team reports** lists the latest published edition of each series.
+On the desktop, **Needs you** (3 or ⇧⌘B) shows open requests. Choose **Updates** for a timeline of recent changes. **Team reports** lists the latest published edition of each series.
 Open a report to read it or create a task from it. The CLI keeps separate sections for each kind of activity.
 
 ```sh

@@ -43,6 +43,8 @@ fn main() {
 
     #[cfg(feature = "demo")]
     let scene = demo::Scene::from_args(std::env::args().skip(1)).unwrap_or_else(|why| fail(2, why));
+    #[cfg(feature = "preview")]
+    let scene = Some(scene.unwrap_or(demo::Scene::Map));
     #[cfg(feature = "demo")]
     let demo = scene.is_some();
     #[cfg(not(feature = "demo"))]
@@ -64,8 +66,11 @@ fn main() {
     // Launch Services can deliver URLs before the first window or connection exists.
     let (locations, mut incoming) = tokio::sync::mpsc::channel(8);
     app.on_open_urls(move |urls| {
-        if let Some(link) = urls.iter().find_map(|url| war_client::Location::parse(url)) {
-            let _ = locations.try_send(link);
+        let known = |url: &String| {
+            war_client::Location::parse(url).is_some() || war_identity::InvitationLink::is_link(url)
+        };
+        if let Some(url) = urls.into_iter().find(known) {
+            let _ = locations.try_send(url);
         }
     });
     app.run(move |cx| {
@@ -105,9 +110,14 @@ fn main() {
         cx.spawn(async move |cx| {
             // A cold launch from a URL should reuse the initial window, even while it opens.
             opening.await;
-            while let Some(link) = incoming.recv().await {
+            while let Some(url) = incoming.recv().await {
                 cx.update(app::show).await;
-                cx.update(|cx| session.update(cx, |session, cx| session.open_location(link, cx)));
+                cx.update(|cx| {
+                    session.update(cx, |session, cx| match war_client::Location::parse(&url) {
+                        Some(link) => session.open_location(link, cx),
+                        None => session.open_invitation(url, cx),
+                    })
+                });
             }
         })
         .detach();

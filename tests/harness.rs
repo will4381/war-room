@@ -394,6 +394,7 @@ impl Room {
             role,
             issued_at: now,
             expires_at: now + lifetime,
+            link_from: None,
         };
         inviter
             .key
@@ -422,6 +423,7 @@ impl Room {
         options.start = Start::JoinWorkspace {
             op_id: new_id(),
             invitation: Box::new(invitation.clone()),
+            link_key: None,
             member_name: name.into(),
             device_label: format!("{name}'s laptop"),
         };

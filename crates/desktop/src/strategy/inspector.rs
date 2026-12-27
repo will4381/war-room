@@ -8,13 +8,7 @@ use war_core::{
 };
 
 use super::*;
-use crate::{
-    lists::task_status,
-    look::column,
-    portraits::SMALL,
-    reader,
-    session::{sentence, status_word},
-};
+use crate::{lists::task_status, look::column, portraits::SMALL, reader, session::status_word};
 
 impl Strategy {
     /// What is selected, or the form for a new objective.
@@ -102,8 +96,16 @@ impl Strategy {
                 el.child(button.primary())
             })
             .when(mine && open, |el| {
-                el.child(self.opens("task", "Add task", FormKind::Task, cx))
-                    .child(self.opens("blocker", "Report blocker", FormKind::Blocker, cx))
+                el.child(
+                    Button::new("task", "Add task")
+                        .on_click(cx.listener(|this, _, _, cx| this.add_task(None, cx))),
+                )
+                .child(self.opens(
+                    "blocker",
+                    "Report blocker",
+                    FormKind::Blocker,
+                    cx,
+                ))
             })
             .when(open && (mine || parent_steward), |el| {
                 el.child(self.opens("abandon", "Abandon", FormKind::Abandon, cx))
@@ -207,7 +209,9 @@ impl Strategy {
                 standing.stage.word().into(),
                 cx,
             ))
-            .child(self.prose("outcome", &o.outcome).mt(px(8.)))
+            .when(o.title != o.outcome, |el| {
+                el.child(self.prose("outcome", &o.outcome).mt(px(8.)))
+            })
             .child(
                 div()
                     .mt(px(10.))
@@ -236,7 +240,7 @@ impl Strategy {
                     .children(blockers)
             })
             .child(section(
-                "Criteria",
+                "Done when",
                 format!("{} of {} met", progress.criteria_met, progress.criteria),
             ))
             .children(
@@ -251,12 +255,7 @@ impl Strategy {
                 };
                 el.child(section("Tasks", done)).children(tasks)
             })
-            .when(active && !held && !progress.missing.is_empty(), |el| {
-                let missing = sentence(&format!("to complete it: {}", progress.missing.join(", ")));
-                let note = div().mt(px(12.)).type_label().text_color(color::FAINT);
-                el.child(note.child(missing))
-            })
-            .children(group("Parts", branches))
+            .children(group("Branches", branches))
             .children(group("Unlocks", unlocks))
             .children(group("Decisions", leads(decisions.collect())))
             .children(group("Related findings", leads(found.collect())))
@@ -1083,7 +1082,7 @@ impl Strategy {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     window.focus(&this.focus, cx);
                                     this.form = None;
-                                    this.select(None, cx);
+                                    this.dismiss_details(cx);
                                 })),
                         )
                     }),

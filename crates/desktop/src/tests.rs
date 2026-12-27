@@ -1897,6 +1897,7 @@ fn a_strange_server_needs_consent() {
         role: Role::Member,
         issued_at: now,
         expires_at: now + 3_600_000,
+        link_from: None,
     };
     desk.reach("Invitation or workspace ID");
     desk.paste(encode_invitation(

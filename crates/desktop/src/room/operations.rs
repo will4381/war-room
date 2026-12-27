@@ -8,7 +8,7 @@ use crate::{
     strategy::{Strategy, StrategyEvent},
 };
 
-pub(super) const MAP: usize = View::ALL.len();
+pub(super) const MAP: usize = 0;
 
 pub(super) enum Surface {
     Map(Entity<Strategy>),
@@ -16,13 +16,35 @@ pub(super) enum Surface {
         scroll: gpui::ScrollHandle,
         recap: Box<war_core::intel::Recap>,
         expanded: HashSet<briefing::Group>,
+        updates: bool,
     },
     Operators(Entity<Operators>),
 }
 
 impl Room {
+    pub(super) fn transition_to(&self, to: usize, window: &Window, cx: &App) {
+        if self.settings.is_some() {
+            return;
+        }
+        let from = match self.surface {
+            Some(Surface::Map(_)) => MAP,
+            Some(Surface::Briefing { .. }) => View::Inbox.wave_index(),
+            Some(Surface::Operators(_)) => return,
+            None => self.view.wave_index(),
+        };
+        if from != to {
+            self.wave.start(from, to, window, cx);
+        }
+    }
+
+    pub(super) fn remember_tree(&mut self) {
+        self.return_to_tree |= matches!(self.surface, Some(Surface::Map(_)))
+            || matches!(self.under_operators, Some(Surface::Map(_)));
+    }
+
     pub(super) fn leave_surface(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.surface, Some(Surface::Map(_))) {
+        if let Some(Surface::Map(tree)) = self.under_operators.as_ref().or(self.surface.as_ref()) {
+            (self.last_objective, self.last_step) = tree.read(cx).location();
             self.session.update(cx, |s, cx| s.focus_objective(None, cx));
         }
         self.surface = None;
@@ -38,20 +60,62 @@ impl Room {
     }
 
     pub(super) fn go_map(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_objectives(id, true, window, cx);
+    }
+
+    pub(super) fn open_objectives(
+        &mut self,
+        id: Option<Id>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_composer(cx);
+        self.from_tree = false;
+        self.from_queue = None;
+        self.return_to_tree = false;
+        let restore = !matches!(self.surface, Some(Surface::Map(_)));
         let map = if let Some(Surface::Map(map)) = &self.surface {
             map.clone()
         } else {
-            if self.settings.is_none() && self.surface.is_none() {
-                self.wave.start(self.view as usize, MAP, window, cx);
+            if animate {
+                self.transition_to(MAP, window, cx);
             }
-            self.close_composer(cx);
             self.navigation = None;
             self.palette = None;
             self.settings = None;
             self.leave_surface(cx);
-            audio::play(Cue::Navigate, cx);
+            if animate {
+                audio::play(Cue::Navigate, cx);
+            }
             let map = cx.new(|cx| Strategy::new(self.session.clone(), window, cx));
             cx.subscribe_in(&map, window, |this, _, event, window, cx| match event {
+                StrategyEvent::NewTask {
+                    objective_id,
+                    after,
+                } => this.compose(
+                    Purpose::NewTask {
+                        objective_id: Some(objective_id.clone()),
+                        after: after.clone(),
+                    },
+                    window,
+                    cx,
+                ),
+                StrategyEvent::Tasks(id) => {
+                    this.edit_filter(
+                        |f| {
+                            *f = Filter {
+                                objective_id: Some(id.clone()),
+                                closed: true,
+                                ..Filter::default()
+                            }
+                        },
+                        window,
+                        cx,
+                    );
+                    this.from_tree = true;
+                }
+                StrategyEvent::Prerequisites(id) => this.edit_dependencies(id, window, cx),
                 StrategyEvent::OpenTask(id) => this.show_task(id.clone(), window, cx),
                 StrategyEvent::Deploy(id) => this.go_operators(Some(id.clone()), window, cx),
                 StrategyEvent::Focus(focus) => {
@@ -68,7 +132,16 @@ impl Room {
         };
         if let Some(id) = id {
             map.update(cx, |view, cx| view.select_record(id, cx));
+        } else if restore && let Some(goal) = self.last_objective.clone() {
+            map.update(cx, |view, cx| {
+                view.show_step(goal, self.last_step.clone(), cx)
+            });
+        } else if !restore {
+            map.update(cx, |view, cx| view.return_to_tree(cx));
         }
+        let focused = map.read(cx).focused_objective();
+        self.session
+            .update(cx, |s, cx| s.focus_objective(focused, cx));
         window.focus(&map.focus_handle(cx), cx);
         cx.notify();
     }
@@ -115,13 +188,26 @@ impl Room {
     pub(super) fn go_briefing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigation = None;
         self.palette = None;
-        self.settings = None;
         self.close_composer(cx);
+        if let Some(Surface::Briefing {
+            updates, scroll, ..
+        }) = &mut self.surface
+        {
+            *updates = false;
+            scroll.set_offset(point(px(0.), px(0.)));
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        self.transition_to(View::Inbox.wave_index(), window, cx);
+        self.remember_tree();
+        self.settings = None;
         self.leave_surface(cx);
         audio::play(Cue::Navigate, cx);
         let session = self.session.read(cx);
         self.surface = Some(Surface::Briefing {
-            scroll: gpui::ScrollHandle::new(),
+            scroll: self.from_queue.take().unwrap_or_default(),
+            updates: false,
             recap: briefing::recap(session, &session.state()),
             expanded: HashSet::new(),
         });
@@ -130,6 +216,12 @@ impl Room {
     }
 
     pub(super) fn close_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.surface, Some(Surface::Briefing { updates: true, .. })) {
+            return self.go_briefing(window, cx);
+        }
+        if self.return_to_tree && matches!(self.surface, Some(Surface::Briefing { .. })) {
+            return self.go_map(None, window, cx);
+        }
         if matches!(self.surface, Some(Surface::Operators(_))) {
             self.surface = self.under_operators.take();
             if let Some(Surface::Map(map)) = &self.surface {
@@ -139,9 +231,7 @@ impl Room {
                 self.refresh_viewers(cx);
             }
         } else {
-            if matches!(self.surface, Some(Surface::Map(_))) {
-                self.wave.start(MAP, self.view as usize, window, cx);
-            }
+            self.transition_to(self.view.wave_index(), window, cx);
             self.leave_surface(cx);
         }
         audio::play(Cue::Navigate, cx);

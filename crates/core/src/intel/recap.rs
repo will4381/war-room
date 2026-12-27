@@ -94,7 +94,8 @@ fn own(activity: &Activity, actor: &Actor) -> bool {
 
 /// For a client with a synchronized `State`, such as the desktop.
 pub fn recap(state: &State, actor: &Actor, since: i64, now: Millis) -> Recap {
-    summarize(state, inbox(state, actor, now, false), actor, since, now)
+    let inbox = inbox(state, actor, now, false);
+    collect(state, inbox, actor, since, now, usize::MAX)
 }
 
 /// The latest run for its subject, stuck or failed, and accountable to `actor` in person.
@@ -141,39 +142,24 @@ pub fn summarize(
     since: i64,
     now: Millis,
 ) -> Recap {
-    let since = since.max(0);
-    let until = state.seq;
-    // Walk back from the newest event. The first gap ends what is certain.
-    let mut covered_from = until + 1;
-    for a in state.activity.iter().rev() {
-        if let Some(first) = state.runtime_spans.get(&(covered_from - 1)) {
-            covered_from = *first;
-        }
-        if a.seq + 1 != covered_from {
-            break;
-        }
-        covered_from = a.seq;
-    }
+    collect(state, inbox, actor, since, now, SECTION)
+}
 
-    let [mut updates, mut operators, mut strategy] = [const { BTreeMap::new() }; 3];
-    let news = state
-        .activity
-        .iter()
-        .filter(|a| a.seq > since && !a.kind.is_noise() && !own(a, actor));
-    for a in news {
-        let section = match a.kind {
-            ActivityKind::Operator => &mut operators,
-            ActivityKind::Strategy => &mut strategy,
-            _ => &mut updates,
-        };
-        let subject = match a.kind {
-            ActivityKind::Operator | ActivityKind::Strategy => &a.subject_id,
-            _ => a.task_id.as_ref().unwrap_or(&a.subject_id),
-        };
-        let entry = section.entry(subject.as_str()).or_insert((a, 0));
-        *entry = (a, entry.1 + 1);
-    }
+/// A personal queue must include every outstanding request. Limit summaries
+/// sent to the terminal separately, so high activity never hides work in the UI.
+pub fn requests(
+    state: &State,
+    inbox: Vec<InboxItem>,
+    actor: &Actor,
+    now: Millis,
+) -> Vec<Attention> {
+    queue(state, inbox, actor, now)
+        .into_iter()
+        .flatten()
+        .collect()
+}
 
+fn queue(state: &State, inbox: Vec<InboxItem>, actor: &Actor, now: Millis) -> [Vec<Attention>; 4] {
     let inbox = inbox
         .into_iter()
         .filter(|i| i.blocking || !i.acked)
@@ -214,12 +200,56 @@ pub fn summarize(
             at: run.updated_at,
         })
         .collect();
-    let kinds: [Vec<Attention>; 4] = [inbox, strategic, runs, pull_requests];
+    [inbox, strategic, runs, pull_requests]
+}
+
+fn collect(
+    state: &State,
+    inbox: Vec<InboxItem>,
+    actor: &Actor,
+    since: i64,
+    now: Millis,
+    per_kind: usize,
+) -> Recap {
+    let since = since.max(0);
+    let until = state.seq;
+    // Walk back from the newest event. The first gap ends what is certain.
+    let mut covered_from = until + 1;
+    for a in state.activity.iter().rev() {
+        if let Some(first) = state.runtime_spans.get(&(covered_from - 1)) {
+            covered_from = *first;
+        }
+        if a.seq + 1 != covered_from {
+            break;
+        }
+        covered_from = a.seq;
+    }
+
+    let [mut updates, mut operators, mut strategy] = [const { BTreeMap::new() }; 3];
+    let news = state
+        .activity
+        .iter()
+        .filter(|a| a.seq > since && !a.kind.is_noise() && !own(a, actor));
+    for a in news {
+        let section = match a.kind {
+            ActivityKind::Operator => &mut operators,
+            ActivityKind::Strategy => &mut strategy,
+            _ => &mut updates,
+        };
+        let subject = match a.kind {
+            ActivityKind::Operator | ActivityKind::Strategy => &a.subject_id,
+            _ => a.task_id.as_ref().unwrap_or(&a.subject_id),
+        };
+        let entry = section.entry(subject.as_str()).or_insert((a, 0));
+        *entry = (a, entry.1 + 1);
+    }
+
+    let kinds = queue(state, inbox, actor, now);
     let attention_total = kinds.iter().map(Vec::len).sum();
     // Per kind, so that a long inbox cannot push the others out.
     let attention = kinds
         .into_iter()
-        .flat_map(|rows| rows.into_iter().take(SECTION))
+        .flat_map(|rows| rows.into_iter().take(per_kind))
         .collect();
 
     Recap {

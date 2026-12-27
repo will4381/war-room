@@ -11,11 +11,11 @@ use gpui::{
 };
 use war_client::{AgentPrompt, Endpoint, new_id};
 use war_core::{
-    ActorKind, Capability, Command, Id, Identity, Invitation, Invite, Member, Millis, Role, State,
-    Target, authorize,
+    ActorKind, Capability, Command, Id, Identity, Invitation, Invite, Member, Millis, Role,
+    SignedInvitation, State, Target, authorize, limits,
 };
 use war_identity::{
-    decode_identity, encode_identity, encode_invitation, recovery::MIN_PASSWORD_CHARS,
+    InvitationLink, decode_identity, encode_identity, recovery::MIN_PASSWORD_CHARS,
 };
 use war_ui::{
     Button, Icon, IconButton, Type, checkbox, color, field,
@@ -30,9 +30,6 @@ use crate::{
     session::{Notice, Session, sentence},
     time, updates,
 };
-
-const INVITATION_DAYS: i64 = 7;
-const DAY: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Section {
@@ -59,7 +56,6 @@ enum Kind {
     Name,
     Recovery,
     Agent,
-    Invite,
     WorkspaceName,
 }
 
@@ -69,7 +65,6 @@ impl Kind {
             Self::Name | Self::Recovery => Section::Account,
             Self::WorkspaceName => Section::Workspace,
             Self::Agent => Section::Agents,
-            Self::Invite => Section::Members,
         }
     }
 }
@@ -77,23 +72,19 @@ impl Kind {
 struct Form {
     kind: Kind,
     fields: Vec<(&'static str, Entity<Input>)>,
-    /// The invited person becomes an admin.
-    admin: bool,
     edited: Option<std::sync::Arc<()>>,
     error: Option<SharedString>,
     sending: Option<Task<()>>,
 }
 
 pub struct Settings {
-    operators: Option<Entity<crate::operators::Operators>>,
-    show_sound: bool,
     session: Entity<Session>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     form: Option<Form>,
     /// The button that waits for a second click.
     asked: Option<SharedString>,
-    /// At most one person, agent or invitation shows its management actions.
+    /// At most one person or agent shows their management actions.
     managing: Option<SharedString>,
     choosing_runner: bool,
     setup: Option<Setup>,
@@ -105,8 +96,6 @@ impl Settings {
             .detach();
         let scroll = ScrollHandle::new();
         Self {
-            operators: None,
-            show_sound: false,
             session,
             focus: cx.focus_handle(),
             scroll,
@@ -158,19 +147,6 @@ impl Settings {
         cx.notify();
     }
 
-    /// Opens the form that invites somebody. For everyone but an admin, the page says who can.
-    pub fn invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.turn_to(Section::Members, cx);
-        let session = self.session.read(cx);
-        if is_admin(session, &session.state()) {
-            self.open(Kind::Invite, window, cx);
-        } else {
-            self.session.update(cx, |session, cx| {
-                session.set_notice(Some(Notice::info("Only an admin can invite people.")), cx);
-            });
-        }
-    }
-
     fn open(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.setup = None;
         if let Some(form) = &self.form {
@@ -196,7 +172,6 @@ impl Settings {
             Kind::Name => vec![("Your name", "Name", own_name)],
             Kind::WorkspaceName => vec![("Workspace name", "Name", workspace)],
             Kind::Agent => vec![code, ("Agent name", "Agent name", String::new())],
-            Kind::Invite => vec![code],
             Kind::Recovery => vec![
                 ("Password", "Password (12+ chars)", String::new()),
                 ("Password again", "Repeat password", String::new()),
@@ -224,7 +199,6 @@ impl Settings {
         self.form = Some(Form {
             kind,
             fields,
-            admin: false,
             edited: None,
             error: None,
             sending: None,
@@ -275,12 +249,7 @@ impl Settings {
     // ------------------------------------------------------------ commands
 
     /// Turns the form into a command. `Err` says what is missing.
-    fn command(
-        &self,
-        form: &Form,
-        op_id: &Id,
-        cx: &Context<Self>,
-    ) -> Result<Command, SharedString> {
+    fn command(&self, form: &Form, cx: &Context<Self>) -> Result<Command, SharedString> {
         let session = self.session.read(cx);
         let text = |index: usize| {
             let (label, input) = &form.fields[index];
@@ -307,37 +276,6 @@ impl Settings {
                 capabilities: Capability::all(),
                 expires_at: None,
             },
-            Kind::Invite => {
-                let recipient = identity()?;
-                let state = session.state();
-                let workspace = state
-                    .workspace
-                    .as_ref()
-                    .ok_or("The workspace is not loaded yet.")?;
-                let key = session.identity().ok_or("This device has no key.")?;
-                let endpoint = server(session);
-                let now = session.now();
-                let signed = key.sign_invitation(Invitation {
-                    id: op_id.clone(),
-                    workspace_id: workspace.id.clone(),
-                    workspace_name: workspace.name.clone(),
-                    endpoint: endpoint
-                        .ok_or("The workspace has no server yet.")?
-                        .to_string(),
-                    inviter: key.public().clone(),
-                    recipient_id: recipient.id,
-                    role: if form.admin {
-                        Role::Admin
-                    } else {
-                        Role::Member
-                    },
-                    issued_at: now,
-                    expires_at: now + INVITATION_DAYS * DAY,
-                });
-                Command::CreateInvite {
-                    invitation: signed.map_err(|why| sentence(&why.to_string()))?,
-                }
-            }
             Kind::Recovery => return Err("Choose where to keep the file.".into()),
         })
     }
@@ -351,13 +289,9 @@ impl Settings {
         }
         let op_id = new_id();
         let session = self.session.read(cx);
-        // The server also proves the signature of an invitation. The rules here decide everything else.
         let command = self
-            .command(form, &op_id, cx)
-            .and_then(|command| match command {
-                Command::CreateInvite { .. } => Ok(command),
-                command => session.check(&session.state(), command),
-            });
+            .command(form, cx)
+            .and_then(|command| session.check(&session.state(), command));
         let command = match command {
             Ok(command) => command,
             Err(why) => return self.refuse(why, cx),
@@ -375,7 +309,6 @@ impl Settings {
                 let kind = this.form.take().map(|form| form.kind);
                 let said = match kind {
                     Some(Kind::Agent) => "Agent authorized. Ask it to check its connection.",
-                    Some(Kind::Invite) => "Invitation ready to copy.",
                     _ => "Saved.",
                 };
                 this.session.update(cx, |session, cx| {
@@ -594,7 +527,6 @@ impl Settings {
             Kind::Name | Kind::WorkspaceName => (Some("Name"), "Save"),
             Kind::Recovery => (Some("Recovery"), "Save file"),
             Kind::Agent => (None, "Authorize"),
-            Kind::Invite => (None, "Create invitation"),
         };
         let sending = form.sending.is_some();
         let row = title.map_or_else(setting_row, line);
@@ -606,18 +538,6 @@ impl Settings {
                     .iter()
                     .map(|(_, input)| field().flex_1().child(input.clone())),
             )
-            .when(kind == Kind::Invite, |el| {
-                el.child(
-                    checkbox("admin", form.admin, "Admin")
-                        .tooltip(war_ui::tooltip("Admins can invite and remove people."))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(form) = &mut this.form {
-                                form.admin = !form.admin;
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
             .when(sending, |el| {
                 el.child(orb("saving", Orb::Working, OrbSize::Inline))
             })
@@ -662,7 +582,6 @@ impl Settings {
             Kind::Name => "Your name in this workspace",
             Kind::WorkspaceName => "Changes the name for everyone",
             Kind::Recovery => "Keep the file and password separate. You can’t reset this password.",
-            Kind::Invite => "Use the identity from Join. The invitation lasts seven days.",
             Kind::Agent => "Can create, work, review and discuss until you revoke access.",
         };
         detail()
@@ -703,7 +622,24 @@ impl Settings {
             return head;
         }
         match section {
-            Section::Members if admin => head.child(self.open_button(Kind::Invite, "Invite", cx)),
+            Section::Members if admin => {
+                let busy = session.copying_invite.is_some();
+                head.child(
+                    Button::new(
+                        "copy-link",
+                        if busy {
+                            "Creating link…"
+                        } else {
+                            "Copy invite link"
+                        },
+                    )
+                    .text()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.session.update(cx, Session::copy_invite_link);
+                    })),
+                )
+            }
             Section::Agents if self.setup.is_some() => head.child(
                 Button::new("setup-close", "Cancel")
                     .quiet()
@@ -711,6 +647,13 @@ impl Settings {
                     .on_click(cx.listener(|this, _, window, cx| this.collapse(window, cx))),
             ),
             Section::Agents if session.me().is_human() => head
+                .child(
+                    Button::new("agent-activity", "Activity")
+                        .aria_label("Agent activity")
+                        .quiet()
+                        .text()
+                        .on_click(crate::room::dispatch(crate::keys::ShowOperators)),
+                )
                 .child(
                     Button::new("agent-prompt", "Copy agent prompt")
                         .quiet()
@@ -821,7 +764,6 @@ impl Settings {
             .collect();
         invites.sort_by_key(|i| std::cmp::Reverse(i.created_at));
         div()
-            .children(self.form(Kind::Invite, cx))
             .children(invites.into_iter().enumerate().map(|(index, invite)| {
                 self.invite_row(state, invite, cx)
                     .when(index == 0, |row| row.layout_probe("pending-invitation"))
@@ -1016,45 +958,29 @@ impl Settings {
     fn invite_row(&self, state: &State, invite: &Invite, cx: &Context<Self>) -> Stateful<Div> {
         let session = self.session.read(cx);
         let invitation = &invite.signed.invitation;
-        let short: String = invitation.recipient_id.chars().take(12).collect();
-        let role = if invitation.role == Role::Admin {
-            "Admin"
-        } else {
-            "Member"
-        };
         let usable = signer_may_invite(state, invite, session.now());
-        let id: SharedString = format!("invite-{}", invitation.id).into();
-        let managing = self.managing.as_ref() == Some(&id);
-        let (tint, fact) = if usable {
-            (
-                color::MUTED,
-                format!(
-                    "{role} invitation · Expires {}",
-                    time::short(invitation.expires_at)
-                ),
-            )
+        let title = match (invitation.is_link(), invitation.role) {
+            (true, _) => "Invite link",
+            (_, Role::Admin) => "Admin invitation",
+            _ => "Member invitation",
+        };
+        let expires = if usable {
+            format!("Expires {}", time::short(invitation.expires_at))
         } else {
-            (color::ACTION, "Invalid invitation · Invite again".into())
+            "No longer valid".into()
+        };
+        let command = Command::RevokeInvite {
+            invite_id: invitation.id.clone(),
         };
         setting_row()
-            .id(id.clone())
-            .child(one_line("recipient", format!("{short}…")).flex_none())
-            .child(one_line("expires", fact).flex_1().text_color(tint))
-            .when(usable && !managing, |el| {
-                el.child(self.copy(
-                    "copy",
-                    "Copy invitation",
-                    encode_invitation(&invite.signed),
-                    cx,
-                ))
-            })
-            .when(managing, |el| {
-                let command = Command::RevokeInvite {
-                    invite_id: invitation.id.clone(),
-                };
-                el.child(self.revoke(command, "Invitation revoked.".into(), "Revoke", cx))
-            })
-            .child(self.manage(id, &format!("invitation for {short}"), cx))
+            .id(SharedString::from(format!("invite-{}", invitation.id)))
+            .child(div().flex_none().child(title))
+            .child(one_line("expires", expires).flex_1().text_color(if usable {
+                color::MUTED
+            } else {
+                color::ACTION
+            }))
+            .child(self.revoke(command, "Invitation revoked.".into(), "Revoke", cx))
     }
 
     fn workspace(&self, state: &State, cx: &Context<Self>) -> Div {
@@ -1091,106 +1017,23 @@ impl Settings {
             .child(line("Connection").child(connection(session)))
     }
 
-    // Only open the local service monitor when the owner asks for it. Keep the
-    // disclosure a direct child of the scroll view so it stays in reach even
-    // when a workspace has more agents than fit on one screen.
-    fn toggle_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(operators) = &self.operators {
-            // The panel owns the completion handler for an in-flight service change.
-            if operators.read(cx).configuring() {
-                return;
-            }
-            self.operators = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
-            return;
-        }
-        let session = self.session.clone();
-        let operators = cx.new(|cx| crate::operators::Operators::new(session.clone(), window, cx));
-        operators.update(cx, |operators, cx| operators.settings(cx));
-        cx.observe(&operators, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&operators, |this, _, event, cx| {
-            if let crate::operators::OperatorEvent::OpenTask(task) = event {
-                this.session.update(cx, |_, cx| {
-                    cx.emit(crate::session::SessionEvent::Show(task.clone()))
-                });
-            }
-        })
-        .detach();
-        self.operators = Some(operators);
-        self.scroll.scroll_to_top_of_item(1 + Section::ALL.len());
-        cx.notify();
-    }
-
-    fn automation(&self, cx: &Context<Self>) -> Div {
-        let label = if self.operators.is_some() {
-            "Hide controls"
-        } else {
-            "Configure"
-        };
-        column(px(40.))
-            .child(
-                line("Automation")
-                    .layout_probe("settings-automation")
-                    .child(value("Background agents and routing"))
-                    .child(
-                        Button::new("automation", label)
-                            .quiet()
-                            .text()
-                            .disabled(
-                                self.operators
-                                    .as_ref()
-                                    .is_some_and(|o| o.read(cx).configuring()),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_automation(window, cx)
-                            })),
-                    ),
-            )
-            .children(self.operators.clone())
-    }
-
     fn app(&self, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         div()
             .child(
                 line("Menu bar").child(
-                    checkbox(
-                        "menu-bar",
-                        session.prefs.menu_bar,
-                        "Show what is waiting for you",
-                    )
-                    .ml(CHECKBOX_INSET)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.session.update(cx, |session, cx| {
-                            session.edit_prefs(|prefs| prefs.menu_bar = !prefs.menu_bar, cx);
-                        });
-                    })),
+                    checkbox("menu-bar", session.prefs.menu_bar, "Show in menu bar")
+                        .ml(CHECKBOX_INSET)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |session, cx| {
+                                session.edit_prefs(|prefs| prefs.menu_bar = !prefs.menu_bar, cx);
+                            });
+                        })),
                 ),
             )
             .child(crate::audio::controls(
                 &session.prefs.audio,
-                self.show_sound,
-                Button::new(
-                    "sound-options",
-                    if self.show_sound {
-                        "Hide options"
-                    } else {
-                        "Customize"
-                    },
-                )
-                .quiet()
-                .text()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_sound = !this.show_sound;
-                    if this.show_sound {
-                        this.scroll
-                            .scroll_to_top_of_item(1 + Section::Preferences as usize);
-                    }
-                    cx.notify();
-                })),
                 cx.listener(|this, settings: &crate::audio::AudioSettings, _, cx| {
-                    this.show_sound &= !settings.muted;
                     this.session
                         .update(cx, |s, cx| s.edit_prefs(|p| p.audio = settings.clone(), cx));
                 }),
@@ -1203,6 +1046,99 @@ impl Settings {
     }
 }
 
+impl Session {
+    /// The request belongs to the workspace, even if the user leaves Settings.
+    /// A late reply after a switch must never change the clipboard or the notice.
+    pub(crate) fn copy_invite_link(&mut self, cx: &mut Context<Self>) {
+        if self.copying_invite.is_some() {
+            return;
+        }
+        if !is_admin(self, &self.state()) {
+            return self.set_notice(Some(Notice::info("Only an admin can invite people.")), cx);
+        }
+        let op_id = new_id();
+        let made = InvitationLink::create()
+            .map_err(|why| sentence(&why.to_string()))
+            .and_then(|key| {
+                let signed = invitation(self, &op_id, key.recipient_id().to_owned())?;
+                Ok((signed, key))
+            });
+        let (invitation, link) = match made {
+            Ok(link) => link,
+            Err(why) => return self.set_notice(Some(Notice::error(why)), cx),
+        };
+        let command = Command::CreateInvite {
+            invitation: invitation.clone(),
+        };
+        self.copying_invite = Some(op_id.clone());
+        let answer = self.commit(op_id.clone(), command, cx);
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            this.update(cx, |session, cx| {
+                if session.copying_invite.as_ref() != Some(&op_id) {
+                    return;
+                }
+                session.copying_invite = None;
+                let notice = match result {
+                    Ok(_) => match link.encode(&invitation) {
+                        Ok(code) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(code));
+                            Notice::info("Invite link copied. One use, valid for 24 hours.")
+                        }
+                        Err(_) => Notice::error("Couldn’t copy the link. Revoke it and try again."),
+                    },
+                    Err(error) if error.code() == Some(war_core::ErrorCode::Unauthenticated) => {
+                        Notice::error("This server can’t make invitation links yet.")
+                    }
+                    Err(war_client::Error::OutcomeUnknown { .. }) => Notice::error(
+                        "Couldn’t confirm the link. Revoke it in Settings if it appears there.",
+                    ),
+                    Err(error) => Notice::error(session.explain(&error)),
+                };
+                session.set_notice(Some(notice), cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+fn invitation(
+    session: &Session,
+    op_id: &Id,
+    recipient_id: Id,
+) -> Result<SignedInvitation, SharedString> {
+    let state = session.state();
+    let workspace = state
+        .workspace
+        .as_ref()
+        .ok_or("The workspace is not loaded yet.")?;
+    let key = session.identity().ok_or("This device has no key.")?;
+    let endpoint = server(session).ok_or("The workspace has no server yet.")?;
+    let now = session.now();
+    let from = state
+        .members
+        .get(&session.me().member_id)
+        .ok_or("Your membership is unavailable.")?
+        .name
+        .clone();
+    key.sign_invitation(Invitation {
+        id: op_id.clone(),
+        workspace_id: workspace.id.clone(),
+        workspace_name: workspace.name.clone(),
+        endpoint: endpoint.to_string(),
+        inviter: key.public().clone(),
+        recipient_id,
+        role: Role::Member,
+        issued_at: now,
+        expires_at: now + limits::INVITE_LINK_TTL_MAX_MS,
+        link_from: Some(from),
+    })
+    .map_err(|why| sentence(&why.to_string()))
+}
+
 fn server(session: &Session) -> Option<Endpoint> {
     // The demo runs offline. Its invitations and prompts must never lead to a real service.
     #[cfg(feature = "demo")]
@@ -1212,7 +1148,7 @@ fn server(session: &Session) -> Option<Endpoint> {
     session.endpoint().cloned()
 }
 
-fn is_admin(session: &Session, state: &State) -> bool {
+pub(crate) fn is_admin(session: &Session, state: &State) -> bool {
     let me = session.me();
     me.is_human()
         && state
@@ -1431,12 +1367,6 @@ impl Render for Settings {
                         this.form = None;
                         this.collapse(window, cx);
                     }
-                } else if this.operators.is_some() {
-                    this.toggle_automation(window, cx);
-                } else if this.show_sound {
-                    this.show_sound = false;
-                    window.focus(&this.focus, cx);
-                    cx.notify();
                 } else {
                     cx.propagate();
                 }
@@ -1466,7 +1396,6 @@ impl Render for Settings {
                 ),
             )
             .children(sections)
-            .child(self.automation(cx))
             .child(div().h(px(88.)))
     }
 }

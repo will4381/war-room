@@ -288,12 +288,22 @@ impl<H: Host, S: Sql> Server<H, S> {
             ClientMessage::JoinWorkspace {
                 op_id,
                 invitation,
+                link_proof,
                 member_name,
                 device_label,
                 sync,
                 ..
             } => {
-                verify_invitation(&invitation, workspace_id, &key.id, now)?;
+                // A link admits whoever proves its key, and any other invitation only its recipient.
+                let recipient = match (&link_proof, invitation.invitation.is_link()) {
+                    (None, false) => &key.id,
+                    (Some(link), true) => {
+                        verify_proof(link, challenge, purpose, now, authority)?;
+                        &link.identity.id
+                    }
+                    _ => return Err(DomainError::forbidden("the invitation link is incomplete")),
+                };
+                verify_invitation(&invitation, workspace_id, recipient, now)?;
                 if !self.db.open(now)? {
                     // What core says in a workspace that exists, so that this does not tell them apart.
                     let why = "invitation is not registered";

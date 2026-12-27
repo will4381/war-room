@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
@@ -12,12 +12,69 @@ use crate::{
     IdentityError,
     store::StoreError,
     verify::{
-        check_authority, check_challenge, public_identity, verify_agent_pass, verify_invitation,
+        check_authority, check_challenge, decode_exact, decode_invitation, encode_invitation,
+        public_identity, verify_agent_pass, verify_invitation,
     },
 };
 
 /// kind ‖ Ed25519 seed
 pub(crate) const KEY_RECORD_LEN: usize = 33;
+
+const LINK_PREFIX: &str = "warroom://join/";
+
+/// A one-use invitation has its own disposable key. The private field keeps
+/// identity-store keys out of the link encoder.
+pub struct InvitationLink(PrivateIdentity);
+
+impl InvitationLink {
+    pub fn create() -> Result<Self, StoreError> {
+        Ok(Self(PrivateIdentity::ephemeral(ActorKind::Human)?))
+    }
+
+    pub fn recipient_id(&self) -> &str {
+        &self.0.public.id
+    }
+
+    pub fn is_link(text: &str) -> bool {
+        text.trim_ascii_start().starts_with(LINK_PREFIX)
+    }
+
+    /// Only the matching signed member invitation can be shared with this key.
+    pub fn encode(&self, invite: &SignedInvitation) -> Result<String, IdentityError> {
+        let signed = &invite.invitation;
+        if !signed.is_link()
+            || signed.recipient_id != self.recipient_id()
+            || signed.role != war_core::Role::Member
+        {
+            return Err(IdentityError::MalformedInvitation);
+        }
+        let key = Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0.key.as_bytes()));
+        Ok(format!(
+            "{LINK_PREFIX}{}.{}",
+            encode_invitation(invite),
+            *key
+        ))
+    }
+
+    /// Parse the invitation and temporary proof key. The client still verifies
+    /// the signed invitation before opening the workspace.
+    pub fn decode(text: &str) -> Result<(SignedInvitation, Arc<PrivateIdentity>), IdentityError> {
+        let malformed = IdentityError::MalformedInvitation;
+        let (code, seed) = text
+            .trim_ascii()
+            .strip_prefix(LINK_PREFIX)
+            .and_then(|rest| rest.rsplit_once('.'))
+            .ok_or(malformed)?;
+        let invitation = decode_invitation(code)?;
+        let seed = Zeroizing::new(decode_exact::<32>(seed).ok_or(malformed)?);
+        let key = PrivateIdentity::new(ActorKind::Human, &seed);
+        let signed = &invitation.invitation;
+        if !signed.is_link() || signed.recipient_id != key.public.id {
+            return Err(malformed);
+        }
+        Ok((invitation, Arc::new(key)))
+    }
+}
 
 /// An Ed25519 private key in memory, normally from [`crate::IdentityStore`].
 ///
@@ -41,8 +98,8 @@ impl fmt::Debug for PrivateIdentity {
 impl PrivateIdentity {
     /// Generates a key that lives only in this value and is lost when it is dropped.
     ///
-    /// For acceptance tests that must not touch the OS credential store. A key that somebody relies on
-    /// comes from [`crate::IdentityStore::create`], which saves it first.
+    /// For invitation links, and for acceptance tests that must not touch the OS credential store. A key
+    /// that somebody relies on comes from [`crate::IdentityStore::create`], which saves it first.
     pub fn ephemeral(kind: ActorKind) -> Result<Self, StoreError> {
         let mut seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(seed.as_mut_slice()).map_err(|_| StoreError::Random)?;

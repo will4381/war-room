@@ -108,7 +108,8 @@ pub fn create_workspace(
     Ok(draft.commit(op, actor))
 }
 
-/// Consumes an invitation whose signature the caller has already verified.
+/// Consumes an invitation. The caller has already verified its signature and, for a link, the proof
+/// of the link's own key.
 pub fn join_workspace(
     store: &impl Store,
     op: &Op,
@@ -130,7 +131,8 @@ pub fn join_workspace(
     if workspace.restoring {
         return Err(DomainError::conflict("workspace is being restored"));
     }
-    if invitation.invitation.recipient_id != identity.id {
+    // The key of a link travels with it, so it must never become somebody's identity.
+    if (invitation.invitation.recipient_id == identity.id) == invitation.invitation.is_link() {
         return Err(DomainError::forbidden("invitation is for another identity"));
     }
     if let Some(existing) = store.identity(&identity.id)? {
@@ -1071,6 +1073,32 @@ impl<S: Store> Cx<'_, S> {
             return Err(DomainError::invalid(
                 "invitation must expire within 30 days",
             ));
+        }
+        if let Some(name) = &invitation.link_from {
+            line("inviter name", name, limits::NAME_MAX)?;
+            if invitation.workspace_name != workspace.name
+                || self
+                    .store
+                    .member(&self.actor().member_id)?
+                    .is_none_or(|member| member.name != *name)
+            {
+                return Err(DomainError::conflict(
+                    "The workspace or inviter was renamed. Make a new link.",
+                ));
+            }
+            if invitation.role != Role::Member {
+                return Err(DomainError::forbidden(
+                    "an invitation link cannot make somebody an administrator",
+                ));
+            }
+            let lifetime = invitation.expires_at.saturating_sub(invitation.issued_at);
+            if !(1..=limits::INVITE_LINK_TTL_MAX_MS).contains(&lifetime)
+                || ttl > limits::INVITE_LINK_TTL_MAX_MS
+            {
+                return Err(DomainError::invalid(
+                    "an invitation link must expire within 24 hours",
+                ));
+            }
         }
         if self.store.identity(&invitation.recipient_id)?.is_some() {
             return Err(DomainError::new(

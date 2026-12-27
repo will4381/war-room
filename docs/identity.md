@@ -30,7 +30,7 @@ verify_invitation(&SignedInvitation, workspace_id: &str, recipient_id: &str, now
 
 - A fingerprint is `PublicIdentity.id`: 43 characters of `[A-Za-z0-9_-]`. It can **start with `-`**, which matters
   for command-line arguments. An identity code never does.
-- Codes are not secret. Decoders ignore surrounding whitespace, and otherwise accept exactly one spelling.
+- Codes are not secret, except an agent setup code and an `InvitationLink`. Decoders ignore surrounding whitespace, and otherwise accept exactly one spelling.
 - A valid signature proves *who* signed. *What they may do* is for `war-core` to decide.
 
 ### Worker checklist
@@ -39,7 +39,7 @@ verify_invitation(&SignedInvitation, workspace_id: &str, recipient_id: &str, now
 | --- | --- |
 | New socket | `new_challenge` with 32 bytes from `crypto.getRandomValues` |
 | `authenticate`, `create_workspace`, `join_workspace` | delete the stored challenge, **then** `verify_proof` with the *stored* challenge, the purpose of that message, and the authority of this socket's own request URL |
-| `join_workspace` | also `verify_invitation(&invitation, own_workspace_id, &proof.identity.id, now)` |
+| `join_workspace` | also `verify_invitation(&invitation, own_workspace_id, &proof.identity.id, now)`. For a link, `verify_proof` its `link_proof` against the same challenge, and use that identity's ID instead |
 | `create_invite` | `verify_invitation(&signed, own_workspace_id, &signed.invitation.recipient_id, now)`, and `inviter.id` must be the session's identity |
 | `authorize_device`, `authorize_agent`, `replace_key` | `check_identity` on the new identity |
 
@@ -86,6 +86,9 @@ key.kind()                               -> ActorKind         // local label, no
 key.prove(&challenge, workspace_id, purpose, authority)?
                                          -> AuthProof         // refuses another workspace's challenge
 key.sign_invitation(invitation)?         -> SignedInvitation  // `inviter` must be this key
+
+InvitationLink { invitation, key }.encode() -> String           // secret: whoever has it can join once
+InvitationLink::decode(&str)?                                  // parses, does not verify
 ```
 
 For acceptance tests that must not touch a Keychain:

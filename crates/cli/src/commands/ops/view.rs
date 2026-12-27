@@ -153,6 +153,15 @@ impl View<'_> {
         field("repos", list(&s.repos, String::clone, "none"));
         let most = format!("{} at once, {} each", s.max_concurrent, span(s.max_run_ms));
         field("limits", most);
+        if s.manage_objectives {
+            let able = key.capabilities.contains(&Capability::Create);
+            let note = if able {
+                ""
+            } else {
+                ", but lacks the create capability"
+            };
+            field("manages", format!("objectives{note}"));
+        }
         if let Some(alias) = &s.webhook {
             field("webhook", alias.clone());
         }

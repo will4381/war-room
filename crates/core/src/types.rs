@@ -57,6 +57,8 @@ pub mod limits {
     pub const LEASE_MAX_MS: i64 = 24 * 60 * 60_000;
     pub const CHALLENGE_TTL_MS: i64 = 30_000;
     pub const INVITE_TTL_MAX_MS: i64 = 30 * 24 * 60 * 60_000;
+    /// Whoever holds an invitation link can use it, so it lives shorter.
+    pub const INVITE_LINK_TTL_MAX_MS: i64 = 24 * 60 * 60_000;
 
     /// Closed tasks included in a snapshot (most recently updated first).
     pub const SNAPSHOT_CLOSED_TASKS: usize = 500;
@@ -273,26 +275,41 @@ pub struct Invitation {
     pub role: Role,
     pub issued_at: Millis,
     pub expires_at: Millis,
+    /// The inviter's name, on a private link only. `recipient_id` is then a key made for the
+    /// link, and the one who joins proves that key besides their own. Never for administrators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_from: Option<String>,
 }
 
 impl Invitation {
+    pub fn is_link(&self) -> bool {
+        self.link_from.is_some()
+    }
+
     pub fn signing_bytes(&self) -> Vec<u8> {
-        signing_bytes(
-            "war-room/invitation/v1",
-            &[
-                &self.id,
-                &self.workspace_id,
-                &self.workspace_name,
-                &self.endpoint,
-                &self.inviter.id,
-                self.inviter.algorithm.as_str(),
-                &self.inviter.public_key,
-                &self.recipient_id,
-                self.role.as_str(),
-                &self.issued_at.to_string(),
-                &self.expires_at.to_string(),
-            ],
-        )
+        let (issued_at, expires_at) = (self.issued_at.to_string(), self.expires_at.to_string());
+        let bound: [&str; 11] = [
+            &self.id,
+            &self.workspace_id,
+            &self.workspace_name,
+            &self.endpoint,
+            &self.inviter.id,
+            self.inviter.algorithm.as_str(),
+            &self.inviter.public_key,
+            &self.recipient_id,
+            self.role.as_str(),
+            &issued_at,
+            &expires_at,
+        ];
+        let mut fields = bound.to_vec();
+        let domain = match &self.link_from {
+            None => "war-room/invitation/v1",
+            Some(name) => {
+                fields.push(name);
+                "war-room/invitation-link/v1"
+            }
+        };
+        signing_bytes(domain, &fields)
     }
 }
 

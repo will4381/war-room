@@ -52,7 +52,6 @@ impl Room {
                     add("Copy revision link", Destination::Revision(n, rev.version));
                 }
             }
-            Subject::Project(id) => add("Copy project link", Destination::Project(id.clone())),
             Subject::Nothing => {}
         }
         items
@@ -136,25 +135,22 @@ impl Room {
         let state = self.session.read(cx).state();
         let number = match destination {
             Destination::Project(id) => {
-                let Some(project) = state.projects.get(id) else {
+                // Old links keep the same task scope, even for archived work.
+                if !state.projects.contains_key(id) {
                     return false;
-                };
-                self.go(View::Projects, window, cx);
-                self.pane().filter = Filter {
-                    closed: project.archived_at.is_some(),
-                    ..Filter::default()
-                };
-                self.clear_search(cx);
-                if let Some(index) = self
-                    .pane()
-                    .rows
-                    .iter()
-                    .position(|row| matches!(row, Row::Project(p) if p == id))
-                {
-                    self.select(index, cx);
-                    return true;
                 }
-                return false;
+                self.edit_filter(
+                    |filter| {
+                        *filter = Filter {
+                            project_id: Some(id.clone()),
+                            closed: true,
+                            ..Filter::default()
+                        }
+                    },
+                    window,
+                    cx,
+                );
+                return true;
             }
             Destination::Task(n) | Destination::Revision(n, _) | Destination::Entry(n, _) => n,
         };

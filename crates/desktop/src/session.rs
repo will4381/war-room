@@ -266,6 +266,8 @@ pub enum Entry {
     Join {
         op_id: Id,
         invitation: Box<SignedInvitation>,
+        /// The key inside an invitation link.
+        link_key: Option<Arc<PrivateIdentity>>,
     },
     /// The key is already a member, because another device authorized it.
     Open { id: Id },
@@ -329,6 +331,10 @@ pub struct Session {
 
     phase: Phase,
     destination: Option<war_client::Destination>,
+    /// An opened invitation link, until the form takes it. Private, so it is never logged or saved.
+    invitation: Option<String>,
+    /// Only this request may replace the clipboard in the current session.
+    pub(crate) copying_invite: Option<Id>,
     /// Counts workspaces opened since the start, so that views know when to begin again.
     epoch: usize,
     link: Option<Link>,
@@ -381,6 +387,7 @@ impl Session {
             prefs: Prefs::default(),
             phase: Phase::Starting,
             destination: None,
+            invitation: None,
             epoch: 0,
             link: None,
             status: Status::Connecting { error: None },
@@ -395,6 +402,7 @@ impl Session {
             flying: Arc::default(),
             editing: Arc::default(),
             notice: None,
+            copying_invite: None,
             drafts: HashMap::new(),
             sent: HashMap::new(),
             here: HashMap::new(),
@@ -533,6 +541,22 @@ impl Session {
             },
         );
         self.set_notice(Some(notice), cx);
+    }
+
+    /// Shows who invites and to what. Nothing connects before the user joins.
+    pub fn open_invitation(&mut self, link: String, cx: &mut Context<Self>) {
+        if self.phase != Phase::Onboarding && Arc::strong_count(&self.editing) > 1 {
+            return self.set_notice(
+                Some(Notice::info("Finish editing before opening a link.")),
+                cx,
+            );
+        }
+        self.invitation = Some(link);
+        self.onboard(cx);
+    }
+
+    pub fn take_invitation(&mut self) -> Option<String> {
+        self.invitation.take()
     }
 
     pub fn identity(&self) -> Option<&Arc<PrivateIdentity>> {
@@ -812,6 +836,14 @@ impl Session {
         if self.can_leave_onboarding() {
             self.phase = match &self.status {
                 Status::Closed { error: Some(error) } => Phase::Stuck(self.explain(error)),
+                // A link opened at launch can come before the workspace.
+                _ if self
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.welcome().is_none()) =>
+                {
+                    Phase::Starting
+                }
                 _ => Phase::Ready,
             };
             cx.notify();
@@ -903,13 +935,18 @@ impl Session {
                     },
                 )
             }
-            Entry::Join { op_id, invitation } => {
+            Entry::Join {
+                op_id,
+                invitation,
+                link_key,
+            } => {
                 let id = invitation.invitation.workspace_id.clone();
                 (
                     id,
                     Start::JoinWorkspace {
                         op_id,
                         invitation,
+                        link_key,
                         member_name,
                         device_label,
                     },
@@ -1084,6 +1121,7 @@ impl Session {
         self.status = Status::Connecting { error: None };
         self.here.clear();
         self.notice = None;
+        self.copying_invite = None;
         self.announced = PresenceUpdate::default();
         self.focused_objective = None;
     }

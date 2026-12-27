@@ -12,7 +12,7 @@ use crate::input;
 use crate::output::{Error, Out, Result, line, quote};
 use crate::session::{Ctx, Session};
 use args::*;
-use refs::Refs;
+pub(super) use refs::Refs;
 use serde_json::{Value, json};
 use show::Show;
 use std::collections::BTreeMap;
@@ -241,6 +241,7 @@ async fn objectives(ctx: &Ctx, mut cmd: ObjectiveCmd) -> Result<Out> {
             title,
             assignee,
             priority: level,
+            work_type,
             after,
             place,
             description: _,
@@ -255,9 +256,7 @@ async fn objectives(ctx: &Ctx, mut cmd: ObjectiveCmd) -> Result<Out> {
                 "role": place.role,
                 "depends_on": after,
             });
-            Action::AddTask {
-                task: refs.read(draft).await?,
-            }
+            Action::add_task(refs.read(draft).await?, work_type)
         }
         ObjectiveCmd::Link {
             objective,
@@ -657,7 +656,14 @@ async fn decisions(ctx: &Ctx, cmd: DecisionCmd) -> Result<Out> {
             });
             list.sort_by_key(|d| std::cmp::Reverse(d.number));
             let show = plain(&refs);
-            let waiting = waits(&refs, &[WaitingKind::Vote, WaitingKind::Disagreement]);
+            let waiting = waits(
+                &refs,
+                &[
+                    WaitingKind::Vote,
+                    WaitingKind::Disagreement,
+                    WaitingKind::FollowUp,
+                ],
+            );
             let human = show.decisions(&list) + &show.needs(&waiting);
             let rows: Vec<Value> = list.iter().map(|d| decision_json(&show, d)).collect();
             return Ok(Out::new(

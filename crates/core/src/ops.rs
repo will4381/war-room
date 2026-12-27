@@ -252,6 +252,10 @@ pub struct Settings {
     /// Public name of the endpoint that wakes a hosted agent. The server's
     /// administrator binds it to a URL and a credential. Neither belongs here.
     pub webhook: Option<String>,
+    /// Lets the agent start and change objectives and turn discoveries into work
+    /// within `projects`, wherever its owner's agents may. Independent of
+    /// `enabled`, which is about runs. A pause suspends it.
+    pub manage_objectives: bool,
 }
 
 impl Default for Settings {
@@ -264,6 +268,7 @@ impl Default for Settings {
             projects: BTreeSet::new(),
             repos: BTreeSet::new(),
             webhook: None,
+            manage_objectives: false,
         }
     }
 }

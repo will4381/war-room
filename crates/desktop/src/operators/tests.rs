@@ -370,7 +370,7 @@ impl Desk {
 fn an_agent_runs_only_after_its_owner_allows_it_twice() {
     let mut desk = Desk::open(SIZES[2]);
     let codex = desk.codex.clone();
-    assert!(desk.has("Codex: Not allowed to run"));
+    assert!(desk.has("Codex: Automatic runs off"));
     desk.press("Manage Codex (Will)");
     assert!(desk.says("None has registered"));
     desk.press("Allow…");
@@ -386,7 +386,7 @@ fn an_agent_runs_only_after_its_owner_allows_it_twice() {
     desk.press("Allow");
     assert!(desk.state().ops.operators[&codex].settings.enabled);
     // It has no host. A connection would not change that.
-    assert!(desk.has("Codex: No connected computer"));
+    assert!(desk.has("Codex: No computer online"));
 
     desk.press("Reviews");
     desk.press("Raise runs at once");
@@ -406,7 +406,7 @@ fn an_agent_runs_only_after_its_owner_allows_it_twice() {
     desk.press("Pause and stop runs");
     assert!(desk.has("Codex: Paused"));
     desk.press("Resume");
-    assert!(desk.has("Codex: No connected computer"));
+    assert!(desk.has("Codex: No computer online"));
     desk.keep_all("details");
 
     // Escape goes out one step at a time, and says so at the end.
@@ -819,18 +819,17 @@ fn every_row_keeps_its_height_and_its_actions_in_every_window() {
             page.act(Action::Deploy { task_id, to }, None, cx)
         });
         assert!(sent);
-        for name in ["operator-row", "run-row", "budget-row"] {
+        for name in ["operator-row", "run-row"] {
             let bounds = desk.bounds(name);
-            assert!(
-                (px(43.)..=px(45.)).contains(&bounds.size.height),
-                "{name}: {bounds:?}"
-            );
-            assert!(
-                bounds.right() <= px(width.0) && bounds.left() >= px(0.),
-                "{name}: {bounds:?}"
-            );
+            assert_eq!(bounds.size.height, ACTIVITY_HEIGHT, "{name}: {bounds:?}");
+            assert_eq!(bounds.left(), crate::look::QUEUE_INSET);
+            assert_eq!(bounds.right(), px(width.0) - crate::look::QUEUE_INSET);
         }
         desk.keep(&format!("board-{}", width.0));
+        desk.turn(|page, _, cx| page.settings(cx));
+        let bounds = desk.bounds("budget-row");
+        assert!((px(43.)..=px(45.)).contains(&bounds.size.height));
+        assert!(bounds.right() <= px(width.0) && bounds.left() >= px(0.));
         desk.turn(|page, _, cx| page.deploy(task.clone(), cx));
         let bounds = desk.bounds("offer-row");
         assert!((px(43.)..=px(45.)).contains(&bounds.size.height));

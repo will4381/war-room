@@ -26,7 +26,7 @@ use war_core::{
         RunStatus, Settings,
     },
 };
-use war_ui::{Button, Icon, IconButton, Status, Type, checkbox, color, field, status, tab};
+use war_ui::{Button, Icon, IconButton, Status, Type, checkbox, color, field, icon, status};
 
 use crate::{
     input::{Input, InputEvent},
@@ -45,8 +45,7 @@ const PULSE: Duration = Duration::from_secs(15);
 const MINUTE: Millis = 60_000;
 const LIVE_SHOWN: usize = 50;
 const FINISHED_SHOWN: usize = 8;
-/// Below this, a row keeps to who, what and its actions.
-const WIDE: Pixels = px(940.);
+const ACTIVITY_HEIGHT: Pixels = px(64.);
 const CONCURRENT: [i64; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 const MINUTES: [i64; 12] = [5, 10, 15, 30, 45, 60, 90, 120, 240, 480, 720, 1380];
 const CATEGORIES: [(Category, &str); 3] = [
@@ -64,7 +63,7 @@ pub enum OperatorEvent {
 enum Mode {
     Board,
     Deploy(Id),
-    /// Inside the Settings page, which scrolls and has the title.
+    /// Existing custom policies stay accessible to their owner.
     Settings,
 }
 
@@ -111,7 +110,6 @@ pub struct Operators {
     /// The action that waits for a second, explicit click.
     asked: Option<SharedString>,
     form: Option<Form>,
-    choosing_projects: bool,
     rule: Option<RuleEdit>,
     group: Option<GroupEdit>,
     all_runs: bool,
@@ -181,7 +179,6 @@ impl Operators {
             open: None,
             asked: None,
             form: None,
-            choosing_projects: false,
             rule: None,
             group: None,
             all_runs: false,
@@ -202,7 +199,7 @@ impl Operators {
         self.turn(Mode::Deploy(task_id), cx);
     }
 
-    /// The compact form for the Settings page: this Mac and one's own routing.
+    /// Owner-only route and budget management, kept off the activity page.
     pub fn settings(&mut self, cx: &mut Context<Self>) {
         self.turn(Mode::Settings, cx);
     }
@@ -217,7 +214,7 @@ impl Operators {
         }
         self.mode = mode;
         (self.open, self.asked, self.form) = (None, None, None);
-        (self.rule, self.group, self.choosing_projects) = (None, None, false);
+        (self.rule, self.group) = (None, None);
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.learn(cx);
         cx.notify();
@@ -275,7 +272,7 @@ impl Operators {
         for run in state.ops.runs.values() {
             match &self.mode {
                 Mode::Deploy(task) if run.task_id != *task => {}
-                _ if run.status.is_live() || run.status == RunStatus::Held => live.push(run),
+                _ if current_run(run) => live.push(run),
                 _ => over.push(run),
             }
         }
@@ -410,7 +407,6 @@ impl Operators {
             || self.rule.take().is_some()
             || self.group.take().is_some()
             || self.local.leave()
-            || std::mem::take(&mut self.choosing_projects)
             || self.open.take().is_some();
         if left {
             window.focus(&self.focus, cx);
@@ -420,9 +416,6 @@ impl Operators {
     }
 
     fn scroll_by(&self, distance: Pixels, cx: &mut Context<Self>) {
-        if self.mode == Mode::Settings {
-            return cx.propagate();
-        }
         let y = self.scroll.offset().y + distance;
         let end = -self.scroll.max_offset().y;
         self.scroll
@@ -527,8 +520,9 @@ impl Operators {
             .items_center()
             .gap(px(6.))
             .h(px(28.))
-            .mt(if small { px(16.) } else { px(28.) })
-            .mb(px(8.))
+            .mt(if small { px(16.) } else { px(22.) })
+            .when(!small, |el| el.px(px(12.)))
+            .mb(px(6.))
             .child(
                 div()
                     .id(title)
@@ -549,45 +543,9 @@ impl Operators {
             )
     }
 
-    /// Any of the workspace's projects, on or off.
-    fn projects(
-        &self,
-        state: &State,
-        chosen: impl Fn(&Id) -> bool,
-        click: impl Fn(&mut Self, Id, &mut Context<Self>) + Clone + 'static,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let mut projects: Vec<_> = state.projects.values().collect();
-        projects.retain(|p| p.archived_at.is_none() || chosen(&p.id));
-        projects.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
-        div()
-            .id("projects")
-            .flex()
-            .flex_wrap()
-            .gap(px(4.))
-            .when(self.mode != Mode::Settings, |el| {
-                el.max_h(px(134.)).overflow_y_scroll()
-            })
-            .children(projects.into_iter().map(|project| {
-                let (id, click) = (project.id.clone(), click.clone());
-                checkbox(
-                    SharedString::from(format!("project-{id}")),
-                    chosen(&id),
-                    project.name.clone(),
-                )
-                .max_w_full()
-                .tooltip(war_ui::tooltip(project.name.clone()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    click(this, id.clone(), cx);
-                    cx.notify();
-                }))
-                .map(|button| focus_row().max_w_full().child(button))
-            }))
-    }
-
     // ------------------------------------------------------------ operators
 
-    fn list(&self, state: &State, wide: bool, cx: &Context<Self>) -> Div {
+    fn list(&self, state: &State, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let me = &session.me().member_id;
         let mut agents: Vec<_> = state
@@ -604,117 +562,74 @@ impl Operators {
                 &key.public.id,
             )
         });
-        let help = match agents.len() {
-            0 => "",
-            _ => "Portraits show the connection, not the work.",
-        };
         div()
-            .child(self.heading("Agents", help))
+            .when(!state.ops.runs.is_empty(), |el| {
+                el.child(self.heading("Agents", ""))
+            })
             .when(agents.is_empty(), |el| {
-                el.child(quiet_row("No agents yet. Add one in Settings, Agents."))
+                el.child(quiet_row("Add your first agent in Settings."))
             })
             .children(agents.into_iter().enumerate().map(|(index, key)| {
-                self.operator(state, key, wide, cx)
+                self.operator(state, key, cx)
                     .when(index == 0, |el| el.layout_probe("operator-row"))
             }))
     }
 
-    fn operator(
-        &self,
-        state: &State,
-        key: &Identity,
-        wide: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    fn operator(&self, state: &State, key: &Identity, cx: &Context<Self>) -> Stateful<Div> {
         let session = self.session.read(cx);
         let id = &key.public.id;
         let row_id = SharedString::from(format!("operator-{id}"));
         let open = self.open.as_ref() == Some(&row_id);
         let mine = key.member_id == session.me().member_id;
-        let owner = match mine {
-            true => "For you".to_owned(),
-            false => format!("For {}", member_name(state, &key.member_id)),
-        };
+        let owner = member_name(state, &key.member_id);
         let (mark, words) = operator_words(&state.ops, id, self.facts.states[id]);
         let queued = queued(&state.ops, id);
-        let hosts = state
+        let mut context = if mine {
+            "Your agent".to_string()
+        } else {
+            owner.to_string()
+        };
+        let mut online = state
             .ops
             .hosts_of(id)
             .filter(|h| h.is_online(session.now()));
-        let host = match hosts.collect::<Vec<_>>()[..] {
-            [] => String::new(),
-            [only] => only.label.clone(),
-            ref many => format!("{} hosts online", many.len()),
-        };
-        let label = format!("{}: {words}", key.label);
+        if let Some(host) = online.next() {
+            match online.count() {
+                0 => context.push_str(&format!(" · {}", host.label)),
+                n => context.push_str(&format!(" · {} computers online", n + 1)),
+            }
+        }
+        if queued > 0 {
+            context.push_str(&format!(" · {queued} queued"));
+        }
+        let summary = self
+            .opener(row_id.clone(), &format!("{} ({owner})", key.label), cx)
+            .child(Face::Agent(id.clone()).draw(session, 34.))
+            .child(activity_subject(key.label.clone(), context, color::MUTED))
+            .child(activity_state(mark, words.clone(), open));
         div()
-            .id(row_id.clone())
+            .id(row_id)
             .role(gpui::Role::ListItem)
-            .aria_label(label)
-            .child(
-                setting_row()
-                    .child(
-                        Face::Agent(id.clone())
-                            .profile(session, &key.label, MEDIUM)
-                            .mr(px(4.)),
-                    )
-                    .child(
-                        one_line("name", key.label.clone())
-                            .flex_1()
-                            .min_w(px(68.))
-                            .font_weight(FontWeight::MEDIUM),
-                    )
-                    .child(cell("owner", owner, px(130.)).text_color(color::MUTED))
-                    .when(wide, |el| {
-                        el.child(cell("host", host, px(150.)).text_color(color::MUTED))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(8.))
-                            .w(px(190.))
-                            .child(status("state", mark))
-                            .child(one_line("words", words).text_color(tint(mark))),
-                    )
-                    .child(
-                        cell(
-                            "queued",
-                            if queued == 0 {
-                                String::new()
-                            } else {
-                                format!("{queued} queued")
-                            },
-                            px(70.),
-                        )
-                        .text_color(color::MUTED),
-                    )
-                    .child(self.opener(
-                        row_id,
-                        &format!(
-                            "{} ({owner})",
-                            key.label,
-                            owner = member_name(state, &key.member_id)
-                        ),
-                        cx,
-                    )),
-            )
-            .when(open, |el| el.children(self.details(state, key, mine, cx)))
+            .aria_label(format!("{}: {words}", key.label))
+            .child(summary)
+            .when(open, |el| {
+                el.child(expansion(self.details(state, key, mine, cx)))
+            })
     }
 
-    /// Shows or hides the details of one row.
-    fn opener(&self, id: SharedString, name: &str, cx: &Context<Self>) -> IconButton {
+    /// The whole summary toggles the details. Expanded controls are separate
+    /// siblings, so a press on a setting cannot also close the row.
+    fn opener(&self, id: SharedString, name: &str, cx: &Context<Self>) -> Stateful<Div> {
         let open = self.open.as_ref() == Some(&id);
-        let (glyph, verb) = match open {
-            true => (Icon::ChevronUp, "Close"),
-            false => (Icon::MoreHorizontal, "Manage"),
-        };
-        IconButton::new("manage", glyph, format!("{verb} {name}"))
-            .plain()
+        let verb = if open { "Close" } else { "Manage" };
+        activity_link("manage")
+            .role(gpui::Role::Button)
+            .aria_label(format!("{verb} {name}"))
+            .aria_expanded(open)
+            .when(open, |el| el.bg(color::HOVER))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open = (!open).then(|| id.clone());
-                (this.asked, this.form, this.choosing_projects) = (None, None, false);
+                (this.asked, this.form) = (None, None);
                 this.local.checks = None;
                 cx.notify();
             }))
@@ -746,10 +661,7 @@ impl Operators {
         let consent = if self.asks(&allow) {
             let to = id.clone();
             consent
-                .child(value(
-                    "sure",
-                    "It will run assigned work without asking each time.",
-                ))
+                .child(value("sure", "Run assigned work automatically?"))
                 .child(self.cancel(cx))
                 .child(
                     self.button(
@@ -786,7 +698,7 @@ impl Operators {
             let words = if mine {
                 "Off"
             } else {
-                "Off. Only its owner can allow them."
+                "Off · Only the owner can enable this"
             };
             consent.child(value("consent", words)).when(mine, |el| {
                 el.child(self.button(
@@ -817,10 +729,10 @@ impl Operators {
             let may = session.me().is_human() && (mine || is_admin(session, state));
             let words = match &operator.paused {
                 Some(pause) => pause_words(session, state, pause),
-                None => "Takes work when allowed".into(),
+                None => "Accepting work".into(),
             };
             rows.push(
-                line("Intake")
+                line("Availability")
                     .child(value("intake", words))
                     .when(may, |el| {
                         el.child(match paused {
@@ -846,7 +758,7 @@ impl Operators {
         let mut hosts: Vec<&Host> = state.ops.hosts_of(&id).collect();
         hosts.sort_by_key(|h| std::cmp::Reverse(h.last_seen_at));
         if hosts.is_empty() {
-            let none = "None has registered. Set one up under This Mac, or use a webhook.";
+            let none = "No runtime connected";
             rows.push(line("Host").child(value("host", none)).into_any_element());
         }
         rows.extend(hosts.into_iter().map(|host| {
@@ -884,6 +796,15 @@ impl Operators {
                         .child(value("takes", limits))
                         .into_any_element(),
                 );
+                let manages = match settings.manage_objectives {
+                    true => "Can start and change them",
+                    false => "Can only propose them",
+                };
+                rows.push(
+                    line("Objectives")
+                        .child(value("objectives", manages))
+                        .into_any_element(),
+                );
             }
             return rows;
         }
@@ -899,6 +820,26 @@ impl Operators {
                         cx.notify();
                     }))
                 }))
+                .into_any_element(),
+        );
+        let to = id.clone();
+        let on = settings.manage_objectives;
+        let manages = match (on, key.capabilities.contains(&Capability::Create)) {
+            (_, false) => "Needs permission to create tasks",
+            (true, _) => "Can start objectives and create follow-up tasks",
+            (false, _) => "Can only propose them",
+        };
+        rows.push(
+            line("Objectives")
+                .child(
+                    checkbox("manage-objectives", on, "Manage objectives").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.configure(&to, |s| s.manage_objectives = !on, cx);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(value("objectives", manages).text_color(color::MUTED))
                 .into_any_element(),
         );
         let to = [id.clone(), id.clone()];
@@ -927,34 +868,19 @@ impl Operators {
                 ))
                 .into_any_element(),
         );
-        let names = settings.projects.iter().map(|p| project_name(state, p));
-        let names = names.collect::<Vec<_>>().join(", ");
-        let choosing = self.choosing_projects;
-        rows.push(
-            line("Projects")
-                .child(value(
-                    "projects",
-                    if names.is_empty() {
-                        "All".into()
-                    } else {
-                        names
-                    },
-                ))
-                .child(self.button(
-                    "choose-projects",
-                    if choosing { "Done" } else { "Choose…" },
-                    move |this, _, _| this.choosing_projects = !choosing,
-                    cx,
-                ))
-                .into_any_element(),
-        );
-        if choosing {
-            let (chosen, to) = (settings.projects.clone(), id.clone());
-            let click = move |this: &mut Self, project: Id, cx: &mut Context<Self>| {
-                this.configure(&to, |s| toggle(&mut s.projects, project), cx);
-            };
-            let list = self.projects(state, |p| chosen.contains(p), click, cx);
-            rows.push(list.pl(px(LABEL)).pb(px(10.)).into_any_element());
+        // Never silently widen a restriction carried by an older workspace.
+        if !settings.projects.is_empty() {
+            let names = settings
+                .projects
+                .iter()
+                .map(|p| project_name(state, p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            rows.push(
+                line("Limited to")
+                    .child(value("scope", names))
+                    .into_any_element(),
+            );
         }
         let repos = join(&settings.repos);
         let hook = settings.webhook.clone();
@@ -1003,47 +929,67 @@ impl Operators {
 
     // ------------------------------------------------------------ runs
 
-    fn queue(&self, state: &State, wide: bool, cx: &Context<Self>) -> Div {
+    /// Put assignments that still need attention above the roster. Completed
+    /// runs stay below it, so today's result never displaces a live request.
+    fn activity(&self, state: &State, cx: &Context<Self>) -> Div {
         let runs = self.runs(state);
-        let count = |live: bool| {
-            let all = state.ops.runs.values();
-            all.filter(|r| r.status.is_live() == live).count()
-        };
-        let help = match (&self.mode, count(true)) {
-            (Mode::Deploy(_), _) | (_, 0) => String::new(),
-            (_, n) if n > LIVE_SHOWN => format!("The first {LIVE_SHOWN} of {n} queued or active"),
-            (_, n) => format!("{n} queued or active"),
-        };
-        let more = self.mode == Mode::Board && count(false) > FINISHED_SHOWN;
+        let (current, previous) = runs.split_at(runs.partition_point(|r| current_run(r)));
+        let board = self.mode == Mode::Board;
+        let live = state.ops.runs.values().filter(|r| current_run(r)).count();
+        let earlier = state.ops.runs.len() - live;
         let all = self.all_runs;
-        let none = match self.mode {
-            Mode::Deploy(_) => "No agent has run this task.",
-            _ => "Nothing has run yet.",
-        };
-        div()
-            .child(self.heading("Runs", help).when(more, |el| {
-                el.child(self.button(
-                    "more-runs",
-                    if all { "Show fewer" } else { "Show earlier" },
-                    move |this, _, _| this.all_runs = !all,
-                    cx,
-                ))
-            }))
-            .when(runs.is_empty(), |el| el.child(quiet_row(none)))
-            .children(runs.into_iter().enumerate().map(|(index, run)| {
-                self.run(state, run, wide, cx)
-                    .when(index == 0, |el| el.layout_probe("run-row"))
-            }))
+        let mut page = div();
+        if !current.is_empty() {
+            let help = if board && live > current.len() {
+                format!("Showing {} of {live}", current.len())
+            } else {
+                String::new()
+            };
+            page = page.child(self.heading("Current runs", help)).children(
+                current.iter().enumerate().map(|(i, r)| {
+                    self.run(state, r, cx)
+                        .when(i == 0, |el| el.layout_probe("run-row"))
+                }),
+            );
+        }
+        if board {
+            page = page.child(self.list(state, cx));
+        } else if runs.is_empty() {
+            page = page.child(quiet_row("No agent has run this task."));
+        }
+        if !previous.is_empty() {
+            let more = board && earlier > FINISHED_SHOWN;
+            page = page
+                .child(self.heading("Recent runs", "").when(more, |el| {
+                    el.child(self.button(
+                        "more-runs",
+                        if all { "Show fewer" } else { "Show earlier" },
+                        move |this, _, _| this.all_runs = !all,
+                        cx,
+                    ))
+                }))
+                .children(previous.iter().enumerate().map(|(i, r)| {
+                    self.run(state, r, cx)
+                        .when(current.is_empty() && i == 0, |el| {
+                            el.layout_probe("run-row")
+                        })
+                }));
+        }
+        page
     }
 
-    fn run(&self, state: &State, run: &Run, wide: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn run(&self, state: &State, run: &Run, cx: &Context<Self>) -> Stateful<Div> {
         let session = self.session.read(cx);
         let waiting = self.facts.waiting.get(&run.id);
         let (mark, words) = run_words(state, run, waiting, session.now());
-        let title = state.tasks.get(&run.task_id).map(|t| t.title.as_str());
-        let title = format!("#{} {}", run.task_number, title.unwrap_or("Deleted task"));
-        let agent = target_name(state, &operator_target(state, &run.operator));
+        let task = state.tasks.get(&run.task_id);
+        let title = task.map_or_else(|| format!("Task #{}", run.task_number), |t| t.title.clone());
         let me = session.me();
+        let agent = match state.identities.get(&run.operator) {
+            Some(key) if key.member_id == me.member_id => key.label.clone(),
+            Some(key) => format!("{} · {}", key.label, member_name(state, &key.member_id)),
+            None => "Unknown agent".to_owned(),
+        };
         let owner = me.is_human() && run.accountable == me.member_id;
         let may_cancel = (owner || is_admin(session, state))
             && match run.status {
@@ -1056,9 +1002,61 @@ impl Operators {
             };
         let retry = owner && !run.status.is_live() && run.status != RunStatus::Succeeded;
         let (cancel_id, retry_id, task_id) = (run.id.clone(), run.id.clone(), run.task_id.clone());
-        let row = setting_row()
+        let kind = run
+            .work_type
+            .as_deref()
+            .map(|t| format!(" · {t}"))
+            .unwrap_or_default();
+        let reason = match run.trigger {
+            ops::Trigger::Assigned => "",
+            ops::Trigger::ReviewRequested => "Review · ",
+            ops::Trigger::ChangesRequested => "Changes requested · ",
+            ops::Trigger::QuestionAsked => "Question · ",
+            ops::Trigger::Answered => "Answer received · ",
+            ops::Trigger::Unblocked => "Unblocked · ",
+        };
+        let description = format!("{reason}{words} · #{}{kind}", run.task_number);
+        let when = time::short(run.updated_at);
+        let who = div()
+            .flex_none()
+            .w(px(174.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(Face::Agent(run.operator.clone()).draw(session, 26.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(one_line("agent", agent.clone()).type_body())
+                    .child(
+                        div()
+                            .type_label()
+                            .text_color(color::MUTED)
+                            .child(when.clone()),
+                    ),
+            );
+        let summary = activity_link("open")
+            .role(gpui::Role::Link)
+            .aria_label(format!("Open task #{} · {title}", run.task_number))
+            .child(run_mark(mark, cx.reduce_motion()))
+            .child(activity_subject(title.clone(), description, tint(mark)))
+            .child(who)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(OperatorEvent::OpenTask(task_id.clone()));
+            }));
+        let row = focus_row()
             .id(SharedString::from(format!("run-{}", run.id)))
             .relative()
+            .w_full()
+            .min_w_0()
+            .h(ACTIVITY_HEIGHT)
+            .flex()
+            .items_center()
+            .gap(px(6.))
             .when_some(
                 self.launches.get(&run.id).filter(|(at, _)| {
                     !cx.reduce_motion()
@@ -1069,34 +1067,28 @@ impl Operators {
             )
             .role(gpui::Role::ListItem)
             .aria_label(match &run.work_type {
-                Some(kind) => format!("{title}, type {kind}, {agent}: {words}"),
-                None => format!("{title}, {agent}: {words}"),
+                Some(kind) => format!(
+                    "#{} {title}, type {kind}, {agent}: {words}, {when}",
+                    run.task_number
+                ),
+                None => format!("#{} {title}, {agent}: {words}, {when}", run.task_number),
             })
-            .child(status("status", mark))
-            .child(
-                tab("open", "", false)
-                    .role(gpui::Role::Link)
-                    .aria_label(title.clone())
-                    .bg(gpui::transparent_black())
-                    .flex_1()
-                    .min_w(px(90.))
-                    .text_color(color::TEXT)
-                    .child(div().min_w_0().truncate().child(title))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(OperatorEvent::OpenTask(task_id.clone()));
-                    })),
-            )
-            .children(run.work_type.clone().map(|kind| {
-                one_line("work-type", kind)
-                    .max_w(px(90.))
-                    .text_color(color::MUTED)
-            }))
-            .child(
-                cell("agent", agent, px(if wide { 150. } else { 100. })).text_color(color::MUTED),
-            )
-            .child(cell("words", words, px(if wide { 330. } else { 230. })).text_color(tint(mark)));
-        let row = if may_cancel {
-            row.child(self.risky(
+            .child(summary.flex_1());
+        if !may_cancel && !retry {
+            return row;
+        }
+        // The task link and the controls have disjoint hit targets. Leave
+        // room for the second click without moving the rest of the row.
+        let actions = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(4.))
+            .pr(px(6.))
+            .flex_none()
+            .w(px(if may_cancel && retry { 176. } else { 108. }));
+        let actions = if may_cancel {
+            actions.child(self.risky(
                 format!("cancel-{}", run.id),
                 "Cancel",
                 "Cancel run",
@@ -1110,11 +1102,11 @@ impl Operators {
                 cx,
             ))
         } else {
-            row
+            actions
         };
-        if retry {
+        let actions = if retry {
             // It may already have done something, so nobody repeats it by accident.
-            row.child(self.risky(
+            actions.child(self.risky(
                 format!("retry-{}", run.id),
                 "Retry",
                 "Run again",
@@ -1125,8 +1117,9 @@ impl Operators {
                 cx,
             ))
         } else {
-            row
-        }
+            actions
+        };
+        row.child(actions)
     }
 
     // ------------------------------------------------------------ deployment
@@ -1235,7 +1228,14 @@ impl Operators {
     /// The title, and the one switch for all agents of the workspace.
     fn title(&self, state: &State, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
+        let customized = state
+            .ops
+            .policies
+            .get(&session.me().member_id)
+            .is_some_and(|p| !p.rules.is_empty() || p.budget != ops::Budget::default())
+            || !state.ops.groups.is_empty();
         let title = match &self.mode {
+            Mode::Settings => "Agent rules".into(),
             Mode::Deploy(id) => match state.tasks.get(id) {
                 Some(task) => format!("Assign task #{}", task.number),
                 None => "Assign to agent".into(),
@@ -1255,8 +1255,9 @@ impl Operators {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .pt(px(26.))
-                    .pb(px(6.))
+                    .px(px(12.))
+                    .pt(px(20.))
+                    .pb(px(10.))
                     .child(
                         div()
                             .id("title")
@@ -1266,7 +1267,25 @@ impl Operators {
                             .flex_1()
                             .child(title),
                     )
-                    .when(matches!(self.mode, Mode::Deploy(_)), |el| {
+                    .when(
+                        self.mode == Mode::Board && customized && session.me().is_human(),
+                        |el| {
+                            el.child(
+                                self.button(
+                                    "rules",
+                                    "Agent rules",
+                                    |this, window, cx| {
+                                        window.focus(&this.focus, cx);
+                                        this.settings(cx);
+                                    },
+                                    cx,
+                                )
+                                .text()
+                                .disabled(self.configuring()),
+                            )
+                        },
+                    )
+                    .when(self.mode != Mode::Board, |el| {
                         el.child(self.button(
                             "all",
                             "All agents",
@@ -1288,6 +1307,7 @@ impl Operators {
                     })
                     .child(
                         IconButton::new("close", Icon::Cross, "Close agent activity")
+                            .disabled(self.configuring())
                             .plain()
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(OperatorEvent::Close))),
                     ),
@@ -1321,24 +1341,31 @@ impl Operators {
 }
 
 impl Render for Operators {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::keys::{Back, Down, End, Home, PageDown, PageUp, Up};
         let state = self.state(cx);
-        let wide = window.viewport_size().width >= WIDE;
+        let step = if self.mode == Mode::Settings {
+            px(44.)
+        } else {
+            ACTIVITY_HEIGHT
+        };
         let root = div()
             .id("operators")
             .track_focus(&self.focus)
             .w_full()
             .on_action(cx.listener(|this, _: &Back, window, cx| {
-                if this.leave(window, cx) {
-                } else if this.mode == Mode::Settings {
-                    cx.propagate();
+                if this.configuring() || this.leave(window, cx) {
+                    return;
+                }
+                if this.mode == Mode::Settings {
+                    this.turn(Mode::Board, cx);
+                    window.focus(&this.focus, cx);
                 } else {
                     cx.emit(OperatorEvent::Close);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Up, _, cx| this.scroll_by(px(44.), cx)))
-            .on_action(cx.listener(|this, _: &Down, _, cx| this.scroll_by(px(-44.), cx)))
+            .on_action(cx.listener(move |this, _: &Up, _, cx| this.scroll_by(step, cx)))
+            .on_action(cx.listener(move |this, _: &Down, _, cx| this.scroll_by(-step, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
                 this.scroll_by(this.scroll.bounds().size.height * 0.9, cx)
             }))
@@ -1351,27 +1378,26 @@ impl Render for Operators {
             .on_action(
                 cx.listener(|this, _: &End, _, cx| this.scroll_by(-this.scroll.max_offset().y, cx)),
             );
-        if self.mode == Mode::Settings {
-            return root
-                .child(self.this_mac(&state, cx))
-                .child(self.routing(&state, cx));
-        }
         let page = div()
             .w_full()
-            .max_w(px(1080.))
-            .mx_auto()
-            .px(px(40.))
+            .min_w_0()
+            .px(crate::look::QUEUE_INSET)
             .child(self.title(&state, cx));
         let page = match &self.mode {
             Mode::Deploy(task) => page
-                .child(self.offers(&state, task, cx))
-                .child(self.queue(&state, wide, cx)),
-            _ => page
-                .child(self.list(&state, wide, cx))
-                .child(self.queue(&state, wide, cx))
-                .child(self.this_mac(&state, cx))
-                .child(self.routing(&state, cx))
-                .child(self.pools(&state, cx)),
+                .child(div().px(px(12.)).child(self.offers(&state, task, cx)))
+                .child(self.activity(&state, cx)),
+            Mode::Board => page
+                .child(self.activity(&state, cx))
+                .child(self.this_mac(&state, cx)),
+            Mode::Settings => page.child(
+                div()
+                    .px(px(12.))
+                    .child(self.routing(&state, cx))
+                    .when(!state.ops.groups.is_empty() || self.group.is_some(), |el| {
+                        el.child(self.pools(&state, cx))
+                    }),
+            ),
         };
         root.size_full()
             .overflow_y_scroll()
@@ -1454,7 +1480,7 @@ fn offers(
                     if !s.projects.is_empty()
                         && project.as_ref().is_none_or(|p| !s.projects.contains(p)) =>
                 {
-                    "Not allowed in this project.".into()
+                    "Outside this agent’s scope.".into()
                 }
                 Some(_) if !key.capabilities.contains(&Capability::Work) => {
                     "Its key may not work on tasks.".into()
@@ -1524,7 +1550,7 @@ fn agent_label(state: &State, id: &str) -> String {
 fn project_name(state: &State, id: &str) -> String {
     match state.projects.get(id) {
         Some(project) => project.name.clone(),
-        None => "Unknown project".into(),
+        None => "Unavailable scope".into(),
     }
 }
 
@@ -1540,7 +1566,7 @@ fn operator_words(board: &Board, id: &str, state: OperatorState) -> (Status, Sha
         }
     };
     match state {
-        OperatorState::Disabled => (Status::Idle, "Not allowed to run".into()),
+        OperatorState::Disabled => (Status::Idle, "Automatic runs off".into()),
         OperatorState::Revoked => (Status::Failed, "Key expired or revoked".into()),
         OperatorState::WorkspacePaused => (Status::Blocked, "All agents paused".into()),
         OperatorState::Paused => (Status::Blocked, "Paused".into()),
@@ -1550,7 +1576,7 @@ fn operator_words(board: &Board, id: &str, state: OperatorState) -> (Status, Sha
         OperatorState::Reserved => (Status::Queued, on(RunStatus::Reserved, "Starting")),
         OperatorState::Idle => (Status::Idle, "Ready".into()),
         OperatorState::OnDemand => (Status::Idle, "Wakes on demand".into()),
-        OperatorState::Offline => (Status::Idle, "No connected computer".into()),
+        OperatorState::Offline => (Status::Idle, "No computer online".into()),
     }
 }
 
@@ -1600,7 +1626,7 @@ fn run_words(
             let words = format!("Stop requested {at}, not confirmed");
             (Status::Blocked, words.into())
         }
-        RunStatus::Succeeded => (Status::Done, noted("Runner reported success".into())),
+        RunStatus::Succeeded => (Status::Done, noted("Run succeeded".into())),
         RunStatus::Failed => {
             let words = match (run.outcome, run.exit_code) {
                 (Some(Outcome::TimedOut), _) => "Ran out of time".into(),
@@ -1752,8 +1778,87 @@ fn value(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Di
     one_line(id, text).flex_1()
 }
 
-fn cell(id: &'static str, text: impl Into<SharedString>, width: Pixels) -> Stateful<Div> {
-    one_line(id, text).w(width).flex_none()
+fn current_run(run: &Run) -> bool {
+    run.status.is_live() || run.status == RunStatus::Held
+}
+
+fn activity_link(id: &'static str) -> Stateful<Div> {
+    focus_row()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .h(ACTIVITY_HEIGHT)
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .px(px(11.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(|s| s.bg(color::FRAME))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.border_color(color::ACTION))
+        .cursor_pointer()
+}
+
+fn activity_subject(title: String, context: String, tint: Rgba) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            one_line("title", title)
+                .type_prose()
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(one_line("context", context).type_label().text_color(tint))
+}
+
+fn activity_state(mark: Status, words: SharedString, open: bool) -> Div {
+    let arrow = if open {
+        Icon::ChevronUp
+    } else {
+        Icon::ChevronDown
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(14.))
+        .max_w(gpui::relative(0.5))
+        .min_w_0()
+        .child(one_line("state", words).type_body().text_color(tint(mark)))
+        .child(icon(arrow, color::MUTED).size(px(15.)).flex_none())
+}
+
+fn expansion(rows: Vec<AnyElement>) -> Div {
+    div().px(px(12.)).pb(px(12.)).children(rows)
+}
+
+fn run_mark(mark: Status, still: bool) -> Div {
+    let tint = mark.color();
+    let tile = div()
+        .flex_none()
+        .size(px(34.))
+        .rounded(px(9.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::Hsla::from(tint).opacity(0.09));
+    let glyph = match mark {
+        Status::Working if !still => return tile.child(crate::lists::task_mark(mark)),
+        Status::Working => Icon::Activity,
+        Status::Queued => Icon::Clock,
+        Status::Blocked => Icon::Pause,
+        Status::Failed => Icon::AlertTriangle,
+        Status::Done => Icon::Check,
+        Status::Review => Icon::Eye,
+        Status::Idle => Icon::Stop,
+    };
+    tile.child(icon(glyph, tint).size(px(17.)))
 }
 
 /// Text stays neutral unless somebody has to act.

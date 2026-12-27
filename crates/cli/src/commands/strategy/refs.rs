@@ -12,7 +12,7 @@ use war_core::strategy::*;
 use war_core::{Id, Task, TaskFilter, limits};
 use war_protocol::{Query, QueryResult};
 
-pub(super) struct Refs<'a> {
+pub(crate) struct Refs<'a> {
     pub s: &'a Session,
     pub board: Board,
 }

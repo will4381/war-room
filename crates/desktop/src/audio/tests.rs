@@ -216,18 +216,13 @@ struct Rows(AudioSettings);
 impl Render for Rows {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
-        controls(
-            &self.0,
-            false,
-            Button::new("customize", "Customize"),
-            move |settings, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.0 = settings.clone();
-                    cx.notify();
-                })
-                .ok();
-            },
-        )
+        controls(&self.0, move |settings, _, cx| {
+            this.update(cx, |this, cx| {
+                this.0 = settings.clone();
+                cx.notify();
+            })
+            .ok();
+        })
     }
 }
 

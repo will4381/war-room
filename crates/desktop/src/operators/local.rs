@@ -712,8 +712,11 @@ impl Operators {
         let running = local.runtimes.iter().any(on);
         let idle = local.busy.is_none();
         let available = local.machine.is_some() && session.me().is_human();
+        if !available && shown.is_empty() && others.is_empty() && local.error.is_none() {
+            return div();
+        }
         let heading = self
-            .heading("This Mac", local.busy.unwrap_or_default())
+            .heading("Background agents", local.busy.unwrap_or_default())
             .when(!local.runtimes.is_empty(), |el| {
                 el.child(
                     self.risky(
@@ -732,7 +735,7 @@ impl Operators {
                     None => self
                         .button(
                             "find",
-                            "Set up an agent",
+                            "Set up on this Mac",
                             |this, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.find_keys(cx);
@@ -752,15 +755,6 @@ impl Operators {
                 self.runtime(state, runtime, cx)
                     .when(index == 0, |el| el.layout_probe("runtime-row"))
             }))
-            .when(
-                shown.is_empty() && local.setup.is_none() && local.keys.is_none(),
-                |el| {
-                    el.child(quiet_row(match available {
-                        true => "No agent runs here on its own.",
-                        false => "Not available here.",
-                    }))
-                },
-            )
             .when(!others.is_empty(), |el| {
                 let words = match others.len() {
                     1 => "1 more in another workspace".to_owned(),
@@ -786,34 +780,22 @@ impl Operators {
         let face = settings.map_or(Face::Nobody, |s| Face::Agent(s.identity_id.clone()));
         let folder = settings.and_then(|s| s.cwd.file_name());
         let folder = folder.map(|f| f.to_string_lossy().into_owned());
+        let summary = self
+            .opener(row_id.clone(), &format!("{name} on this Mac"), cx)
+            .child(face.draw(session, 34.))
+            .child(activity_subject(
+                name.clone(),
+                folder.unwrap_or_else(|| "This Mac".into()),
+                color::MUTED,
+            ))
+            .child(activity_state(mark, words.clone().into(), open));
         div()
-            .id(row_id.clone())
+            .id(row_id)
             .role(gpui::Role::ListItem)
             .aria_label(format!("{name} on this Mac: {words}"))
-            .child(
-                setting_row()
-                    .child(face.draw(session, MEDIUM).mr(px(4.)))
-                    .child(
-                        one_line("name", name.clone())
-                            .flex_1()
-                            .min_w(px(68.))
-                            .font_weight(FontWeight::MEDIUM),
-                    )
-                    .children(folder.map(|f| cell("folder", f, px(130.)).text_color(color::MUTED)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w(px(190.))
-                            .max_w(gpui::relative(0.5))
-                            .child(status("state", mark))
-                            .child(one_line("words", words).text_color(tint(mark))),
-                    )
-                    .child(self.opener(row_id, &format!("{name} on this Mac"), cx)),
-            )
+            .child(summary)
             .when(open, |el| {
-                el.children(self.runtime_details(runtime, now, cx))
+                el.child(expansion(self.runtime_details(runtime, now, cx)))
             })
     }
 

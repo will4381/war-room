@@ -5,20 +5,20 @@ one workspace at a time.
 
 ```sh
 cargo run -p war-desktop                                       # your real profile and Keychain
-cargo run -p war-desktop --features demo -- --demo             # a made-up workspace in memory
+cargo run -p war-desktop --features preview                    # objective tree, in memory
 cargo run -p war-desktop --features demo -- --demo tasks       # the same, opened somewhere else
 ```
 
-The demo uses no network, Keychain or configuration, and releases do not contain it. Its scenes are `inbox`, `projects`,
+The demo uses no network, Keychain or configuration, and releases do not contain it. Its scenes are `objectives`, `inbox`,
 `tasks`, `activity`, `reading`, `review`, `new-task`, `palette`, `settings`, `offline`, `empty`, `onboarding`, `splash`,
-`many-tasks`, `long-reading`, `map`, `operators`, `briefing` and `engineering`. In a demo build, the commands under ⌘K also play the next event, go offline and
+`many-tasks`, `long-reading`, `operators`, `briefing` and `engineering`. In a demo build, the commands under ⌘K also play the next event, go offline and
 reconnect.
 
 ## First launch
 
-Create and Join sit directly below the setup heading. Choose **Join** to copy your public
-identity or enter a workspace ID. If the login keychain is unavailable, restore access in
-macOS and press **Retry**. The invitation field keeps what you entered.
+Open your invite link, or choose **Join** and paste it. Check the workspace and inviter,
+enter your name and join. A link turns into a preview of the workspace as soon as it’s valid.
+Choose **Use another link** if you picked the wrong one.
 
 Launch the installed app from Applications or run `war` from a normal login shell.
 An isolated test home can hide both the saved workspace list and the default keychain.
@@ -26,16 +26,17 @@ Use the demo feature for isolated UI tests.
 
 ## The top line
 
-The top bar shows **Inbox** with its count, **Projects**, **Tasks**, **Activity** and **Map** on the left.
-Only the current view is highlighted. Connected people, **Search** and the workspace name
-sit on the right, in that order. Open **Settings** from the workspace menu or with ⌘,.
+The app opens on **Objectives**. **Tasks** lists the work. **Needs you** shows outstanding
+requests and their count. Choose **All messages** to search the inbox or **Updates** for team
+reports and recent activity.
+Search and the workspace switcher sit on the right. Open **Settings** from the workspace menu or with ⌘,.
 Drag an empty part of the bar to move the window.
 
 | Window | What gives way |
 | --- | --- |
 | from 1100 pt | Nothing. Up to five people |
-| 880 to 1099 pt | Up to three people, tighter tabs, and the search field shrinks first |
-| 820 to 879 pt | No people |
+| 945 to 1099 pt | Up to three people, tighter tabs, and the search field shrinks first |
+| 820 to 944 pt | No people |
 | 760 to 819 pt, the smallest | The workspace button says **Workspace** instead of its name, and Search has no ⌘K |
 
 - The first tab starts at 100 pt, clear of the window's own buttons, and at 16 pt in full screen.
@@ -44,22 +45,29 @@ Drag an empty part of the bar to move the window.
 - The portrait of somebody who works on a task opens that task.
 
 **The workspace button** is always there, also for a single workspace. It lists the workspaces of this Mac, including
-those that the CLI added since, and **Create or join another workspace**, **Invite someone** and **Settings**.
+those that the CLI added since, and **Create or join another workspace** and **Settings**. Admins can also **Copy invite link**.
 **Forget this workspace…** asks before dropping the local entry and its drafts. Your key and membership remain.
 
 ## Lists and documents
 
-Inbox puts questions that are still blocking work first. Each group prioritizes unseen items, then recent ones.
-A directed question or review request alerts the recipient. Comments stay in the task history.
+**Needs you** and **All messages** use the full window. Questions blocking work come first.
+Each row shows the request, who sent it, when it arrived and the next action.
+Select a message to open the task beside the list. Press Escape to return to the full inbox.
+Comments stay in the task history.
 
 The list sits to the left of the selected document. Drag anywhere along the split, including the gaps at
 the ends of the line. Double-click to restore the usual width.
 
-The task header groups **Read**, **Copy** and **…**. Read opens the document in the full window,
-with **Back** directly under **Inbox**. Copy puts the Markdown on your clipboard. For tasks without a
-brief or revision, only **…** appears. It shows status, assignee, project, priority and any available
-claim actions. If the task belongs to an objective, **… → View objective** opens it on the map.
-A project's **…** opens its task list or lets you add a task to an active project.
+In **Tasks**, an empty square means open, moving bars mean in progress and an eye means in review.
+The second line tells you what to do, what the task is waiting on or which objective it belongs to.
+
+Open a task to see its status and linked objective. A request for you appears just under
+the title. Answer questions and review work there. If a task is waiting, open its prerequisite.
+Expand **History** for the full conversation, reviews and older revisions.
+
+**Read** opens the document across the window. **Copy** copies Markdown. Open **…** to
+change the objective or prerequisites, attach files, manage claims or **Show in tree**.
+Choose **Add to objective…** on an existing task to keep its history and place it on the tree.
 
 Select a pull request under the task description to see the reported commit, checks, reviews,
 dependencies and who checked them. Select the repository link there to open GitHub. These are
@@ -67,26 +75,22 @@ reports from the team and can go out of date.
 
 | View | Above the list |
 | --- | --- |
-| Inbox | A filter for text |
-| Projects | A search field, **+** to create a project, and **Show archived** when available |
+| All messages | A filter for text |
 | Tasks | A search field and **+** to create a task. Use **F** or **⌘K** for filters. Only active filters occupy a row. |
 | Activity | Nothing. ⌘F and / open the search for everything |
 
 - Escape clears a search in the text field. Outside it, Escape clears the active filters.
   Clearing a search scrolls the selected row into view, even in a list of 10,000 tasks.
 - What others do never moves the selection, and never replaces a text that is being read or written.
-- Activity without any task or project is one centered column of at most 850 pt. Its rows lead nowhere, so they do not
-  react to the pointer.
-- An empty view says what belongs there, and has the button that creates it.
-- **+** on Tasks, Projects or Map opens a document with the title field focused.
-  Escape closes the page and keeps the draft in memory for that workspace.
+- Activity without a task opens in one column.
+- **+** beside task search opens a new task. Choose **Objective** to place it in the tree,
+  then **Waits for** to connect prerequisites. Press Escape to keep a draft for this session.
 
 ### Reading and claims
 
-The timeline shows revisions, questions, answers, reviews and comments. Dates sit between two lines.
-A dashed orange outline marks a question while it blocks the work. The document uses the entire pane
-below its header, with no editor or action bar. Use the [CLI](cli.md) or an agent to submit work,
-review a revision, send a message, edit, assign or close a task.
+An orange outline marks a question that blocks the work. Use **Answer**, **Approve**,
+**Request changes** or **Mark complete** when available. To submit a new revision or ask
+a new question, use an agent or the [CLI](cli.md).
 
 **C** claims available work. On a task in review, an eligible review takes precedence.
 Desktop claims last eight hours. Use **…** to see which claim is available, renew your own claim
@@ -107,7 +111,7 @@ destination. For local T3 threads, War Room shows the workstream name and leaves
 address. Code samples and **Copy as Markdown** keep the original text.
 
 Use **… → Copy task link** or click the time on a comment, question, review or revision.
-In a project, use **⌘K → Copy project link**. Paste the link into ⌘K or open it from another
+Paste the link into ⌘K or open it from another
 app on a Mac with War Room installed. A link can only open a workspace you already use with
 this identity. Switching to a different saved workspace takes a confirmation.
 
@@ -126,13 +130,13 @@ only on request. **Save…** checks file integrity and needs an unused path. Not
 | Copy setup instructions, add an agent or revoke access | Settings, **Agents** |
 | Rename yourself, copy your identity, save a recovery file | Settings, **Account** |
 | Rename the workspace, see its server and connection | Settings, **Workspace** |
-| Check for updates, adjust sounds or change the menu bar item | Settings, **Preferences** |
-| Configure local agents and routing | Settings, **Agents → Automation → Configure** |
+| Check for updates, mute sounds or change the menu bar item | Settings, **Preferences** |
+| See runs, pause agents or set up a local runner | Settings, **Agents → Activity** |
 
 Settings is one scrolling page. Use ⌘K to jump to a section by name. Tab and Shift-Tab
 bring the focused control into view. The arrow keys, Page Up, Page Down, Home and End
 scroll the page. Each member, agent and pending invitation has one row. **…** reveals
-its actions in place, including the permissions and expiry for an agent.
+member and agent actions. Choose **Revoke** to cancel a pending invitation.
 Escape closes the open controls or form, then returns to the workspace.
 Hover over an identity, workspace ID or connection summary to see all the details.
 Copying an identity or workspace ID always puts the full value on the clipboard.
@@ -148,10 +152,13 @@ private chat within ten minutes. A second key cannot redeem it. To reconnect a p
 agent, use **… → Copy prompt** on its row.
 
 Agent access and automatic execution are separate. In **⌘K → Agent activity**, expand your
-agent to enable **Automatic runs**, choose categories and projects, and set limits.
-For local setup and routing, go to **Settings → Agents** and choose **Configure** beside
-**Automation**. Under **This Mac**, choose **Set up an agent** to configure the runner,
-folder and permissions, then confirm **Turn on**.
+agent to enable **Automatic runs**, choose categories and set limits. **Manage objectives**
+separately lets the agent start and manage goals it is responsible for. Votes and follow-up
+approvals still belong to people.
+To run agents in the background, open **Settings → Agents → Activity**. Choose
+**Set up on this Mac**, select a trusted folder and runner, then confirm **Turn on**.
+By default, assign work directly to an agent. If you already have custom routing rules
+or budgets, **Agent rules** keeps them available. The [CLI](v2-ops.md) supports the full policy editor.
 The optional model name is local unless you select **Show in workspace**. Editing the name
 or switching runners clears that choice. Previously shared names may remain in history.
 The [runtime](v2-runtime.md) uses the CLI bundled beside the app and can run after the window closes.
@@ -160,47 +167,55 @@ For a foreground session, **… → Auto-wake** copies a [scoped command](cli.md
 The desktop grants all four agent capabilities until you revoke access. To restrict capabilities or set
 an expiry, use [`war agent add` or `war agent invite`](cli.md#give-an-agent-access).
 
-An invitation is made for one identity and works once. If it names a server that this Mac does not normally use, nothing
-is sent there before you confirm that you trust it. A pending invitation whose signing key was replaced is marked and
-cannot be copied.
+In **Settings → Members**, choose **Copy invite link** and share it privately. One person
+can use it within 24 hours to join as a member. Revoke unused links in the same place.
+For an invitation tied to a specific identity, use the [CLI](getting-started.md#create-and-invite).
+War Room asks before connecting to an unfamiliar server.
 
-## Finding your next step
+## Following an objective
 
-- **Inbox** shows your assignments, questions and reviews. **Catch up** sits beside the filter
-  when there are new changes or requests outside the ordinary inbox. Press ⇧⌘B any time to open it.
-  **Waiting for you** comes first. Select a row to jump to the question, decision or work.
-  Changes since your last visit are grouped by subject. **Team reports** opens documents your
-  teammates and agents published. Each section expands separately.
-- **Map** shows what can start and what has to finish first. Drag or scroll to move around,
-  or use the arrow keys. Select an objective to see its tasks, blockers and evidence. Each success
-  criterion needs evidence before someone can complete the objective. Switch to the list for a
-  longer plan. A portrait shows who else is looking at the objective or working on a linked task.
-  Leaving the map or putting the window in the background clears the viewing signal.
-- Choose **+** on the map or **Create objective** on a finding to write an objective.
-  Press Return after the title, describe the outcome, then Tab to the success criteria.
-  Enter one result per line. ⌘Return creates the objective. Escape keeps the text as
-  a draft in this session.
-- **Findings** and **Decisions** are tabs on the map. Inspect the sources, turn a finding into a task
-  or vote on the next step. Private votes and findings stay hidden until everyone responds.
-  In an investigation, use **Assign agent…** then **Queue task** beside a participant.
-  The task number opens the assignment. The findings stay in the investigation.
-- **⌘K → Agent activity** shows which agents are available, their assignments and their recent runs.
-  **Assign to agent…** on an open task previews eligible agents. Confirm to assign the work.
+1. Choose **Create objective** or **+** beside the objective name. Name the outcome.
+   Under **Done when**, enter one result per line. Press ⌘Return to create it.
+2. Read from **Now** on the left to the goal on the right. Hover over a box to highlight
+   its connections. The selected step keeps a brighter outline. Drag to pan, or use
+   the arrow keys and Return to open the selected step. Choose **Create task** for
+   the first step, or **Add existing** to use a task already in the workspace.
+3. Select a task to see what it needs. **Add next task** creates a step that waits for it.
+   **Add task** starts a separate branch. To change a connection, select the task,
+   then **… → Edit prerequisites**. Choose **Remove** beside a prerequisite to unlink it.
+4. Open a branch to see its steps. Use the back arrow to go up. Drag or scroll to move,
+   or use the arrow keys and Return. **Details** shows the outcome and its evidence.
+5. Confirm each result with evidence. When all requirements are met, complete the objective.
+
+Select the objective name to switch goals. **…** lists all objectives, findings and
+decisions. The people looking at an objective appear beside its name. Opening a
+task from the tree gives you a back arrow above the task list.
+
+## Keeping up with the team
+
+- **Needs you** (3 or ⇧⌘B) puts blocking questions first. Select a request to see the work
+  before you answer, review or decide. Use **Updates** for recent changes and team reports.
+- Inspect a finding and turn it into work, or choose an option on a decision. Private
+  votes and findings stay hidden until everyone responds. Under an investigation,
+  **Assign agent…** lets you preview and queue one participant’s task.
+- **⌘K → Agent activity** opens a full-width list. Current runs come first, followed by the
+  agents in your workspace and recent runs. Select a run to open its task or an agent to see
+  its settings. Moving bars mean a computer has confirmed it started work. A successful run
+  still needs any review or approval required by the task.
+  **Assign agent** on an open task previews eligible agents. Confirm to assign the work.
   **Pause** stops new starts and asks connected computers to stop active processes.
   Verify what actually stopped before retrying.
-- In **Settings → Preferences**, turn **Play sounds** on or off. Choose **Customize**
-  to adjust interface and notification volume, pick events or play sounds in the background.
-  Replayed history stays silent. Background sound is off by default.
+- **Settings → Preferences → Play sounds** turns sound on or off. Replayed history stays silent.
 
 ## Keys
 
 | Key | |
 | --- | --- |
-| 1 2 3 4 5, also with ⌘ | Inbox, Projects, Tasks, Activity, Map |
-| ⇧⌘B | Catch up |
+| 1 2 3 4, also with ⌘ | Objectives, Tasks, Needs you, Activity |
+| ⇧⌘B | Needs you |
 | ↑ ↓, J K, ⌃N ⌃P, Page Up, Page Down | Move in the list, or scroll the document |
 | Home End, ⌘↑ ⌘↓ | First, last |
-| Return, → | Into the document. On a project: its tasks |
+| Return, → | Open the selection |
 | Esc, ← | One step back |
 | Space, ⌘↩ | Read |
 | [ ] | The revision before, the one after |
@@ -208,14 +223,14 @@ cannot be copied.
 | ⌘F, / | Filter this list. In Activity: search |
 | F | Add a filter for tasks |
 | N, ⌘N | New task |
-| ⇧N, ⇧⌘N | New project |
+| ⇧N, ⇧⌘N | New objective |
 | ⌘K, ⇧⌘P | Search and commands |
 | ⇧⌘O | Workspaces |
 | ⇧⌘C | Copy the text as Markdown |
 | ⌘, | Settings |
 | ⌘R | Reconnect |
 | ⌥⌘← ⌥⌘→ | Width of the list |
-| ⌘↩ in a creation form | Create the task, project or objective |
+| ⌘↩ in a creation form | Create the task or objective |
 | C, ⇧C | Claim work or a review, release your claim |
 | Tab, ⇧Tab | Next control, previous control |
 
@@ -229,7 +244,7 @@ The [README](../README.md#desktop-keys) lists the letters for work on a task. Th
 | `session.rs` | The connection to one workspace, drafts, and what every view shares. Outlives the window |
 | `app.rs`, `onboarding.rs`, `mac.rs` | The window, the splash, the first run, the menu bar item |
 | `room.rs` | The open workspace: top line, list, document, and the keys between them |
-| `lists.rs`, `detail.rs`, `reader.rs` | Rows, one task or project, Markdown |
+| `lists.rs`, `detail.rs`, `reader.rs` | Rows, the next step on a task, Markdown |
 | `verbs.rs`, `compose.rs`, `input.rs` | Claim availability, creation forms and text fields |
 | `palette.rs`, `settings.rs` | Search and choices, settings |
 | `keys.rs` | Actions, their keys, and the menus |

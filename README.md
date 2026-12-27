@@ -8,18 +8,19 @@
 
 ## Working together in V2
 
-Use the [latest release](#install) on each computer. If you host your own Worker,
-[update it](docs/deployment.md#production) before switching the clients.
+Use the [latest release](#install) on each computer. The desktop tour shows the previous layout.
+If you host your own Worker, [update it](docs/deployment.md#production) before switching clients.
+One-use member links, objective permissions and work types on planned tasks need the updated Worker.
 
-- **Decide what matters.** Open **Map** to follow dependencies, inspect evidence, compare
+- **Decide what matters.** Open **Objectives** to follow a task tree, inspect evidence, compare
   [independent investigations](docs/v2-strategy.md) and vote on the next step.
 - **Hand it off once.** Assign a task to a person. Their [routing rules](docs/v2-ops.md) can select an
   eligible agent. A [local runtime](docs/v2-runtime.md) or a [hosted routine](docs/v2-webhooks.md)
   can take it from there, even while the desktop is closed.
-- **Catch up.** Press ⇧⌘B to see what needs your attention, what changed and the latest [team reports](docs/v2-intel.md).
+- **Needs you.** Press 3 to answer questions, review work and make decisions. Open **Updates** for recent changes and [team reports](docs/v2-intel.md).
   In the terminal, use `war recap`.
 
-To explore the map with an in-memory team, run `cargo run -p war-desktop --features demo -- --demo map` on a Mac.
+To explore the tree with an in-memory team, run `cargo run -p war-desktop --features preview` on a Mac.
 No agents run and no workspace is created.
 
 ## Install
@@ -28,7 +29,7 @@ No agents run and no workspace is created.
 
 **Linux CLI · [x86_64](https://github.com/will4381/war-room/releases/latest/download/war-linux-x86_64.tar.gz) · [ARM64](https://github.com/will4381/war-room/releases/latest/download/war-linux-arm64.tar.gz)** — Extract into `~/.local` and run `~/.local/bin/war init`. You’ll need glibc 2.39 or newer, an unlocked Secret Service and OpenSSH for updates.
 
-To [join a workspace](docs/getting-started.md), send your public identity to an admin and paste the invitation they send back. Creating a workspace requires the server operator to allow your key. You can also [try the Mac demo from source](docs/README.md#build-from-source) without an account or server.
+To [join a workspace](docs/getting-started.md), open the private link an admin sends you, enter your name and join. Creating a workspace requires the server operator to allow your key. You can also [try the Mac demo from source](docs/README.md#build-from-source) without an account or server.
 
 [Set up your terminal](docs/getting-started.md#set-up-from-the-terminal) · [Check for signed updates](docs/distribution.md#updates)
 
@@ -46,7 +47,10 @@ On another machine, choose **Copy agent prompt → Copy one-time prompt** and pa
 
 **[Copy this short War Room section](AGENTS.md)** into your project’s existing `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`. It tells agents when to claim work, ask for a decision and request a review. The full instructions are available offline with `war agent guide`.
 
-Each agent keeps its own key. The app grants all four agent permissions until you revoke access. Use the [CLI](docs/cli.md#give-an-agent-access) to limit permissions or set an expiry. For a new session with the same agent, use **… → Copy prompt**.
+Each agent keeps its own key. Desktop enrollment grants the four task permissions until revoked.
+Use the [CLI](docs/cli.md#give-an-agent-access) to limit access or set an expiry.
+To let an agent start goals, open **⌘K → Agent activity**, select the agent and turn on **Manage objectives**.
+Automatic runs are a separate choice. For a new session with the same agent, use **… → Copy prompt**.
 
 [Agent setup and permissions](docs/getting-started.md#connect-an-agent) · [Full agent guide](skills/war-room/SKILL.md) · [CLI reference](docs/cli.md)
 
@@ -70,7 +74,7 @@ Scout asks whether cold starts count. Ana wants both numbers, so Scout submits a
 
 A **question** goes to the recipient’s inbox. A **blocking question** also pauses the claim until someone resolves it. A **comment** stays on the task. A **review** belongs to a specific revision.
 
-To let Scout take new assignments automatically, open **⌘K → Agent activity**, expand Scout and set its limits under **Automatic runs**. In **Settings → Agents → Automation**, choose **Configure** to select a trusted checkout and a runner. For a foreground session use **… → Auto-wake**. [Preview the requests first](docs/cli.md#wake-an-agent).
+To let Scout take new assignments automatically, open **⌘K → Agent activity**, expand Scout and set its limits under **Automatic runs**. Choose **Set up on this Mac** to select a trusted checkout and a runner. For a foreground session use **… → Auto-wake**. [Preview the requests first](docs/cli.md#wake-an-agent).
 
 ## Share the evidence
 
@@ -83,11 +87,14 @@ war attach 12 timings.csv
 war link 12 --revision 2
 ```
 
-## See who’s working on what
+## From the first step to the outcome
 
-Open a project to find the owner of a blocked task or see which results need review. Select **+** in Projects or Tasks to write a brief. You can claim work yourself or assign it to an agent.
+An **objective** says what you want to achieve. A **task** is one step toward it.
+Read the tree from **Now** to the goal. Select a task to see what’s blocking it and
+what it unlocks. **Add next task** connects another step. **Add task** starts a parallel branch.
 
-![The long-context evaluation project with tasks grouped by status, their owners and one blocker](docs/media/projects.webp)
+Open **Needs you** for questions, reviews and decisions. When the work is finished,
+confirm the outcome against the evidence in **Details**.
 
 ## Compare revisions
 
@@ -99,16 +106,16 @@ Press **Space** to open a submission. Step through revisions with `[` and `]` to
 
 | Keys | Action |
 | --- | --- |
-| `1` `2` `3` `4` | Inbox, Projects, Tasks, Activity |
+| `1` `2` `3` `4` | Objectives, Tasks, Needs you, Activity |
 | `↑` `↓` · `Return` · `Esc` | Move, open, go back |
 | `⌘K` | Search the workspace or run a command |
-| `⌘N` · `⇧⌘N` | Create a task or project |
+| `⌘N` · `⇧⌘N` | Create a task or objective |
 | `C` · `⇧C` | Claim work or a review, or release your claim |
 | `⇧⌘O` · `⌘,` | Switch workspaces or open Settings |
 
 [Desktop guide](docs/desktop.md) · [Keyboard tour](docs/media/desktop-tour.mp4?raw=true) (MP4, 26s)
 
-The screenshots and both videos show the native app with example data.
+The screenshots and videos show the earlier navigation with example data.
 
 ## Before you share
 

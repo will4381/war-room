@@ -100,7 +100,7 @@ fn route_words(state: &State, route: &Route) -> String {
         names.join(between)
     };
     match route {
-        Route::Manual => "Only when an agent is named".into(),
+        Route::Manual => "Direct assignments".into(),
         Route::HumanOnly => "Never, even if an agent is named".into(),
         Route::Fixed { operator } => format!("Always {}", agent_label(state, operator)),
         Route::Fallback { operators } => names(operators, ", then "),
@@ -258,15 +258,9 @@ impl Operators {
             });
         let rules = policy.map(|p| p.rules.as_slice()).unwrap_or_default();
         let find = |at: &Scope| rules.iter().find(|r| scope(r) == *at);
-        // The three defaults always have a row. The rest only exists if somebody made it.
-        let mut scopes: Vec<Scope> = CATEGORIES.map(|(c, _)| (None, None, Some(c))).into();
-        if find(&(None, None, None)).is_some() {
-            scopes.push((None, None, None));
-        }
-        let made = rules.iter().map(scope);
-        let mut made: Vec<Scope> = made.filter(|s| s.0.is_some() || s.1.is_some()).collect();
-        made.sort_by_cached_key(|scope| scope_words(state, scope).to_lowercase());
-        scopes.extend(made);
+        // A missing rule already means manual assignment. Only show exceptions.
+        let mut scopes: Vec<Scope> = rules.iter().map(scope).collect();
+        scopes.sort_by_cached_key(|scope| scope_words(state, scope).to_lowercase());
 
         let hours = (budget.daily_ms / (60 * MINUTE), &DAILY_HOURS[..]);
         let (a, b, c) = (budget.clone(), budget.clone(), budget.clone());
@@ -435,9 +429,7 @@ impl Operators {
             .filter(|(k, _)| !direct || matches!(k, Kind::Manual | Kind::HumanOnly));
         let scope = edit.scope(cx);
         let missing = match () {
-            _ if edit.fresh && scope.0.is_none() && scope.1.is_none() => {
-                Some("Choose a project or name a type.")
-            }
+            _ if edit.fresh && scope.0.is_none() && scope.1.is_none() => Some("Enter a work type."),
             _ if named && edit.operators.is_empty() => Some("Choose an agent."),
             _ => None,
         };
@@ -495,23 +487,9 @@ impl Operators {
                         line("Work type").child(field().flex_1().child(input.clone()))
                     }),
                 )
-                .when(
-                    state.projects.values().any(|p| p.archived_at.is_none()),
-                    |el| {
-                        el.child(options(
-                            "Project",
-                            self.projects(
-                                state,
-                                |id| edit.project.as_ref() == Some(id),
-                                change(|rule, id| {
-                                    let chosen = rule.project.as_ref() == Some(id);
-                                    rule.project = (!chosen).then(|| id.clone());
-                                }),
-                                cx,
-                            ),
-                        ))
-                    },
-                )
+                .when_some(edit.project.as_ref(), |el, id| {
+                    el.child(line("Limited to").child(value("scope", project_name(state, id))))
+                })
             })
             .when(named, |el| {
                 el.child(match agents.is_empty() {

@@ -68,7 +68,7 @@ pub enum Cmd {
     /// Create, choose, export or restore workspaces
     #[command(subcommand)]
     Workspace(WorkspaceCmd),
-    /// Authorize another person to join
+    /// Invite a person with a private link that works once
     Invite(InviteArgs),
     /// Accept an invitation
     Join(Join),
@@ -101,7 +101,8 @@ pub enum Cmd {
     },
     /// Summarize the workspace
     Status,
-    /// List and manage projects
+    /// Legacy project operations
+    #[command(hide = true)]
     Projects {
         #[command(subcommand)]
         action: Option<ProjectCmd>,
@@ -113,11 +114,11 @@ pub enum Cmd {
         /// Task number, ID or War Room link
         task: String,
     },
-    /// Copyable link to a task, revision, timeline entry or project
+    /// Copyable link to a task, revision or timeline entry
     Link {
-        /// Task number or ID, or the project name or ID with --project
+        /// Task number or ID
         target: String,
-        #[arg(long, conflicts_with_all = ["revision", "entry"])]
+        #[arg(long, hide = true, conflicts_with_all = ["revision", "entry"])]
         project: bool,
         /// Revision number on this task
         #[arg(long, conflicts_with = "entry")]
@@ -136,7 +137,7 @@ pub enum Cmd {
     },
     /// Create a task
     Create(Create),
-    /// Change the title, description, priority or project of a task
+    /// Change the title, description or priority of a task
     Edit(Edit),
     /// Assign a task
     Assign(Assign),
@@ -226,7 +227,7 @@ pub enum Cmd {
         #[arg(long)]
         task: Option<String>,
         /// Only this project (ID or name)
-        #[arg(long, short)]
+        #[arg(long, short, hide = true)]
         project: Option<String>,
         /// Only entries before this sequence number
         #[arg(long, value_name = "SEQ")]
@@ -402,12 +403,11 @@ pub struct Me {
 pub struct InviteArgs {
     #[command(subcommand)]
     pub action: Option<InviteCmd>,
-    /// Public identity that the other person sent you, from `war identity`
-    #[arg(required = true)]
+    /// Invite only this public identity, from `war identity`, instead of making a link
     pub public_identity: Option<String>,
     #[arg(long, value_enum, default_value_t = RoleArg::Member)]
     pub role: RoleArg,
-    /// Time until the invitation expires, at most 30d
+    /// Time until the invitation expires, at most 24h for a link and 30d for an identity
     #[arg(long, default_value = "24h", value_parser = duration, value_name = "DURATION")]
     pub expires: Duration,
 }
@@ -422,7 +422,7 @@ pub enum InviteCmd {
 
 #[derive(Args)]
 pub struct Join {
-    /// The invitation, or - to read stdin
+    /// The invitation link or code, or - to read stdin
     #[arg(required_unless_present = "file", conflicts_with = "file")]
     pub invitation: Option<String>,
     /// Read the invitation from a file
@@ -676,8 +676,16 @@ pub enum ProjectCmd {
 
 #[derive(Args)]
 pub struct Tasks {
+    /// Only tasks in this objective (e.g. O3)
+    #[arg(
+        long,
+        short = 'o',
+        value_name = "OBJECTIVE",
+        conflicts_with = "project"
+    )]
+    pub objective: Option<String>,
     /// Only this project (ID or name)
-    #[arg(long, short)]
+    #[arg(long, short, hide = true)]
     pub project: Option<String>,
     /// Only these states; repeat or separate with commas
     #[arg(long, short, value_enum, value_delimiter = ',')]
@@ -719,8 +727,19 @@ pub enum PriorityArg {
 #[derive(Args)]
 pub struct Create {
     pub title: String,
-    /// Project ID or name
-    #[arg(long, short)]
+    /// Put this task on an objective's tree (O2 or its ID)
+    #[arg(
+        long,
+        short = 'o',
+        value_name = "OBJECTIVE",
+        conflicts_with = "project"
+    )]
+    pub objective: Option<String>,
+    /// Wait for another task (#12) or objective (O3). Repeat for each prerequisite
+    #[arg(long, value_name = "WORK")]
+    pub after: Vec<String>,
+    /// Legacy grouping for older workspaces
+    #[arg(long, short, hide = true)]
     pub project: Option<String>,
     /// Participant name, ID or `me`
     #[arg(long, short, value_name = "WHO")]
@@ -747,10 +766,10 @@ pub struct Edit {
     #[command(flatten)]
     pub description: Description,
     /// Move the task to this project (ID or name). Not together with other changes
-    #[arg(long, short)]
+    #[arg(long, short, hide = true)]
     pub project: Option<String>,
     /// Move the task out of its project
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub no_project: bool,
 }
 

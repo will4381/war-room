@@ -132,8 +132,8 @@ impl Desktop {
         self.hands().simulate_keystrokes(keys);
     }
 
-    fn click(&self, view: View) {
-        let place = with(|stage| stage.sources.borrow()[&(view as usize)]).center();
+    fn click(&self, index: usize) {
+        let place = with(|stage| stage.sources.borrow()[&index]).center();
         let mut hands = self.hands();
         hands.simulate_mouse_move(place, None, Modifiers::none());
         hands.simulate_click(place, Modifiers::none());
@@ -320,7 +320,7 @@ fn follow(desktop: &mut Desktop, name: &str) {
 fn a_wave_carries_one_view_into_the_next_through_the_header() {
     let mut desktop = Desktop::open(demo::Scene::Inbox, 2.);
     keep(&desktop.picture(), "before");
-    desktop.click(View::Tasks);
+    desktop.click(View::Tasks.wave_index());
     follow(&mut desktop, "forward");
     desktop.press("1");
     follow(&mut desktop, "back");
@@ -333,25 +333,25 @@ fn an_empty_workspace_shows_the_same_wave() {
     let mut desktop = Desktop::open(demo::Scene::Empty, 1.);
     desktop.press("1");
     desktop.wait(60);
-    desktop.click(View::Tasks);
+    desktop.click(View::Tasks.wave_index());
     follow(&mut desktop, "empty-forward");
-    desktop.click(View::Inbox);
+    desktop.click(0);
     follow(&mut desktop, "empty-back");
 }
 
 #[test]
 fn the_header_is_clicked_during_a_wave() {
     let mut desktop = Desktop::open(demo::Scene::Inbox, 1.);
-    let from = |view: View| {
+    let from = |index: usize| {
         with(|stage| {
             stage
                 .run
                 .as_ref()
-                .is_some_and(|run| run.still[1] == stage.sources.borrow()[&(view as usize)])
+                .is_some_and(|run| run.still[1] == stage.sources.borrow()[&index])
         })
     };
-    desktop.click(View::Projects);
-    for view in [View::Activity, View::Tasks, View::Inbox] {
+    desktop.click(View::Tasks.wave_index());
+    for view in [View::Inbox.wave_index(), 0, View::Tasks.wave_index()] {
         desktop.wait(5);
         assert!(runs() && !from(view));
         desktop.click(view);
@@ -362,7 +362,7 @@ fn the_header_is_clicked_during_a_wave() {
 #[test]
 fn a_still_window_costs_nothing() {
     let mut desktop = Desktop::open(demo::Scene::Empty, 1.);
-    desktop.press("3");
+    desktop.press("2");
     desktop.wait(60);
     assert!(!runs());
     assert_eq!(
@@ -371,7 +371,7 @@ fn a_still_window_costs_nothing() {
         "nothing moves, but something asks for frames"
     );
     // The tab that is open already.
-    desktop.click(View::Tasks);
+    desktop.click(View::Tasks.wave_index());
     assert!(!runs());
 }
 

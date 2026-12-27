@@ -54,6 +54,7 @@ fn open_pair(place: &Place) -> (Desktop, Desktop) {
         role: Role::Member,
         issued_at: now,
         expires_at: now + 60 * 60_000,
+        link_from: None,
     };
     let invitation = wills_key
         .sign_invitation(invitation)
@@ -65,6 +66,7 @@ fn open_pair(place: &Place) -> (Desktop, Desktop) {
     let join = Entry::Join {
         op_id: new_id(),
         invitation: Box::new(invitation),
+        link_key: None,
     };
     let alex = Desktop::enter(place, "Alex", &alexs_key, join);
     (will, alex)
@@ -985,6 +987,11 @@ impl Desktop {
                 },
                 &[],
                 false,
+                &lists::personal_requests(
+                    session,
+                    &session.state(),
+                    &war_core::inbox(&session.state(), session.me(), session.now(), false),
+                ),
             )
         })
     }

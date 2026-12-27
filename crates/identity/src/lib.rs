@@ -18,7 +18,7 @@ pub use verify::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use {
-    key::PrivateIdentity,
+    key::{InvitationLink, PrivateIdentity},
     recovery::RecoveryError,
     store::{IdentityStore, ProfileName, Rotation, StoreError},
 };

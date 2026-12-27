@@ -78,9 +78,9 @@ pub(crate) enum RoutingCmd {
         #[arg(long, value_name = "WHO")]
         member: Option<String>,
     },
-    /// Add a rule, or replace the one with the same project, work type and category
+    /// Add or replace a rule for a work type and category
     #[command(
-        after_help = "Examples: war routing set fallback codex claude --category work\n          war routing set fixed codex --work-type engineering\n          war routing set human-only --project Payroll\nThe most specific rule wins. A project counts more than a work type, and a work type more than a category."
+        after_help = "Examples: war routing set fallback codex claude --category work\n          war routing set fixed codex --work-type engineering\n          war routing set human-only --work-type finance\nA work type takes precedence over a category."
     )]
     Set {
         #[arg(value_enum)]
@@ -137,7 +137,7 @@ pub(crate) enum RouteArg {
 #[derive(Args)]
 pub(crate) struct Scope {
     /// Only this project (ID or name)
-    #[arg(long, short)]
+    #[arg(long, short, hide = true)]
     project: Option<String>,
     /// Only tasks that were given this work type, such as engineering
     #[arg(long, value_name = "TYPE", value_parser = work_type)]
@@ -149,9 +149,9 @@ pub(crate) struct Scope {
 
 #[derive(Subcommand)]
 pub(crate) enum AgentCmd {
-    /// Show or change what an agent may start by itself. Off until its owner uses --enable
+    /// Show or change what an agent may do by itself. Off until its owner allows it
     #[command(
-        after_help = "Example: war agent capabilities codex --enable --category work,review --project Website --max-run 45m"
+        after_help = "Example: war agent capabilities codex --enable --category work,review --max-run 45m"
     )]
     Capabilities {
         /// Agent name, Owner/name or fingerprint [default: list all]
@@ -225,10 +225,10 @@ pub(crate) struct Permit {
     #[arg(long, group = "permit", value_delimiter = ',', value_parser = choice::<Category>(CATEGORIES))]
     category: Vec<Category>,
     /// Only these projects (ID or name); repeat for several
-    #[arg(long, short, group = "permit")]
+    #[arg(long, short, group = "permit", hide = true)]
     project: Vec<String>,
     /// Every project, and tasks without one
-    #[arg(long, group = "permit", conflicts_with = "project")]
+    #[arg(long, group = "permit", conflicts_with = "project", hide = true)]
     any_project: bool,
     /// Checkouts it may use, such as acme/app; repeat or separate with commas
     #[arg(long, value_name = "NAME", group = "permit", value_delimiter = ',')]
@@ -242,6 +242,12 @@ pub(crate) struct Permit {
     /// Do not wake it through a webhook
     #[arg(long, group = "permit", conflicts_with = "webhook")]
     no_webhook: bool,
+    /// Let it start and change objectives and turn discoveries into work. Does not need --enable
+    #[arg(long, group = "permit")]
+    manage_objectives: bool,
+    /// It can only propose objectives
+    #[arg(long, group = "permit", conflicts_with = "manage_objectives")]
+    no_manage_objectives: bool,
 }
 
 #[derive(Args)]
@@ -844,6 +850,8 @@ impl Permit {
             self.any_project,
             self.no_repos,
             self.no_webhook,
+            self.manage_objectives,
+            self.no_manage_objectives,
         ];
         !flags.contains(&true)
             && self.max_concurrent.is_none()
@@ -871,6 +879,8 @@ impl Permit {
         if self.no_webhook || self.webhook.is_some() {
             s.webhook = self.webhook;
         }
+        s.manage_objectives =
+            (s.manage_objectives || self.manage_objectives) && !self.no_manage_objectives;
         s
     }
 }

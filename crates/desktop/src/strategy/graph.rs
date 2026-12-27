@@ -4,26 +4,36 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gpui::{Path, PathBuilder, Pixels, Point, Size, point, px, size};
+#[cfg(test)]
+use war_core::strategy::Board;
 use war_core::{
-    Id,
-    strategy::{Board, Node},
+    Id, State,
+    strategy::{Node, Objective, ObjectiveStatus},
 };
 
 pub const NODE: Size<Pixels> = Size {
-    width: px(224.),
-    height: px(76.),
+    width: px(166.),
+    height: px(82.),
 };
 /// The lines turn in the space between two columns.
-const GUTTER: f32 = 64.;
-const GAP: f32 = 18.;
+const GUTTER: f32 = 42.;
+const GAP: f32 = 24.;
 /// A line that passes a column needs less room than a node.
 const LANE: f32 = 10.;
 /// Between groups of objectives that have nothing to do with each other.
 const GROUP: f32 = 34.;
-pub const EDGE: f32 = 28.;
+pub const EDGE: f32 = 22.;
 /// Objectives without any line fill rows of at least this many.
 const LONERS: usize = 3;
-const BEND: f32 = 6.;
+const BEND: f32 = 12.;
+pub const NOW: &str = "now";
+
+pub fn key(node: &Node) -> Id {
+    match node {
+        Node::Objective(id) => format!("o/{id}"),
+        Node::Task(id) => format!("t/{id}"),
+    }
+}
 
 /// Strongest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,6 +41,7 @@ pub enum Kind {
     /// Holds back the start.
     Required,
     /// A part of the objective on its left.
+    #[cfg(test)]
     Branch,
     /// Informs only.
     Optional,
@@ -51,6 +62,51 @@ pub struct Plan {
     pub nodes: Vec<(Id, Point<Pixels>)>,
     pub links: Vec<Link>,
     pub size: Size<Pixels>,
+}
+
+/// Pack neighboring columns closer together before asking the reader to pan.
+/// A narrow step still needs room for its title, padding and the bend in its connector.
+#[derive(Clone, Copy)]
+pub struct Spacing {
+    scale: f32,
+    pub width: Pixels,
+    pub caption: Pixels,
+}
+
+impl Spacing {
+    pub fn fit(original: Pixels, available: Pixels) -> Self {
+        let stride = f32::from(NODE.width) + GUTTER;
+        let scale = (f32::from(available) / f32::from(original).max(1.)).clamp(164. / stride, 1.);
+        Self {
+            scale,
+            width: (original * scale).round(),
+            caption: NODE.width.min(px((stride * scale - 32.).floor())),
+        }
+    }
+
+    pub fn left(self, x: Pixels) -> Pixels {
+        ((x + NODE.width / 2.) * self.scale - self.caption / 2.).round()
+    }
+
+    pub fn wire(self, link: &Link) -> Vec<Point<Pixels>> {
+        let mut path = link.path.clone();
+        if self.scale < 1. {
+            let end = path.len().saturating_sub(1);
+            // The boxes pack at a different rate from the bend lanes.
+            let inset = (self.caption - NODE.width * self.scale) / 2.;
+            for (i, p) in path.iter_mut().enumerate() {
+                let adjustment = if i == 0 {
+                    inset
+                } else if i == end {
+                    -inset
+                } else {
+                    px(0.)
+                };
+                p.x = (p.x * self.scale + adjustment).round();
+            }
+        }
+        path
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,7 +156,8 @@ impl Plan {
     }
 }
 
-/// Everything between two objectives on screen, once per pair.
+/// Older overview layouts are still exercised with the original board fixtures.
+#[cfg(test)]
 fn relations(board: &Board, shown: &BTreeSet<Id>) -> BTreeMap<(Id, Id), Kind> {
     let mut out: BTreeMap<(Id, Id), Kind> = BTreeMap::new();
     for o in shown.iter().filter_map(|id| board.objectives.get(id)) {
@@ -160,6 +217,147 @@ pub struct Topology {
 }
 
 impl Topology {
+    /// A route through a single outcome. Keep the original task nodes even if two
+    /// tasks belong to the same objective. A requirement from another objective
+    /// is a link out to that step, never a copy of the other objective's roadmap.
+    pub fn path(state: &State, goal: &Objective) -> Self {
+        let board = &state.strategy;
+        let end = Node::Objective(goal.id.clone());
+        let mut steps = BTreeMap::<Node, Kind>::new();
+        let mut edges = BTreeMap::<(Node, Node), Kind>::new();
+        let kind = |optional| {
+            if optional {
+                Kind::Optional
+            } else {
+                Kind::Required
+            }
+        };
+        let mut gates = BTreeMap::new();
+        let mut ancestor = Some(goal);
+        let mut seen = BTreeSet::new();
+        while let Some(o) = ancestor.filter(|o| seen.insert(&o.id)) {
+            for d in &o.depends_on {
+                let k = kind(d.optional);
+                gates
+                    .entry(d.on.clone())
+                    .and_modify(|prior: &mut Kind| *prior = (*prior).min(k))
+                    .or_insert(k);
+            }
+            ancestor = o.parent.as_ref().and_then(|id| board.objectives.get(id));
+        }
+        for plan in board
+            .plans
+            .values()
+            .filter(|p| p.objective_id.as_ref() == Some(&goal.id))
+        {
+            let step = Node::Task(plan.task_id.clone());
+            steps.insert(step.clone(), kind(plan.optional));
+            for d in &plan.depends_on {
+                edges.insert((d.on.clone(), step.clone()), kind(d.optional));
+            }
+        }
+        for child in board
+            .objectives
+            .values()
+            .filter(|o| o.parent.as_ref() == Some(&goal.id))
+        {
+            if child.status == ObjectiveStatus::Abandoned {
+                continue;
+            }
+            let branch = Node::Objective(child.id.clone());
+            steps.insert(
+                branch.clone(),
+                kind(child.optional || child.status == ObjectiveStatus::Proposed),
+            );
+            for d in &child.depends_on {
+                edges.insert((d.on.clone(), branch.clone()), kind(d.optional));
+            }
+        }
+
+        // Every root waits on the objective's own prerequisites. Do not draw a
+        // short cut to the finish if a later required step already leads there.
+        let initial: BTreeSet<_> = steps
+            .keys()
+            .filter(|s| {
+                !edges
+                    .keys()
+                    .any(|(from, to)| to == *s && steps.contains_key(from))
+            })
+            .cloned()
+            .collect();
+        for (gate, k) in gates {
+            if initial.is_empty() {
+                edges.insert((gate, end.clone()), k);
+            } else {
+                for root in &initial {
+                    if *root != gate {
+                        edges
+                            .entry((gate.clone(), root.clone()))
+                            .and_modify(|old| *old = (*old).min(k))
+                            .or_insert(k);
+                    }
+                }
+            }
+        }
+        let mut reaches = BTreeSet::new();
+        for ((from, to), weight) in &edges {
+            if steps.get(from) == Some(&Kind::Optional)
+                || (*weight == Kind::Required && steps.get(to) == Some(&Kind::Required))
+            {
+                reaches.insert(from.clone());
+            }
+        }
+        for (step, k) in &steps {
+            if !reaches.contains(step) {
+                edges.insert((step.clone(), end.clone()), *k);
+            }
+        }
+
+        let mut nodes = BTreeSet::new();
+        for (a, b) in edges.keys() {
+            nodes.insert(a.clone());
+            nodes.insert(b.clone());
+        }
+        nodes.remove(&end);
+        let mut ordered: Vec<_> = nodes.into_iter().collect();
+        ordered.sort_by_key(|node| match node {
+            Node::Task(id) => (0, state.tasks.get(id).map_or(u64::MAX, |t| t.number as u64)),
+            Node::Objective(id) => (
+                1,
+                board
+                    .objectives
+                    .get(id)
+                    .map_or(u64::MAX, |o| o.number.into()),
+            ),
+        });
+        ordered.push(end);
+        let index: HashMap<_, _> = ordered
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n, i + 1))
+            .collect();
+        let mut links = Vec::new();
+        let mut has_parent = vec![false; ordered.len() + 1];
+        for ((a, b), k) in edges {
+            let (a, b) = (index[&a], index[&b]);
+            if a == b {
+                continue;
+            }
+            has_parent[b] = true;
+            links.push((a, b, k));
+        }
+        for (i, node) in ordered.iter().enumerate() {
+            if !has_parent[i + 1] {
+                links.push((0, i + 1, *steps.get(node).unwrap_or(&Kind::Required)));
+            }
+        }
+        let ids = std::iter::once(NOW.to_owned())
+            .chain(ordered.iter().map(key))
+            .collect();
+        Self { ids, links }
+    }
+
+    #[cfg(test)]
     pub fn of(board: &Board, shown: &BTreeSet<Id>) -> Self {
         let mut ids: Vec<Id> = shown
             .iter()
@@ -503,6 +701,7 @@ pub fn trace(
     let mut path = match kind {
         Kind::Required => path,
         Kind::Optional => path.dash_array(&[px(5.), px(4.)]),
+        #[cfg(test)]
         Kind::Branch => path.dash_array(&[px(1.5), px(3.)]),
     };
     path.move_to(origin + *first);

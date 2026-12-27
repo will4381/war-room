@@ -3,7 +3,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use war_core::{
     Algorithm, AuthProof, AuthPurpose, Challenge, DomainError, ErrorCode, Millis, PublicIdentity,
-    SignedAgentPass, SignedInvitation, is_valid_id, is_valid_op_id, limits,
+    Role, SignedAgentPass, SignedInvitation, is_valid_id, is_valid_op_id, limits,
 };
 
 const IDENTITY_PREFIX: &str = "warid1.";
@@ -108,7 +108,7 @@ fn verifying_key(identity: &PublicIdentity) -> Result<VerifyingKey, IdentityErro
     Ok(key)
 }
 
-fn decode_exact<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_exact<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.len() != (N * 4).div_ceil(3) {
         return None;
     }
@@ -233,6 +233,8 @@ pub(crate) fn check_challenge(
 /// | Worker, `create_invite` | the object's workspace | `invitation.recipient_id` |
 /// | Recipient's client | `invitation.workspace_id` | the local key's ID |
 ///
+/// For a link, `recipient_id` is instead the ID of the link's own key, which `join_workspace` proves as well.
+///
 /// Success proves that `invitation.inviter` signed it. The Worker must also check that the inviter may
 /// invite, and that the invitation is registered and unused.
 pub fn verify_invitation(
@@ -252,6 +254,11 @@ pub fn verify_invitation(
         && one_line(&invitation.workspace_name, limits::NAME_MAX)
         && one_line(&invitation.endpoint, limits::ENDPOINT_MAX)
         && lifetime.is_some_and(|ms| (1..=limits::INVITE_TTL_MAX_MS).contains(&ms))
+        && invitation.link_from.as_ref().is_none_or(|name| {
+            one_line(name, limits::NAME_MAX)
+                && invitation.role == Role::Member
+                && lifetime.is_some_and(|ms| ms <= limits::INVITE_LINK_TTL_MAX_MS)
+        })
         && invitation.issued_at <= now.saturating_add(CLOCK_SKEW_MS);
     if !well_formed {
         return Err(IdentityError::MalformedInvitation);

@@ -88,14 +88,13 @@ pub fn inbox(items: &[InboxItem], people: &People, now: Millis) -> String {
 pub fn status(workspace: &Workspace, s: &StatusSummary) -> String {
     format!(
         "{}  {}\n\
-         {} members, {} agents, {} projects\n\
+         {} members, {} agents\n\
          {} open, {} in progress, {} in review, {} done, {} cancelled\n\
          {} blocked, {} pending reviews, {} open questions\n",
         line(&workspace.name),
         line(&workspace.id),
         s.members,
         s.agents,
-        s.projects,
         s.open,
         s.in_progress,
         s.in_review,
@@ -181,9 +180,6 @@ pub fn task(d: &TaskDetail, bodies: &BTreeMap<Id, String>, people: &People, now:
         ),
     );
     field("id", t.id.clone());
-    if let Some(project) = &t.project_id {
-        field("project", project.clone());
-    }
     if let Some(work_type) = &t.work_type {
         field("type", work_type.clone());
     }
@@ -323,11 +319,15 @@ pub fn invite(i: &Invite, people: &People, now: Millis) -> String {
             v.id, v.recipient_id
         ));
     }
+    let whom = if v.is_link() {
+        "by link".into()
+    } else {
+        format!("for {}", v.recipient_id)
+    };
     line(&format!(
-        "invitation {}  {} for {}, expires {}",
+        "invitation {}  {} {whom}, expires {}",
         v.id,
         word(v.role),
-        v.recipient_id,
         when(v.expires_at, now)
     ))
 }
